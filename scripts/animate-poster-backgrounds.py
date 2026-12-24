@@ -189,7 +189,7 @@ def animate(src, out, frames=N):
          '-s', f'{W}x{H}', '-r', str(FPS), '-i', '-',
          '-vf', 'scale=in_range=pc:out_range=tv:out_color_matrix=bt709,format=yuv420p',
          '-an', '-c:v', 'libx264', '-preset', 'fast', '-crf', '19',
-         '-maxrate', '7M', '-bufsize', '14M', '-g', '48', '-force_key_frames', 'expr:eq(n,239)', '-profile:v', 'high',
+         '-maxrate', '7M', '-bufsize', '14M', '-g', '48', '-profile:v', 'high',
          '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709',
          '-color_range', 'tv', '-movflags', '+faststart', '-threads', '2', out],
         stdin=subprocess.PIPE)
@@ -203,10 +203,12 @@ def animate(src, out, frames=N):
             s = 1.25 / mag  # affine step in overscan pixels
             panx, pany = 7 - 7 * math.cos(ph), 17 * math.cos(ph)
             cx, cy = 1350 / 2 + panx * 1.25, 2400 / 2 + pany * 1.25
-            frame = base_img.transform(
-                (W, H), Image.AFFINE,
-                (s, 0, cx - s * W / 2, 0, s, cy - s * H / 2),
-                resample=Image.BICUBIC)
+            # Lanczos box-resize (area-aware) instead of affine bicubic:
+            # affine downsampling aliases halftone/texture into per-frame
+            # shimmer that wrecks seam SSIM and burns bitrate.
+            frame = base_img.resize(
+                (W, H), Image.LANCZOS,
+                box=(cx - s * W / 2, cy - s * H / 2, cx + s * W / 2, cy + s * H / 2))
             if halftone is not None:
                 off = int(12 * (1 - math.cos(ph)))
                 ht = halftone.crop((off, 0, off + W, 620)); frame.paste(ht, (0, 0), ht)

@@ -84,3 +84,10 @@ assets/backgrounds/animated-poster-hq/ai/*
 
 *.tmp.mp4
 __pycache__/
+!assets/backgrounds/poster-hq/overscan-1.25x/
+assets/backgrounds/poster-hq/overscan-1.25x/*
+!assets/backgrounds/poster-hq/overscan-1.25x/*.jpg
+!assets/backgrounds/poster-art/overscan-1.25x/
+assets/backgrounds/poster-art/overscan-1.25x/*
+!assets/backgrounds/poster-art/overscan-1.25x/*.jpg
+!assets/backgrounds/posters-graphic/*-hires-detailed-*.jpg
