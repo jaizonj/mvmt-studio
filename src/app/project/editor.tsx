@@ -643,7 +643,7 @@ function EditorWorkspace() {
     );
   }, [sweepKey, reducedMotion, previewPulse]);
   useEffect(() => {
-    const target = mode === 'edit' && openSection !== null ? 0.84 : 1;
+    const target = 1; // fixed bottom panel: scroll makes room, preview stays full size
     previewShrink.value = reducedMotion ? target : withSpring(target, SHEET_SPRING);
   }, [mode, openSection, reducedMotion, previewShrink]);
   const prevLookPresetRef = useRef(studio.look.presetId);
@@ -2541,6 +2541,7 @@ function EditorWorkspace() {
           </Pressable>
         </View>
       ) : (
+        <>
         <ScrollView
           style={styles.scroll}
           contentContainerStyle={[
@@ -2656,13 +2657,14 @@ function EditorWorkspace() {
             </View>
           ) : null}
 
+        </ScrollView>
           {/* Bottom panel (dark redesign): horizontally scrollable
               tab row at spec 17pt (QA P1-4 — six labels no longer
               squeeze to 12.5pt), fade edges hinting the scroll,
               white underline on the open tab. One open at a time,
               all closed by default (openSection). Nothing below the
               panel: watermark is in Look, rename in the header menu. */}
-          <View style={styles.bottomPanel}>
+          <View style={[styles.bottomPanel, { paddingBottom: Math.max(insets.bottom, spacing.md) }]}>
             <View
               style={styles.tabRowWrap}
               onLayout={(e) => {
@@ -2730,7 +2732,10 @@ function EditorWorkspace() {
             </View>
 
             <PanelAccordion open={openSection !== null}>
-              <>
+              <ScrollView
+                style={{ maxHeight: Math.round(winH * 0.44) }}
+                showsVerticalScrollIndicator={false}
+                nestedScrollEnabled>
             {openSection === 'shuffle' ? (
               <View style={styles.tabContent}>
               <Pressable
@@ -2923,11 +2928,11 @@ function EditorWorkspace() {
                 />
               </View>
             ) : null}
-              </>
+              </ScrollView>
             </PanelAccordion>
 
           </View>
-        </ScrollView>
+        </>
       )}
       {inspectorSegment && edl ? (
         <TransitionInspector
@@ -3103,8 +3108,7 @@ const styles = StyleSheet.create({
     backgroundColor: PANEL,
     borderTopLeftRadius: 20,
     borderTopRightRadius: 20,
-    marginTop: spacing.lg,
-    paddingBottom: spacing.lg,
+    paddingBottom: spacing.md,
   },
   // Shuffle-landing actions on black: centred Reshuffle pill,
   // Edit / Export row, cut pace — screen-padding insets.

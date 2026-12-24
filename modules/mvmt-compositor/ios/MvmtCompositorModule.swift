@@ -355,9 +355,10 @@ struct LookParamsRecord: Record {
 /// reads them from the request's instruction, so concurrent
 /// preview/export (and two previews) cannot cross-contaminate.
 /// `mvmtParamsInstalled` distinguishes "params deliberately nil
-/// (identity look)" from an instruction AVFoundation
-/// copied without our subclass fields — only the latter falls
-/// back to the global slot below.
+/// (identity look)" from a foreign instruction that never had
+/// our fields installed — only the latter falls back to the
+/// global slot below. AVFoundation's own copies of THIS class
+/// keep every field (copy(with:) below).
 final class MvmtVideoCompositionInstruction: AVMutableVideoCompositionInstruction {
   var mvmtParamsInstalled = false
   /// True only on export builds (buildComposition forExport):
@@ -366,9 +367,10 @@ final class MvmtVideoCompositionInstruction: AVMutableVideoCompositionInstructio
   var mvmtForExport = false
   /// Provably a preview frame: params installed by a preview
   /// build and not an export build. Adaptive preview quality
-  /// (AdaptivePreviewQuality.swift) keys off this — export,
-  /// transcode, and copied instructions are all false, so they
-  /// always render full quality.
+  /// (AdaptivePreviewQuality.swift) keys off this — export and
+  /// transcode instructions are false, so they always render
+  /// full quality; AVFoundation copies of a preview instruction
+  /// stay true (copy(with:) carries the fields).
   var mvmtIsPreview: Bool { mvmtParamsInstalled && !mvmtForExport }
   var mvmtLook: LookParamsRecord?
   /// Core GPU transition window (Transitions.swift), if any.
@@ -394,6 +396,49 @@ final class MvmtVideoCompositionInstruction: AVMutableVideoCompositionInstructio
   /// the transcode's per-grade-span composition, whose source
   /// is the stage file at the delivery aspect.
   var mvmtLanczosDownscale = false
+
+  /// AVFoundation COPIES video-composition instructions when a
+  /// composition is handed to an AVPlayerItem (preview) — and may
+  /// on the export path too. The superclass copy carries only the
+  /// base fields (timeRange, layerInstructions, ramps): without
+  /// this override every mvmt* field above resets to its default
+  /// on the copy the compositor actually receives, so
+  /// mvmtParamsInstalled reads false, mvmtCoreTransition /
+  /// mvmtSingleClip read nil, and a core transition span renders
+  /// as the plain layer composite — incoming head opaque over the
+  /// outgoing tail, i.e. a hard cut and NO visible transition in
+  /// preview (device bug, 2026-12-24; the audits' "copied
+  /// instruction" caveat). The grade survived only via the global
+  /// slot fallback below; transitions/masks have no fallback by
+  /// design (architecture §4.1), so the copy itself must carry
+  /// them. Compare/morph state objects are shared by reference on
+  /// purpose: JS flips them live on the preview, and the copied
+  /// instructions must read the same object.
+  override func copy(with zone: NSZone? = nil) -> Any {
+    let copied: MvmtVideoCompositionInstruction
+    if let superCopy = super.copy(with: zone) as? MvmtVideoCompositionInstruction {
+      copied = superCopy
+    } else {
+      // Superclass copy came back as the base class: rebuild by
+      // hand. The builder only ever sets timeRange +
+      // layerInstructions on the base (enablePostProcessing /
+      // containsTweening / passthroughTrackID stay at their
+      // defaults, requiredSourceTrackIDs derives from the layers),
+      // so a fresh instruction carrying those two is equivalent.
+      copied = MvmtVideoCompositionInstruction()
+      copied.timeRange = timeRange
+      copied.layerInstructions = layerInstructions
+    }
+    copied.mvmtParamsInstalled = mvmtParamsInstalled
+    copied.mvmtForExport = mvmtForExport
+    copied.mvmtLook = mvmtLook
+    copied.mvmtCoreTransition = mvmtCoreTransition
+    copied.mvmtSingleClip = mvmtSingleClip
+    copied.mvmtCompare = mvmtCompare
+    copied.mvmtPosterMorph = mvmtPosterMorph
+    copied.mvmtLanczosDownscale = mvmtLanczosDownscale
+    return copied
+  }
 }
 
 /// Fallback slot for the copied-instruction case above, with
@@ -521,6 +566,13 @@ final class LookVideoCompositor: NSObject, AVVideoCompositing {
   /// changes, per the protocol's contract.
   private var ciContext = CIContext(options: [.useSoftwareRenderer: false])
   private var renderContext: AVVideoCompositionRenderContext?
+  /// Serializes frames on this compositor instance: the grade
+  /// filter cache, opacity/Lanczos slots and core renderer all
+  /// assume one frame graph at a time, and AVFoundation does
+  /// not guarantee startRequest calls on one instance are
+  /// serial. Separate preview/export instances never block
+  /// each other.
+  private let frameLock = NSLock()
   private let gradeFilters = LookGradeFilterCache()
   /// Per-layer opacity filters: two faded layers in one frame
   /// graph must not share an instance (lazy CI graph reads the
@@ -596,6 +648,88 @@ final class LookVideoCompositor: NSObject, AVVideoCompositing {
   }
 
   func startRequest(_ request: AVAsynchronousVideoCompositionRequest) {
+    // The WHOLE frame is exception-guarded, not just the core
+    // renderer: the layer composite, grade chain and the final
+    // ciContext.render below can each raise NSExceptions on a
+    // pathological mask/plate graph (invalid extent, encoder-
+    // sized allocation), and an uncaught raise on this queue
+    // aborts the process — the mask-crash species. On a raise
+    // before finish, the emergency path finishes with the plain
+    // unmasked foreground; worst case it finishes with an
+    // error. Exactly one finish either way (the guarded body
+    // reports whether it already finished).
+    frameLock.lock()
+    defer { frameLock.unlock() }
+    var finished = false
+    let exception = avTry { [self] in
+      finished = startRequestGuarded(request)
+    }
+    if exception != nil, !finished {
+      finishEmergency(request)
+    }
+  }
+
+  /// Last-resort finish after a caught exception in the frame
+  /// body: first source frame, layer-transformed, unmasked and
+  /// ungraded. Itself guarded; if even this raises, finish with
+  /// an error so the pipeline never stalls on an open request.
+  private func finishEmergency(_ request: AVAsynchronousVideoCompositionRequest) {
+    var finished = false
+    _ = avTry { [self] in
+      let renderSize = request.renderContext.size
+      guard renderSize.width.isFinite, renderSize.height.isFinite,
+        renderSize.width > 0, renderSize.height > 0,
+        renderSize.width <= 8192, renderSize.height <= 8192,
+        let outputBuffer = request.renderContext.newPixelBuffer()
+      else { return }
+      let renderExtent = CGRect(origin: .zero, size: renderSize)
+      var image = CIImage(color: .black).cropped(to: renderExtent)
+      let layerInstructions =
+        (request.videoCompositionInstruction as? AVVideoCompositionInstruction)?
+        .layerInstructions ?? []
+      for layerInstruction in layerInstructions {
+        guard
+          let sourceBuffer = request.sourceFrame(byTrackID: layerInstruction.trackID)
+        else { continue }
+        let sourceImage = CIImage(cvPixelBuffer: sourceBuffer)
+        let sourceExtent = sourceImage.extent
+        guard sourceExtent.width.isFinite, sourceExtent.height.isFinite,
+          sourceExtent.width > 0, sourceExtent.height > 0
+        else { continue }
+        let avTransform = layerTransform(
+          layerInstruction, at: request.compositionTime)
+        guard avTransform.a.isFinite, avTransform.b.isFinite,
+          avTransform.c.isFinite, avTransform.d.isFinite,
+          avTransform.tx.isFinite, avTransform.ty.isFinite
+        else { continue }
+        let flipSource = CGAffineTransform(
+          a: 1, b: 0, c: 0, d: -1, tx: 0, ty: sourceExtent.height)
+        let flipRender = CGAffineTransform(
+          a: 1, b: 0, c: 0, d: -1, tx: 0, ty: renderSize.height)
+        image = sourceImage
+          .transformed(
+            by: flipSource.concatenating(avTransform).concatenating(flipRender))
+          .cropped(to: renderExtent)
+          .composited(over: image)
+          .cropped(to: renderExtent)
+      }
+      ciContext.render(image, to: outputBuffer)
+      finished = true
+      request.finish(withComposedVideoFrame: outputBuffer)
+    }
+    if !finished {
+      _ = avTry {
+        request.finish(
+          with: NSError(domain: "MVMTLookCompositor", code: 2, userInfo: nil))
+      }
+    }
+  }
+
+  /// Frame body; returns true once the request has been
+  /// finished (exactly once). Runs inside startRequest's avTry.
+  private func startRequestGuarded(
+    _ request: AVAsynchronousVideoCompositionRequest
+  ) -> Bool {
     // Measured frame time for adaptive preview quality +
     // diagnostics (AdaptivePreviewQuality.swift): graph build +
     // synchronous render, preview frames drive adaptation,
@@ -609,13 +743,19 @@ final class LookVideoCompositor: NSObject, AVVideoCompositing {
         durationMs: (ProcessInfo.processInfo.systemUptime - frameStart) * 1000,
         isPreview: frameIsPreview)
     }
+    var finished = false
     autoreleasepool {
       let renderSize = request.renderContext.size
-      guard renderSize.width > 0, renderSize.height > 0,
+      guard renderSize.width.isFinite, renderSize.height.isFinite,
+        renderSize.width > 0, renderSize.height > 0,
+        // Bounded canvas: a corrupt composition asking for a
+        // gigapixel render is an OOM kill, not a frame.
+        renderSize.width <= 8192, renderSize.height <= 8192,
         let outputBuffer = request.renderContext.newPixelBuffer()
       else {
         // Nowhere to draw: still finish exactly once, with an
         // error — an unfinished request stalls the pipeline.
+        finished = true
         request.finish(
           with: NSError(domain: "MVMTLookCompositor", code: 1, userInfo: nil)
         )
@@ -781,8 +921,10 @@ final class LookVideoCompositor: NSObject, AVVideoCompositing {
         output = MvmtCompositorEngine.gradedImage(output, look: look, cache: gradeFilters)
       }
       ciContext.render(output, to: outputBuffer)
+      finished = true
       request.finish(withComposedVideoFrame: outputBuffer)
     }
+    return finished
   }
 }
 
@@ -10490,7 +10632,11 @@ public class MvmtCompositorModule: Module {
     }
 
     AsyncFunction("prunePersonMaskCache") { (maxBytes: Double) -> String in
-      PersonMaskEngine.pruneCache(maxBytes: Int(max(0, maxBytes)))
+      // Clamp in Double first: Int() of a huge/infinite bridge
+      // value traps.
+      let clamped = maxBytes.isFinite
+        ? min(10_000_000_000.0, max(0, maxBytes)) : 0
+      return PersonMaskEngine.pruneCache(maxBytes: Int(clamped))
     }
 
     // Read-only diagnostics totals (entries / valid / bytes).

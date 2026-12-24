@@ -112,7 +112,8 @@ struct MaskEdgeResolved {
     let e = max(-2, min(2, edge.isFinite ? edge : 0))
     let contract = max(-2, min(2, contractPx.isFinite ? contractPx : 0))
     let soften = max(0, min(2, softenScale.isFinite ? softenScale : 1))
-    let scale = max(0.25, canvasWidth / 1080)
+    let scale = canvasWidth.isFinite
+      ? max(0.25, min(8, canvasWidth / 1080)) : 1
     // −2 → choke 3.5px, 0 → 1.5px, +2 → −0.5px (spec table);
     // Edge detail contract shifts it ±2px (expand … contract).
     // Fine detail scales only the slider's choke (×0.55: hair
@@ -250,7 +251,13 @@ final class MaskEdgeRefiner {
   ) -> (composited: CIImage, alpha: CIImage?) {
     let fg = foreground.cropped(to: extent)
     let bg = background.cropped(to: extent)
-    guard extent.width > 0, extent.height > 0,
+    // Finite + bounded extent: an infinite/huge canvas extent
+    // passes a plain > 0 check and then asks the GPU for an
+    // unbounded allocation. Failure returns the unmasked
+    // foreground, per the discipline above.
+    guard extent.width.isFinite, extent.height.isFinite,
+      extent.width > 0, extent.height > 0,
+      extent.width <= 8192, extent.height <= 8192,
       MaskEdgeKernels.blend != nil
     else { return (fg, nil) }
 
@@ -411,7 +418,10 @@ final class MaskEdgeRefiner {
   private func upscaledMask(
     _ mask: CIImage, guide: CIImage, params: MaskEdgeParams, extent: CGRect
   ) -> CIImage? {
-    guard mask.extent.width > 0, mask.extent.height > 0 else { return nil }
+    guard mask.extent.width.isFinite, mask.extent.height.isFinite,
+      mask.extent.width > 0, mask.extent.height > 0,
+      mask.extent.width <= 8192, mask.extent.height <= 8192
+    else { return nil }
     let normalized = MaskEdgeKernels.normalizeMask?.apply(
       extent: mask.extent, roiCallback: { _, rect in rect }, arguments: [mask]
     )?.cropped(to: mask.extent) ?? mask

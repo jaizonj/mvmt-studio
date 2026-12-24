@@ -92,7 +92,7 @@ test('plate bucket: loop plates sample at 30fps, not 10 (masking P1-6)', () => {
     'utf8',
   );
   assert.ok(
-    swift.includes('clockSeconds) * speed * 30'),
+    swift.includes('safeClock * speed * 30'),
     'native bucket is speed-scaled clock at 30fps',
   );
   assert.ok(swift.includes('Double(bucket) / 30'), 'sample time on 30fps grid');

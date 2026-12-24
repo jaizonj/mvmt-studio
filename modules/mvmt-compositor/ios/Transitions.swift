@@ -993,17 +993,35 @@ final class MvmtByteCache<Value> {
   }
 
   /// Estimated decoded cost of a canvas-sized RGBA image.
+  /// Clamped in Double first: Int() of a huge/infinite extent
+  /// product traps, and this is only cache accounting.
   static func rgbaBytes(width: Double, height: Double) -> Int {
-    Int(max(1, width) * max(1, height)) * 4
+    let w = width.isFinite ? min(16384, max(1, width)) : 1
+    let h = height.isFinite ? min(16384, max(1, height)) : 1
+    return Int(w * h) * 4
   }
 }
 
 final class MvmtTransitionRenderer {
+  /// Serializes frame renders on THIS instance. Every slot in
+  /// here (filter caches, per-side refiners/engines, the shared
+  /// live segmentation request) assumes one frame graph at a
+  /// time; AVFoundation does not guarantee startRequest calls
+  /// on one compositor instance are serial, and two concurrent
+  /// frames would race the dictionaries and the Vision request
+  /// (results overwritten mid-read) — a crash/corruption race
+  /// that only appears once masking makes frames expensive
+  /// enough to overlap. Preview and export own separate
+  /// renderer instances, so this never serializes across them.
+  private let renderLock = NSLock()
   private var filters: [String: CIFilter] = [:]
   /// Creative-catalog effects (TransitionCreative.swift), same
   /// per-instance serial discipline as the filter cache above.
   private let creativeEngine = CreativeTransitionEngine()
   private var segmentationRequest: VNGeneratePersonSegmentationRequest?
+  /// Downscales oversized source frames before live Vision
+  /// (see segmentationInput). Only touched under renderLock.
+  private let segmentationContext = CIContext(options: [.useSoftwareRenderer: false])
   /// Live-mask cache; a nil image is a NEGATIVE entry (Vision
   /// found no person / failed for that source bucket) so an
   /// empty room does not re-run full-res Vision every frame.
@@ -1107,10 +1125,14 @@ final class MvmtTransitionRenderer {
   func render(
     request: AVAsynchronousVideoCompositionRequest, extent: CGRect
   ) -> CIImage? {
+    renderLock.lock()
+    defer { renderLock.unlock() }
     var result: CIImage?
     let exception = MvmtExceptionGuard.catching { [self] in
       result = renderGuarded(request: request, extent: extent)
     }
+    // Nil = caller falls through to the legacy layer composite:
+    // the unmasked foreground, never black, never a crash.
     if exception != nil { return nil }
     return result?.cropped(to: extent)
   }
@@ -1119,7 +1141,11 @@ final class MvmtTransitionRenderer {
     request: AVAsynchronousVideoCompositionRequest, extent: CGRect
   ) -> CIImage? {
     let seconds = request.compositionTime.seconds
-    guard seconds.isFinite, extent.width > 0, extent.height > 0 else { return nil }
+    guard seconds.isFinite,
+      extent.width.isFinite, extent.height.isFinite,
+      extent.width > 0, extent.height > 0,
+      extent.width <= 8192, extent.height <= 8192
+    else { return nil }
 
     var transition: MvmtTransitionDescriptor?
     var single: MvmtClipLayerDescriptor?
@@ -1225,6 +1251,18 @@ final class MvmtTransitionRenderer {
     guard let buffer = request.sourceFrame(byTrackID: clip.trackID) else {
       return nil
     }
+    // Degenerate source/transform (corrupt take metadata, a
+    // hand-built payload): bail to the legacy composite —
+    // unmasked foreground — instead of building a graph with
+    // infinite/NaN extents for the render to choke on.
+    let bufferWidth = CVPixelBufferGetWidth(buffer)
+    let bufferHeight = CVPixelBufferGetHeight(buffer)
+    let av = clip.avTransform
+    guard bufferWidth > 0, bufferHeight > 0,
+      bufferWidth <= 8192, bufferHeight <= 8192,
+      av.a.isFinite, av.b.isFinite, av.c.isFinite, av.d.isFinite,
+      av.tx.isFinite, av.ty.isFinite
+    else { return nil }
     let source = CIImage(cvPixelBuffer: buffer)
     let ciTransform = Self.ciTransform(
       avTransform: clip.avTransform,
@@ -1777,7 +1815,9 @@ final class MvmtTransitionRenderer {
       segmentCompStart: clip.clipStartSeconds,
       speed: clip.speed)
     guard let rawMask = provider.maskImage(atSourceTime: sourceTime),
-      rawMask.extent.width > 0, rawMask.extent.height > 0
+      rawMask.extent.width.isFinite, rawMask.extent.height.isFinite,
+      rawMask.extent.width > 0, rawMask.extent.height > 0,
+      rawMask.extent.width <= 8192, rawMask.extent.height <= 8192
     else { return (nil, true) }
     // No-person guard: sustained near-zero coverage (current AND
     // ±0.2 s smoothed — the smoothing is the hysteresis, a pure
@@ -1902,19 +1942,34 @@ final class MvmtTransitionRenderer {
       maskCache.set(
         key, CachedLiveMask(image: nil, coverage: 0), estimatedBytes: 1024)
     }
-    let handler = VNImageRequestHandler(cvPixelBuffer: buffer, options: [:])
-    do {
-      try handler.perform([segmentationRequest])
-    } catch {
-      cacheNegative()
-      return nil
+    // Live Vision input is capped at 1920 on the long edge: a
+    // 4K take otherwise runs segmentation (plus its internal
+    // full-res buffers) on the compositor queue every uncached
+    // frame WHILE the HQ precompute runs its own Vision + flow
+    // — the memory/thermal peak that gets the app jetsam-killed
+    // right after a mask is first applied. The .fast tier
+    // downsamples internally anyway and the matte is scaled
+    // onto the source extent below, so alignment is unchanged.
+    let visionBuffer = segmentationInput(buffer)
+    let handler = VNImageRequestHandler(cvPixelBuffer: visionBuffer, options: [:])
+    // Vision throws Swift errors for ordinary failures but can
+    // RAISE NSExceptions on degenerate buffers; both spellings
+    // read as "no live mask" (unmasked frame), never an abort.
+    var performFailed = false
+    let performException = MvmtExceptionGuard.catching {
+      do { try handler.perform([segmentationRequest]) } catch { performFailed = true }
     }
-    guard let observation = segmentationRequest.results?.first else {
+    guard performException == nil, !performFailed,
+      let observation = segmentationRequest.results?.first
+    else {
       cacheNegative()
       return nil
     }
     var mask = CIImage(cvPixelBuffer: observation.pixelBuffer)
-    guard mask.extent.width > 0, mask.extent.height > 0 else {
+    guard mask.extent.width.isFinite, mask.extent.height.isFinite,
+      mask.extent.width > 0, mask.extent.height > 0,
+      mask.extent.width <= 8192, mask.extent.height <= 8192
+    else {
       cacheNegative()
       return nil
     }
@@ -1933,12 +1988,46 @@ final class MvmtTransitionRenderer {
     // smaller), not the canvas it is placed onto.
     maskCache.set(
       key, CachedLiveMask(image: placed, coverage: coverage),
-      estimatedBytes: Int(max(1, mask.extent.width) * max(1, mask.extent.height)))
+      estimatedBytes: MvmtByteCache<CachedLiveMask>.rgbaBytes(
+        width: Double(mask.extent.width), height: Double(mask.extent.height)) / 4)
     // No-person guard (live hysteresis): a near-zero matte
     // degrades to the unmasked frame instead of erasing the
     // performer; recovery needs clearly-present coverage.
     return liveMaskTrusted(takeId: clip.takeId, coverage: coverage)
       ? placed : nil
+  }
+
+  /// The buffer live Vision actually sees: the source frame,
+  /// downscaled to a 1920 long edge when it is larger. Any
+  /// failure returns the original buffer (Vision then runs at
+  /// source size exactly as before — degraded, not broken).
+  private func segmentationInput(_ buffer: CVPixelBuffer) -> CVPixelBuffer {
+    let width = CVPixelBufferGetWidth(buffer)
+    let height = CVPixelBufferGetHeight(buffer)
+    let longEdge = max(width, height)
+    guard width > 0, height > 0, longEdge > 1920 else { return buffer }
+    let scale = 1920.0 / Double(longEdge)
+    let targetWidth = max(2, Int((Double(width) * scale).rounded()))
+    let targetHeight = max(2, Int((Double(height) * scale).rounded()))
+    var created: CVPixelBuffer?
+    let attributes: [String: Any] = [
+      kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+    ]
+    let status = CVPixelBufferCreate(
+      nil, targetWidth, targetHeight, kCVPixelFormatType_32BGRA,
+      attributes as CFDictionary, &created)
+    guard status == kCVReturnSuccess, let target = created else { return buffer }
+    let image = CIImage(cvPixelBuffer: buffer)
+    guard image.extent.width > 0, image.extent.height > 0 else { return buffer }
+    let scaled = image.transformed(
+      by: CGAffineTransform(
+        scaleX: CGFloat(targetWidth) / image.extent.width,
+        y: CGFloat(targetHeight) / image.extent.height)
+    ).cropped(to: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+    let renderException = MvmtExceptionGuard.catching { [self] in
+      segmentationContext.render(scaled, to: target)
+    }
+    return renderException == nil ? target : buffer
   }
 
   /// Hysteresis decision for the live matte (see
@@ -1971,7 +2060,9 @@ final class MvmtTransitionRenderer {
     let width = CVPixelBufferGetWidth(pixelBuffer)
     let height = CVPixelBufferGetHeight(pixelBuffer)
     let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-    guard width > 0, height > 0, bytesPerRow >= width else { return 1 }
+    guard width > 0, height > 0, width <= 16384, height <= 16384,
+      bytesPerRow >= width
+    else { return 1 }
     let bytes = base.assumingMemoryBound(to: UInt8.self)
     var sum = 0
     var count = 0
@@ -2343,7 +2434,11 @@ final class MvmtTransitionRenderer {
     guard
       let image = CIImage(
         contentsOf: url, options: [.applyOrientationProperty: true]),
-      image.extent.width > 0, image.extent.height > 0
+      image.extent.width.isFinite, image.extent.height.isFinite,
+      image.extent.width > 0, image.extent.height > 0,
+      // A pathological plate (100MP+ / corrupt header) must not
+      // materialise in the render graph; gradient fallback.
+      image.extent.width <= 8192, image.extent.height <= 8192
     else { return nil }
     let prescaled = lanczosPrescaledStill(
       image, extent: extent, fit: fit, slotKey: key)
@@ -2395,16 +2490,34 @@ final class MvmtTransitionRenderer {
     let speed = (loopSeconds ?? 0) > 0.2
       ? max(0.25, min(2, (loopSpeed?.isFinite == true ? loopSpeed! : 1)))
       : 1
-    let rawBucket = Int((max(0, clockSeconds) * speed * 30).rounded(.down))
+    // Clamp in Double before Int(): a non-finite or absurd
+    // clock/loop value traps Int() conversion outright, and
+    // this runs on the compositor queue per plate frame.
+    let safeClock = clockSeconds.isFinite
+      ? min(86_400, max(0, clockSeconds)) : 0
+    let rawBucket = Int((safeClock * speed * 30).rounded(.down))
     // Bucket-exact wrap for loop plates; the cache key carries
     // the wrapped bucket so loop repeats hit frame 0's entry.
-    let loopBuckets = (loopSeconds ?? 0) > 0.2
-      ? max(1, Int(((loopSeconds ?? 0) * 30).rounded())) : 0
+    let safeLoopSeconds = (loopSeconds?.isFinite == true)
+      ? min(3600, max(0, loopSeconds ?? 0)) : 0
+    let loopBuckets = safeLoopSeconds > 0.2
+      ? max(1, Int((safeLoopSeconds * 30).rounded())) : 0
     let bucket = loopBuckets > 0 ? rawBucket % loopBuckets : rawBucket
     let key = "video|\(uri)|\(bucket)|\(Int(extent.width))x\(Int(extent.height))|\(fit ? "fit" : "fill")"
     if let cached = videoFrameCache.get(key) { return cached }
     let asset = AVURLAsset(url: Self.resolveURL(uri))
-    let duration = asset.duration.seconds
+    // Synchronous asset property access can raise on a corrupt
+    // plate file; a raise reads as a failed plate (gradient).
+    var loadedDuration = 0.0
+    var loadedTrackSize: CGSize?
+    let loadException = MvmtExceptionGuard.catching {
+      loadedDuration = asset.duration.seconds
+      if let track = asset.tracks(withMediaType: .video).first {
+        loadedTrackSize = track.naturalSize.applying(track.preferredTransform)
+      }
+    }
+    guard loadException == nil else { return nil }
+    let duration = loadedDuration
     var sample = Double(bucket) / 30
     if loopBuckets > 0 {
       // Container shorter than the nominal loop: pull the sample
@@ -2431,18 +2544,22 @@ final class MvmtTransitionRenderer {
     // generator to upscale.
     let plate = plateExtent(extent)
     var maximumSize = plate.size
-    if let track = asset.tracks(withMediaType: .video).first {
-      let natural = track.naturalSize.applying(track.preferredTransform)
+    if let natural = loadedTrackSize {
       let srcW = abs(natural.width)
       let srcH = abs(natural.height)
-      if srcW > 0, srcH > 0 {
+      if srcW.isFinite, srcH.isFinite, srcW > 0, srcH > 0,
+        srcW <= 8192, srcH <= 8192
+      {
         let placementScale = fit
           ? min(plate.width / srcW, plate.height / srcH)
           : max(plate.width / srcW, plate.height / srcH)
         let decodeScale = min(1, placementScale)
+        // Floor at 2px: an extreme-aspect plate can round a
+        // dimension to 0, and a zero maximumSize is invalid
+        // generator input.
         maximumSize = CGSize(
-          width: (srcW * decodeScale).rounded(),
-          height: (srcH * decodeScale).rounded())
+          width: max(2, (srcW * decodeScale).rounded()),
+          height: max(2, (srcH * decodeScale).rounded()))
       }
     }
     generator.maximumSize = maximumSize
@@ -2456,9 +2573,17 @@ final class MvmtTransitionRenderer {
     // the same frame in preview and export.
     generator.requestedTimeToleranceBefore = CMTime(seconds: 0.02, preferredTimescale: 600)
     generator.requestedTimeToleranceAfter = CMTime(seconds: 0.02, preferredTimescale: 600)
-    guard
-      let cgImage = try? generator.copyCGImage(
+    guard sample.isFinite, sample >= 0 else { return nil }
+    // copyCGImage can RAISE as well as throw (corrupt plate,
+    // invalid sample time): a raise reads as a failed plate.
+    var decodedPlate: CGImage?
+    let decodeException = MvmtExceptionGuard.catching {
+      decodedPlate = try? generator.copyCGImage(
         at: CMTime(seconds: sample, preferredTimescale: 600), actualTime: nil)
+    }
+    guard decodeException == nil, let cgImage = decodedPlate,
+      cgImage.width > 0, cgImage.height > 0,
+      cgImage.width <= 8192, cgImage.height <= 8192
     else { return nil }
     let filled = placedPlate(CIImage(cgImage: cgImage), extent: extent, fit: fit)
     // Cost = the decoded frame actually retained (up to the
@@ -2534,7 +2659,9 @@ final class MvmtTransitionRenderer {
         output = masked.composited(over: output).cropped(to: extent)
       }
     }
-    if let noise = noiseImage(seed: 7, step: Int(clockSeconds * 12), extent: extent) {
+    let sweepStep = clockSeconds.isFinite
+      ? Int(min(1_000_000, max(0, clockSeconds * 12))) : 0
+    if let noise = noiseImage(seed: 7, step: sweepStep, extent: extent) {
       let grain = alphaScaled(noise, factor: 0.05, slot: "grain|\(slotSide)")
       output = grain.composited(over: output).cropped(to: extent)
     }

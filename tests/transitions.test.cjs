@@ -22,6 +22,8 @@
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 
 const {
   TRANSITION_CATALOG,
@@ -1221,4 +1223,41 @@ test('inspector: every primary numeric param is slider-ready or universal-owned'
     }
   }
   assert.ok(sliderParams >= 38, `only ${sliderParams} primary numeric sliders`);
+});
+
+test('native preview: instruction copy carries every mvmt field (transition visible in preview)', () => {
+  // Device bug 2026-12-24: a core transition showed in export but
+  // not preview. AVFoundation copies video-composition instructions
+  // for the AVPlayerItem; the superclass copy carries only base
+  // fields, so without a copy(with:) override on
+  // MvmtVideoCompositionInstruction the copy the preview compositor
+  // receives has mvmtParamsInstalled=false and
+  // mvmtCoreTransition=nil, and the span renders as the plain layer
+  // composite (incoming opaque over outgoing = hard cut). The JS
+  // request side is covered above (every catalog kind reaches
+  // transitionInStyleKind); this guards the native carrier: the
+  // override must exist and must assign EVERY stored mvmt* field,
+  // so adding a field without copying it fails here, not on device.
+  const swift = fs.readFileSync(
+    path.join(__dirname, '..', 'modules', 'mvmt-compositor', 'ios', 'MvmtCompositorModule.swift'),
+    'utf8',
+  );
+  const classStart = swift.indexOf('final class MvmtVideoCompositionInstruction');
+  assert.ok(classStart >= 0, 'MvmtVideoCompositionInstruction not found');
+  const classBody = swift.slice(classStart, swift.indexOf('\n}\n', classStart));
+  // Stored fields only: a computed property (mvmtIsPreview) has a
+  // `{` body on its declaration line and derives from stored ones.
+  const fields = [...classBody.matchAll(/^\s+var (mvmt\w+)\b[^\n{]*$/gm)].map((m) => m[1]);
+  assert.ok(fields.includes('mvmtCoreTransition'), 'core transition field present');
+  assert.ok(fields.includes('mvmtParamsInstalled'), 'params-installed field present');
+  const copyStart = classBody.indexOf('override func copy(with zone: NSZone? = nil) -> Any');
+  assert.ok(copyStart >= 0, 'copy(with:) override missing — preview copies lose the transition');
+  const copyBody = classBody.slice(copyStart);
+  for (const field of fields) {
+    assert.match(
+      copyBody,
+      new RegExp(`copied\\.${field}\\s*=\\s*${field}\\b`),
+      `copy(with:) must carry ${field}`,
+    );
+  }
 });

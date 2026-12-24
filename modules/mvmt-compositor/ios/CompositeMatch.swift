@@ -136,19 +136,27 @@ final class ProCompositor {
     Self.statsLock.unlock()
     if let cached { return cached }
 
-    guard extent.width > 0, extent.height > 0 else { return nil }
+    guard extent.width.isFinite, extent.height.isFinite,
+      extent.width > 0, extent.height > 0,
+      extent.width <= 8192, extent.height <= 8192
+    else { return nil }
     let side = 16
     let scaled = plate.transformed(by: CGAffineTransform(
       scaleX: CGFloat(side) / extent.width,
       y: CGFloat(side) / extent.height))
     var bytes = [UInt8](repeating: 0, count: side * side * 4)
     let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)
-    bytes.withUnsafeMutableBytes { raw in
-      guard let base = raw.baseAddress else { return }
-      ciContext.render(
-        scaled, toBitmap: base, rowBytes: side * 4,
-        bounds: CGRect(x: 0, y: 0, width: side, height: side),
-        format: .RGBA8, colorSpace: colorSpace)
+    // Render can raise on a pathological plate graph; a raise
+    // leaves bytes zeroed, which the all-zero check below
+    // already reads as "no stats" (colour match skipped).
+    _ = MvmtExceptionGuard.catching { [self] in
+      bytes.withUnsafeMutableBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        ciContext.render(
+          scaled, toBitmap: base, rowBytes: side * 4,
+          bounds: CGRect(x: 0, y: 0, width: side, height: side),
+          format: .RGBA8, colorSpace: colorSpace)
+      }
     }
     var sumR = 0.0, sumG = 0.0, sumB = 0.0
     var weightSum = 0.0, weightedX = 0.0, weightedY = 0.0

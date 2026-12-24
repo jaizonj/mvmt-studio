@@ -147,6 +147,22 @@ private final class PersonMaskGate {
   }
 }
 
+/// One-shot flag for AVFoundation completions that may fire
+/// after (or never after) a caught NSException: first caller
+/// wins, so a CheckedContinuation is never resumed twice and
+/// never left hanging by a raise.
+private final class PersonMaskOnceFlag {
+  private let lock = NSLock()
+  private var claimed = false
+  func claim() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    if claimed { return false }
+    claimed = true
+    return true
+  }
+}
+
 enum PersonMaskEngine {
   /// Bump when the recipe changes shape; old caches miss + prune.
   /// v4: temporal-consistency pass (warped cut detection,
@@ -254,8 +270,10 @@ enum PersonMaskEngine {
     // a lower tier than the caller asked for.
     let clampedQuality = ["auto", "accurate", "balanced", "fast"].contains(quality)
       ? quality : "auto"
+    // Clamp in Double BEFORE Int(): a huge-but-finite bridge
+    // value (1e308) traps Int() conversion outright.
     let clampedShortEdge = maskShortEdge.isFinite
-      ? min(1440, max(360, Int(maskShortEdge.rounded()) / 2 * 2))
+      ? Int(min(1440, max(360, maskShortEdge.rounded())) / 2) * 2
       : PersonMaskEngine.maskShortEdge
     return Recipe(
       fps: clampedFps, quality: clampedQuality, maskShortEdge: clampedShortEdge)
@@ -338,12 +356,22 @@ enum PersonMaskEngine {
       let value = try? JSONSerialization.jsonObject(with: data),
       let dict = value as? [String: Any],
       (dict["version"] as? NSNumber)?.intValue == recipeVersion,
+      // Bounded, not just positive: a corrupt/hand-edited index
+      // with width 1e9 otherwise reaches CGContext / width*height
+      // arithmetic in the provider and traps or OOMs. Out of
+      // bounds reads as missing, so prepare recomputes.
       ((dict["width"] as? NSNumber)?.intValue ?? 0) > 0,
+      ((dict["width"] as? NSNumber)?.intValue ?? 0) <= 4096,
       ((dict["height"] as? NSNumber)?.intValue ?? 0) > 0,
+      ((dict["height"] as? NSNumber)?.intValue ?? 0) <= 4096,
       ((dict["sampleCount"] as? NSNumber)?.intValue ?? 0) > 0,
-      let bakedFps = (dict["bakedFps"] as? NSNumber)?.doubleValue, bakedFps > 0,
-      let duration = (dict["durationSeconds"] as? NSNumber)?.doubleValue, duration > 0,
-      let frameCount = (dict["frameCount"] as? NSNumber)?.intValue, frameCount > 0,
+      ((dict["sampleCount"] as? NSNumber)?.intValue ?? 0) <= 2_000_000,
+      let bakedFps = (dict["bakedFps"] as? NSNumber)?.doubleValue,
+      bakedFps.isFinite, bakedFps > 0, bakedFps <= 240,
+      let duration = (dict["durationSeconds"] as? NSNumber)?.doubleValue,
+      duration.isFinite, duration > 0, duration <= 86_400,
+      let frameCount = (dict["frameCount"] as? NSNumber)?.intValue,
+      frameCount > 0, frameCount <= 2_000_000,
       // Baked frames span the take (tail pad / missing final
       // midpoint allow one second of slack).
       abs(Double(frameCount) - duration * bakedFps) <= bakedFps,
@@ -506,6 +534,11 @@ enum PersonMaskEngine {
       let entries = try? FileManager.default.contentsOfDirectory(
         at: root, includingPropertiesForKeys: nil)
     else { return 0 }
+    // Drop live providers FIRST: a frame already holding one
+    // decodes through the exception guard and degrades to
+    // unmasked, but no NEW frame should fetch a provider whose
+    // mask.mov is about to be deleted under it.
+    invalidateProviders(takeId: takeId)
     let pinned = pinnedDirectoryNames()
     var removed = 0
     for entry in entries {
@@ -518,7 +551,6 @@ enum PersonMaskEngine {
       if pinned.contains(name) { continue }
       if (try? FileManager.default.removeItem(at: entry)) != nil { removed += 1 }
     }
-    if removed > 0 { invalidateProviders(takeId: takeId) }
     return removed
   }
 
@@ -689,9 +721,16 @@ enum PersonMaskEngine {
     guard
       let duration = try? await asset.load(.duration),
       duration.seconds.isFinite, duration.seconds > 0,
+      // A take is song-length. A corrupt container reporting
+      // hours/days (or a giant natural size) must fail here —
+      // downstream it becomes targetSamples / width*height
+      // allocations and an OOM kill, not a graceful nil.
+      duration.seconds <= 1800,
       let track = (try? await asset.loadTracks(withMediaType: .video))?.first,
       let naturalSize = try? await track.load(.naturalSize),
-      naturalSize.width > 0, naturalSize.height > 0
+      naturalSize.width.isFinite, naturalSize.height.isFinite,
+      naturalSize.width > 0, naturalSize.height > 0,
+      naturalSize.width <= 8192, naturalSize.height <= 8192
     else { return false }
     let durationSeconds = duration.seconds
     // Stored mask size in raw-source coordinates: short edge 540,
@@ -706,8 +745,11 @@ enum PersonMaskEngine {
       scale = Double(recipe.maskLongEdgeCap) / max(naturalW, naturalH)
     }
     func even(_ value: Double) -> Int { max(2, Int((value / 2).rounded()) * 2) }
-    let width = even(naturalW * scale)
-    let height = even(naturalH * scale)
+    // Hard caps independent of the scale math above (extreme
+    // aspect ratios): stored matte never exceeds the recipe's
+    // long-edge cap on either axis.
+    let width = min(recipe.maskLongEdgeCap, even(naturalW * scale))
+    let height = min(recipe.maskLongEdgeCap, even(naturalH * scale))
     let flowWidth = max(2, width / 2)
     let flowHeight = max(2, height / 2)
 
@@ -738,7 +780,7 @@ enum PersonMaskEngine {
     var started = false
     let startException = personMaskAvTry { started = reader.startReading() }
     guard startException == nil, started else { return false }
-    defer { reader.cancelReading() }
+    defer { _ = personMaskAvTry { reader.cancelReading() } }
 
     // Temp work files inside the cache dir; index.json last.
     let rawBlobURL = directory.appendingPathComponent("raw.blob.tmp")
@@ -815,7 +857,16 @@ enum PersonMaskEngine {
     }
     report(0, "segmenting", force: true)
 
-    while let sampleBuffer = output.copyNextSampleBuffer() {
+    // copyNextSampleBuffer is validate-and-throw territory once
+    // the reader has failed/cancelled under us (disk pressure,
+    // corrupt tail): a raise must end the pass as a short take
+    // (held/padded or failed below), never abort the process.
+    while true {
+      var nextBuffer: CMSampleBuffer?
+      let copyException = personMaskAvTry {
+        nextBuffer = output.copyNextSampleBuffer()
+      }
+      guard copyException == nil, let sampleBuffer = nextBuffer else { break }
       if box.isCancelled || Task.isCancelled {
         cleanupTemps()
         return false
@@ -1343,20 +1394,27 @@ enum PersonMaskEngine {
     request.revision = VNGeneratePersonInstanceMaskRequestRevision1
     let handler = VNImageRequestHandler(
       cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
-    do {
-      try handler.perform([request])
-    } catch {
-      return .failed
+    // Vision throws Swift errors for ordinary failures but can
+    // RAISE NSExceptions on degenerate buffers — uncaught, that
+    // is a process abort mid-precompute. Guard both spellings.
+    var performFailed = false
+    let performException = personMaskAvTry {
+      do { try handler.perform([request]) } catch { performFailed = true }
     }
-    guard let observation = request.results?.first else { return .failed }
+    guard performException == nil, !performFailed,
+      let observation = request.results?.first
+    else { return .failed }
     let instances = observation.allInstances
     if instances.isEmpty { return .empty }
     // High-resolution scaled mask for the union of every
     // instance (multi-person in one matte; per-person mattes
     // are a future feature, not a different format).
-    guard
-      let maskBuffer = try? observation.generateScaledMaskForImage(
-        forInstances: instances, from: handler),
+    var scaledMask: CVPixelBuffer?
+    let generateException = personMaskAvTry {
+      scaledMask = try? observation.generateScaledMaskForImage(
+        forInstances: instances, from: handler)
+    }
+    guard generateException == nil, let maskBuffer = scaledMask,
       let bytes = maskBytes(
         pixelBuffer: maskBuffer, ciContext: ciContext,
         width: width, height: height)
@@ -1375,12 +1433,13 @@ enum PersonMaskEngine {
   ) -> [UInt8]? {
     let handler = VNImageRequestHandler(
       cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
-    do {
-      try handler.perform([request])
-    } catch {
-      return nil
+    var performFailed = false
+    let performException = personMaskAvTry {
+      do { try handler.perform([request]) } catch { performFailed = true }
     }
-    guard let observation = request.results?.first else { return nil }
+    guard performException == nil, !performFailed,
+      let observation = request.results?.first
+    else { return nil }
     return maskBytes(
       pixelBuffer: observation.pixelBuffer, ciContext: ciContext,
       width: width, height: height)
@@ -1398,9 +1457,13 @@ enum PersonMaskEngine {
     width: Int,
     height: Int
   ) -> [UInt8]? {
+    guard width > 0, height > 0, width <= 4096, height <= 4096 else { return nil }
     let rawImage = CIImage(cvPixelBuffer: pixelBuffer)
     let extent = rawImage.extent
-    guard extent.width > 0, extent.height > 0 else { return nil }
+    guard extent.width.isFinite, extent.height.isFinite,
+      extent.width > 0, extent.height > 0,
+      extent.width <= 16384, extent.height <= 16384
+    else { return nil }
     let maskImage = MaskEdgeKernels.normalizeMask?.apply(
       extent: extent, roiCallback: { _, rect in rect }, arguments: [rawImage]
     )?.cropped(to: extent) ?? rawImage
@@ -1410,13 +1473,18 @@ enum PersonMaskEngine {
         y: CGFloat(height) / extent.height
       )
     )
-    guard
-      let gray = ciContext.createCGImage(
+    // createCGImage can raise on a pathological graph/extent;
+    // a raise reads as a failed sample (held + repaired), the
+    // same as a nil image.
+    var created: CGImage?
+    let createException = personMaskAvTry {
+      created = ciContext.createCGImage(
         scaled,
         from: CGRect(x: 0, y: 0, width: width, height: height),
         format: .L8,
-        colorSpace: CGColorSpaceCreateDeviceGray()
-      ),
+        colorSpace: CGColorSpaceCreateDeviceGray())
+    }
+    guard createException == nil, let gray = created,
       let data = gray.dataProvider?.data as Data?
     else { return nil }
     let bytesPerRow = gray.bytesPerRow
@@ -1446,6 +1514,7 @@ enum PersonMaskEngine {
   private static func downscaleBuffer(
     _ pixelBuffer: CVPixelBuffer, width: Int, height: Int, ciContext: CIContext
   ) -> CVPixelBuffer? {
+    guard width > 0, height > 0, width <= 4096, height <= 4096 else { return nil }
     var created: CVPixelBuffer?
     let attributes: [String: Any] = [
       kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
@@ -1455,13 +1524,18 @@ enum PersonMaskEngine {
       attributes as CFDictionary, &created)
     guard status == kCVReturnSuccess, let buffer = created else { return nil }
     let image = CIImage(cvPixelBuffer: pixelBuffer)
-    guard image.extent.width > 0, image.extent.height > 0 else { return nil }
+    guard image.extent.width.isFinite, image.extent.height.isFinite,
+      image.extent.width > 0, image.extent.height > 0
+    else { return nil }
     let scaled = image.transformed(
       by: CGAffineTransform(
         scaleX: CGFloat(width) / image.extent.width,
         y: CGFloat(height) / image.extent.height)
     ).cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
-    ciContext.render(scaled, to: buffer)
+    let renderException = personMaskAvTry {
+      ciContext.render(scaled, to: buffer)
+    }
+    guard renderException == nil else { return nil }
     return buffer
   }
 
@@ -1489,22 +1563,27 @@ enum PersonMaskEngine {
       request.revision = 2
     }
     let handler = VNImageRequestHandler(cvPixelBuffer: target, options: [:])
-    do {
-      try handler.perform([request])
-    } catch {
-      return nil
+    var performFailed = false
+    let performException = personMaskAvTry {
+      do { try handler.perform([request]) } catch { performFailed = true }
     }
-    guard let observation = request.results?.first else { return nil }
+    guard performException == nil, !performFailed,
+      let observation = request.results?.first
+    else { return nil }
     let buffer = observation.pixelBuffer
     let bufferWidth = CVPixelBufferGetWidth(buffer)
     let bufferHeight = CVPixelBufferGetHeight(buffer)
     guard bufferWidth > 0, bufferHeight > 0,
+      flowWidth > 0, flowHeight > 0,
       CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_TwoComponent16Half
     else { return nil }
     CVPixelBufferLockBaseAddress(buffer, .readOnly)
     defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
     guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
     let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+    // TwoComponent16Half = 4 bytes/px; a short row stride would
+    // read past the buffer in the sampling loop below.
+    guard bytesPerRow >= bufferWidth * 4 else { return nil }
     var flow = [Int8](repeating: 0, count: flowWidth * flowHeight * 2)
     for y in 0..<flowHeight {
       let sourceY = min(bufferHeight - 1, y * bufferHeight / flowHeight)
@@ -1515,8 +1594,13 @@ enum PersonMaskEngine {
         let dx = Double(Float(row[sourceX * 2])) * displacementScaleX
         let dy = Double(Float(row[sourceX * 2 + 1])) * displacementScaleY
         let offset = (y * flowWidth + x) * 2
-        flow[offset] = Int8(min(127, max(-127, Int(dx.rounded()))))
-        flow[offset + 1] = Int8(min(127, max(-127, Int(dy.rounded()))))
+        // Vision flow can carry NaN/Inf on degenerate frames;
+        // Int(NaN) / Int(Inf) TRAPS — clamp in Double first and
+        // read non-finite as zero motion.
+        flow[offset] = Int8(
+          dx.isFinite ? min(127, max(-127, dx.rounded())) : 0)
+        flow[offset + 1] = Int8(
+          dy.isFinite ? min(127, max(-127, dy.rounded())) : 0)
       }
     }
     return flow
@@ -1705,6 +1789,9 @@ enum PersonMaskEngine {
   private static func sampleMask(
     _ mask: [UInt8], width: Int, height: Int, x: Float, y: Float
   ) -> Float {
+    guard width > 0, height > 0, mask.count >= width * height,
+      x.isFinite, y.isFinite
+    else { return 0 }
     let clampedX = min(Float(width - 1), max(0, x))
     let clampedY = min(Float(height - 1), max(0, y))
     let x0 = Int(clampedX)
@@ -1758,7 +1845,9 @@ enum PersonMaskEngine {
     forward: [Int8], backward: [Int8], cellX: Int, cellY: Int,
     flowWidth: Int, flowHeight: Int, width: Int, height: Int
   ) -> Float {
-    guard forward.count >= flowWidth * flowHeight * 2,
+    guard flowWidth > 0, flowHeight > 0,
+      cellX >= 0, cellX < flowWidth, cellY >= 0, cellY < flowHeight,
+      forward.count >= flowWidth * flowHeight * 2,
       backward.count >= flowWidth * flowHeight * 2
     else { return 0 }
     let offset = (cellY * flowWidth + cellX) * 2
@@ -1827,7 +1916,10 @@ enum PersonMaskEngine {
     forwardFlow: [Int8]?, backwardFlow: [Int8]?,
     width: Int, height: Int, flowWidth: Int, flowHeight: Int
   ) -> [UInt8] {
-    guard forwardWarp.count == backwardWarp.count else { return forwardWarp }
+    guard width > 0, height > 0, flowWidth > 0, flowHeight > 0,
+      forwardWarp.count == width * height,
+      backwardWarp.count == width * height
+    else { return forwardWarp }
     guard let forwardFlow, let backwardFlow else {
       if forwardFlow != nil { return forwardWarp }
       if backwardFlow != nil { return backwardWarp }
@@ -1870,7 +1962,9 @@ enum PersonMaskEngine {
     _ mask: [UInt8], flow: [Int8]?, scale: Float,
     width: Int, height: Int, flowWidth: Int, flowHeight: Int
   ) -> [UInt8] {
-    guard let flow, flow.count >= flowWidth * flowHeight * 2 else { return mask }
+    guard width > 0, height > 0, mask.count == width * height,
+      let flow, flow.count >= flowWidth * flowHeight * 2
+    else { return mask }
     var out = [UInt8](repeating: 0, count: mask.count)
     for y in 0..<height {
       for x in 0..<width {
@@ -1919,6 +2013,9 @@ enum PersonMaskEngine {
     current: [UInt8], warpedState: [UInt8], flow: [Int8]?,
     width: Int, height: Int, flowWidth: Int, flowHeight: Int
   ) -> [UInt8] {
+    guard width > 0, height > 0, current.count == width * height,
+      warpedState.count == width * height
+    else { return current }
     var out = [UInt8](repeating: 0, count: current.count)
     let flowValid = flow != nil && (flow?.count ?? 0) >= flowWidth * flowHeight * 2
     for y in 0..<height {
@@ -2097,6 +2194,15 @@ enum PersonMaskEngine {
     else { return nil }
     stampUsed(directory: directory)
     providersLock.lock()
+    // Two render threads can miss + create concurrently; keep
+    // the first registered provider so prune protection and
+    // the frame cache stay singular per take+recipe.
+    if let existing = providers[key] {
+      providerOrder.removeAll { $0 == key }
+      providerOrder.append(key)
+      providersLock.unlock()
+      return existing
+    }
     providers[key] = created
     providerOrder.removeAll { $0 == key }
     providerOrder.append(key)
@@ -2248,8 +2354,22 @@ private final class MaskVideoWriter {
   private let fps: Double
 
   init?(url: URL, width: Int, height: Int, fps: Double, bitrate: Int) {
+    // Every AVFoundation call in this writer is validate-and-
+    // THROW territory (the writer/input initialisers validate
+    // settings, add/startWriting/startSession validate state):
+    // a raise here previously aborted the whole app during mask
+    // bake. All of it runs inside personMaskAvTry; any raise
+    // reads as "writer unavailable" and preparation fails into
+    // the unmasked fallback.
+    guard width > 0, height > 0, width <= 4096, height <= 4096,
+      fps.isFinite, fps > 0, fps <= 240, bitrate > 0
+    else { return nil }
     try? FileManager.default.removeItem(at: url)
-    guard let writer = try? AVAssetWriter(outputURL: url, fileType: .mov) else { return nil }
+    var createdWriter: AVAssetWriter?
+    let writerException = personMaskAvTry {
+      createdWriter = try? AVAssetWriter(outputURL: url, fileType: .mov)
+    }
+    guard writerException == nil, let writer = createdWriter else { return nil }
     func settings(codec: AVVideoCodecType) -> [String: Any] {
       [
         AVVideoCodecKey: codec,
@@ -2264,25 +2384,43 @@ private final class MaskVideoWriter {
     }
     var codec = AVVideoCodecType.hevc
     var outputSettings = settings(codec: codec)
-    if !writer.canApply(outputSettings: outputSettings, forMediaType: .video) {
+    var canApply = false
+    _ = personMaskAvTry {
+      canApply = writer.canApply(outputSettings: outputSettings, forMediaType: .video)
+    }
+    if !canApply {
       codec = .h264
       outputSettings = settings(codec: codec)
-      guard writer.canApply(outputSettings: outputSettings, forMediaType: .video)
-      else { return nil }
+      canApply = false
+      _ = personMaskAvTry {
+        canApply = writer.canApply(outputSettings: outputSettings, forMediaType: .video)
+      }
+      guard canApply else { return nil }
     }
-    let input = AVAssetWriterInput(mediaType: .video, outputSettings: outputSettings)
-    input.expectsMediaDataInRealTime = false
-    let adaptor = AVAssetWriterInputPixelBufferAdaptor(
-      assetWriterInput: input,
-      sourcePixelBufferAttributes: [
-        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-        kCVPixelBufferWidthKey as String: width,
-        kCVPixelBufferHeightKey as String: height,
-      ])
-    guard writer.canAdd(input) else { return nil }
-    writer.add(input)
-    guard writer.startWriting() else { return nil }
-    writer.startSession(atSourceTime: .zero)
+    var createdInput: AVAssetWriterInput?
+    var createdAdaptor: AVAssetWriterInputPixelBufferAdaptor?
+    var started = false
+    let setupException = personMaskAvTry {
+      let input = AVAssetWriterInput(mediaType: .video, outputSettings: outputSettings)
+      input.expectsMediaDataInRealTime = false
+      let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+        assetWriterInput: input,
+        sourcePixelBufferAttributes: [
+          kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+          kCVPixelBufferWidthKey as String: width,
+          kCVPixelBufferHeightKey as String: height,
+        ])
+      guard writer.canAdd(input) else { return }
+      writer.add(input)
+      guard writer.startWriting() else { return }
+      writer.startSession(atSourceTime: .zero)
+      createdInput = input
+      createdAdaptor = adaptor
+      started = true
+    }
+    guard setupException == nil, started,
+      let input = createdInput, let adaptor = createdAdaptor
+    else { return nil }
     self.writer = writer
     self.input = input
     self.adaptor = adaptor
@@ -2306,6 +2444,13 @@ private final class MaskVideoWriter {
     CVPixelBufferLockBaseAddress(buffer, [])
     if let base = CVPixelBufferGetBaseAddress(buffer) {
       let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+      guard bytesPerRow >= width * 4,
+        CVPixelBufferGetWidth(buffer) >= width,
+        CVPixelBufferGetHeight(buffer) >= height
+      else {
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        return false
+      }
       let rows = base.assumingMemoryBound(to: UInt8.self)
       for y in 0..<height {
         let row = rows.advanced(by: y * bytesPerRow)
@@ -2320,18 +2465,41 @@ private final class MaskVideoWriter {
       }
     }
     CVPixelBufferUnlockBaseAddress(buffer, [])
+    // Bounded wait: a wedged writer (disk full, encoder fault)
+    // must fail the bake, not hang preparation forever holding
+    // the one-at-a-time gate.
+    var waitedMs = 0
     while !input.isReadyForMoreMediaData {
       if writer.status == .failed || writer.status == .cancelled { return false }
+      if waitedMs >= 30_000 { return false }
       try? await Task.sleep(nanoseconds: 5_000_000)
+      waitedMs += 5
     }
+    guard writer.status == .writing, frameIndex >= 0 else { return false }
     let time = CMTime(seconds: Double(frameIndex) / fps, preferredTimescale: 600)
-    return adaptor.append(buffer, withPresentationTime: time)
+    // adaptor.append RAISES when the writer is no longer writing
+    // or the time is invalid for the session — exactly the
+    // states a failing bake is in. A raise reads as false.
+    var appended = false
+    let appendException = personMaskAvTry {
+      appended = adaptor.append(buffer, withPresentationTime: time)
+    }
+    return appendException == nil && appended
   }
 
   func finish() async -> Bool {
-    input.markAsFinished()
+    _ = personMaskAvTry { input.markAsFinished() }
+    // finishWriting can raise; if it does, its completion may
+    // never fire (hang) or may still fire later (double-resume
+    // crash). Resume through a once-flag either way.
+    let once = PersonMaskOnceFlag()
     await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-      writer.finishWriting {
+      let finishException = personMaskAvTry {
+        writer.finishWriting {
+          if once.claim() { continuation.resume() }
+        }
+      }
+      if finishException != nil, once.claim() {
         continuation.resume()
       }
     }
@@ -2383,10 +2551,16 @@ final class PersonMaskProvider {
       let value = try? JSONSerialization.jsonObject(with: data),
       let dict = value as? [String: Any],
       (dict["version"] as? NSNumber)?.intValue == PersonMaskEngine.recipeVersion,
-      let width = (dict["width"] as? NSNumber)?.intValue, width > 0,
-      let height = (dict["height"] as? NSNumber)?.intValue, height > 0,
-      let bakedFps = (dict["bakedFps"] as? NSNumber)?.doubleValue, bakedFps > 0,
-      let frameCount = (dict["frameCount"] as? NSNumber)?.intValue, frameCount > 0
+      // Same bounds as readIndex: a corrupt index must not
+      // reach CGContext / width*height in frameImage.
+      let width = (dict["width"] as? NSNumber)?.intValue,
+      width > 0, width <= 4096,
+      let height = (dict["height"] as? NSNumber)?.intValue,
+      height > 0, height <= 4096,
+      let bakedFps = (dict["bakedFps"] as? NSNumber)?.doubleValue,
+      bakedFps.isFinite, bakedFps > 0, bakedFps <= 240,
+      let frameCount = (dict["frameCount"] as? NSNumber)?.intValue,
+      frameCount > 0, frameCount <= 2_000_000
     else { return nil }
     let videoURL = directory.appendingPathComponent("mask.mov")
     guard FileManager.default.fileExists(atPath: videoURL.path) else { return nil }
@@ -2396,8 +2570,11 @@ final class PersonMaskProvider {
     self.sampleFps = (dict["sampleFps"] as? NSNumber)?.doubleValue ?? bakedFps / 2
     self.bakedFps = bakedFps
     self.frameCount = frameCount
-    self.durationSeconds = (dict["durationSeconds"] as? NSNumber)?.doubleValue
-      ?? Double(frameCount) / bakedFps
+    let manifestDuration = (dict["durationSeconds"] as? NSNumber)?.doubleValue
+    self.durationSeconds =
+      manifestDuration.flatMap {
+        $0.isFinite && $0 > 0 && $0 <= 86_400 ? $0 : nil
+      } ?? Double(frameCount) / bakedFps
     self.bakedCoverage =
       (dict["coverage"] as? [Any])?.compactMap { ($0 as? NSNumber)?.doubleValue } ?? []
     self.cutFrames = Set(
@@ -2507,10 +2684,18 @@ final class PersonMaskProvider {
     lock.unlock()
     guard index >= 0, index < frameCount else { return nil }
     // Exact-frame decode; the generator is not thread-safe.
+    // copyCGImage can RAISE (deleted/corrupt mask.mov under a
+    // live provider — invalidate during playback) as well as
+    // throw; a raise reads as a missing frame, and the stage
+    // degrades to the unmasked foreground.
     decodeLock.lock()
     let time = CMTime(seconds: Double(index) / bakedFps, preferredTimescale: 600)
-    let decoded = try? generator.copyCGImage(at: time, actualTime: nil)
+    var decodedImage: CGImage?
+    let decodeException = personMaskAvTry {
+      decodedImage = try? generator.copyCGImage(at: time, actualTime: nil)
+    }
     decodeLock.unlock()
+    let decoded = decodeException == nil ? decodedImage : nil
     guard let decoded,
       let context = CGContext(
         data: nil, width: width, height: height,
@@ -2538,6 +2723,15 @@ final class PersonMaskProvider {
     guard let gray = context.makeImage() else { return nil }
     let image = CIImage(cgImage: gray)
     lock.lock()
+    // A racing thread may have decoded + cached this index
+    // while we decoded: keep ONE order entry (duplicates made
+    // eviction remove a live frame and churn re-decodes).
+    if let existing = frameCache[index] {
+      frameOrder.removeAll { $0 == index }
+      frameOrder.append(index)
+      lock.unlock()
+      return existing
+    }
     if let coverage { measuredCoverage[index] = coverage }
     frameCache[index] = image
     frameOrder.append(index)
@@ -2558,6 +2752,7 @@ final class PersonMaskProvider {
     lock.lock()
     frameCache.removeAll()
     frameOrder.removeAll()
+    measuredCoverage.removeAll()
     lock.unlock()
   }
 }
