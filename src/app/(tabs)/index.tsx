@@ -1,26 +1,54 @@
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { Image } from 'expo-image';
 import { router } from 'expo-router';
-import { useEffect, useRef } from 'react';
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import { useEffect, useRef, useState } from 'react';
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { EmptyState } from '../../components/ui/EmptyState';
-import { PrimaryButton } from '../../components/ui/PrimaryButton';
-import { ProjectCard } from '../../components/ui/ProjectCard';
-import { SectionHeader } from '../../components/ui/SectionHeader';
+import { hapticSelection } from '../../lib/haptics';
+import { projectResumeRoute, projectStageLabel } from '../../lib/projectResume';
+import { getCachedThumbnail, loadThumbnails } from '../../lib/thumbnails';
 import { useStudio } from '../../store/StudioContext';
-import { colors, spacing, type as typeScale } from '../../theme';
+import { colors, formatTime, radius, spacing, type as typeScale } from '../../theme';
+import type { Project } from '../../types';
 
 /**
- * Studio home — the front door (Overhaul IA, docs/DESIGN_SYSTEM.md §3.1).
- * A creative workspace, not a dashboard: wordmark, one prominent
- * New Project action, Continue with real media, Recent as visual cards.
- * No stats, no clutter.
+ * Studio home — dark redesign (mvmt-redesign-dark-v2/01-studio-home).
+ * Black, media-dominant, four groups only: wordmark, one large recent
+ * project, one teal New Video button, and the tab bar. No settings
+ * gear and no Recent list here — Projects and Settings are tabs.
  */
+
+/** First take's opening frame, loaded once and cached (same source ProjectCard uses). */
+function useProjectThumbnail(project: Project | null) {
+  const thumbUri = project?.takes[0]?.uri;
+  const [, setThumbTick] = useState(0);
+
+  useEffect(() => {
+    if (!thumbUri) return;
+    if (getCachedThumbnail(thumbUri, 0) !== undefined) return;
+    let alive = true;
+    loadThumbnails(thumbUri, [0]).then(() => {
+      if (alive) setThumbTick((n) => n + 1);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [thumbUri]);
+
+  return thumbUri ? getCachedThumbnail(thumbUri, 0) : null;
+}
+
+/** Song-region length for the hero meta line, when known. */
+function projectDuration(project: Project): number | null {
+  return project.trackRegion.durationSeconds ?? project.track?.durationSeconds ?? null;
+}
+
 export default function StudioHome() {
   const insets = useSafeAreaInsets();
   const studio = useStudio();
   const { activeProject, projects, hydrated } = studio;
+  const heroThumb = useProjectThumbnail(activeProject);
 
   // Open straight into the camera (Jaizon, 2026-11-09: "the app
   // doesn't open with the camera running"). With an active project,
@@ -46,95 +74,144 @@ export default function StudioHome() {
     router.push('/project/record');
   };
 
-  const openProject = (id: string) => {
-    studio.openProject(id);
-    router.push('/project/record');
+  const openProject = (project: Project) => {
+    hapticSelection();
+    studio.openProject(project.id);
+    // Quick resume: land where the work left off (Editor once takes
+    // exist, Record before that) instead of always the camera. The
+    // cold-launch fresh-camera behaviour above is untouched.
+    router.push(projectResumeRoute(project));
   };
 
   const isEmpty = hydrated && projects.length === 0;
-  const recent = projects.filter((p) => p.id !== activeProject?.id).slice(0, 5);
-  const hasMoreRecent = projects.filter((p) => p.id !== activeProject?.id).length > recent.length;
+  const heroDuration = activeProject ? projectDuration(activeProject) : null;
 
   return (
     <ScrollView
       style={styles.root}
-      contentContainerStyle={{ paddingTop: insets.top + spacing.xxxl, paddingBottom: spacing.xxxl }}>
-      <View style={styles.hero}>
-        <View style={styles.eyebrowRow}>
-          <View style={styles.eyebrowDot} />
-          <Text style={styles.eyebrow}>MUSIC VIDEO STUDIO</Text>
+      contentContainerStyle={{ paddingTop: insets.top + spacing.xl, paddingBottom: spacing.xxxl }}>
+      <View style={styles.header}>
+        <View accessibilityLabel="MVMT Studio">
+          <Text style={styles.wordmark}>MVMT</Text>
+          <Text style={styles.wordmarkSub}>STUDIO</Text>
         </View>
-        <Image
-          source={require('../../../assets/logo-lockup.png')}
-          style={styles.wordmark}
-          contentFit="contain"
-          accessibilityLabel="MVMT Studio"
-        />
-        <Text style={styles.tagline}>Your song. Your performance. One cut.</Text>
       </View>
 
       {isEmpty ? (
-        <View style={styles.section}>
-          <EmptyState
-            icon="musical-notes-outline"
-            title="Make your first music video"
-            body="Pick a song, record yourself performing it, and MVMT cuts the takes together for you."
-            actionLabel="New Project"
-            actionIcon="add"
-            onAction={startNewProject}
-          />
+        <View style={styles.empty}>
+          <Text style={styles.emptyTitle}>Make your first music video</Text>
+          <Text style={styles.emptyBody}>
+            Pick a song, record yourself performing it, and MVMT cuts the takes together for you.
+          </Text>
+          <NewVideoButton onPress={startNewProject} />
         </View>
       ) : (
         <>
-          <View style={styles.section}>
-            <PrimaryButton label="New Project" icon="add" onPress={startNewProject} />
-            <Text style={styles.newProjectHint}>Pick a song and start recording — takes a minute to set up.</Text>
-          </View>
-
           {hydrated && activeProject ? (
-            <View style={styles.section}>
-              <SectionHeader title="Continue" />
-              <ProjectCard project={activeProject} variant="hero" onPress={() => openProject(activeProject.id)} />
-            </View>
+            <Pressable
+              onPress={() => openProject(activeProject)}
+              accessibilityRole="button"
+              accessibilityLabel={`Continue ${activeProject.name}. ${projectStageLabel(activeProject)}`}
+              style={({ pressed }) => [styles.hero, pressed && styles.heroPressed]}>
+              {heroThumb ? (
+                <Image source={heroThumb} style={styles.heroImage} contentFit="cover" transition={150} />
+              ) : (
+                <View style={[styles.heroImage, styles.heroPlaceholder]}>
+                  <Ionicons name="musical-notes" size={40} color={colors.labelTertiary} />
+                </View>
+              )}
+              <View style={styles.recentBadge}>
+                <Text style={styles.recentBadgeText}>RECENT</Text>
+              </View>
+              <View style={styles.heroMeta}>
+                <Text style={styles.heroName} numberOfLines={1}>
+                  {activeProject.name}
+                  {heroDuration !== null ? ` · ${formatTime(heroDuration)}` : ''}
+                </Text>
+              </View>
+            </Pressable>
           ) : null}
 
-          {hydrated && recent.length > 0 ? (
-            <View style={styles.section}>
-              <SectionHeader
-                title="Recent projects"
-                actionLabel={hasMoreRecent ? 'See all' : undefined}
-                onAction={hasMoreRecent ? () => router.push('/projects') : undefined}
-              />
-              <View style={styles.recentList}>
-                {recent.map((project) => (
-                  <ProjectCard key={project.id} project={project} onPress={() => openProject(project.id)} />
-                ))}
-              </View>
-            </View>
-          ) : null}
+          <View style={styles.cta}>
+            <NewVideoButton onPress={startNewProject} />
+          </View>
         </>
       )}
     </ScrollView>
   );
 }
 
+/** The one primary action: full-width teal pill (accent token). */
+function NewVideoButton({ onPress }: { onPress: () => void }) {
+  return (
+    <Pressable
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityLabel="New Video"
+      style={({ pressed }) => [styles.newVideo, pressed && styles.newVideoPressed]}>
+      <Ionicons name="add" size={22} color={colors.onAccent} />
+      <Text style={styles.newVideoLabel}>New Video</Text>
+    </Pressable>
+  );
+}
+
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.base },
-  hero: { paddingHorizontal: spacing.xl, marginBottom: spacing.xxl },
-  eyebrowRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, marginBottom: spacing.md },
-  eyebrowDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: colors.accent },
-  eyebrow: { ...typeScale.caption, color: colors.labelSecondary, letterSpacing: 1.6 },
-  // The brand lockup image (assets/logo-lockup.png, 363×175) sits
-  // where the text wordmark used to — same spot in the hero, same
-  // left alignment as the eyebrow and tagline around it.
-  wordmark: { width: 190, aspectRatio: 363 / 175 },
-  tagline: { ...typeScale.subhead, color: colors.labelSecondary, marginTop: spacing.sm, lineHeight: 21 },
-  section: { paddingHorizontal: spacing.xl, marginBottom: spacing.xxl },
-  newProjectHint: {
-    ...typeScale.footnote,
-    color: colors.labelTertiary,
-    textAlign: 'center',
-    marginTop: spacing.md,
+
+  header: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    paddingHorizontal: spacing.xl,
+    marginBottom: spacing.xxxl,
   },
-  recentList: { gap: spacing.md },
+  wordmark: { fontSize: 34, fontWeight: '500', letterSpacing: 1, color: colors.label, lineHeight: 38 },
+  wordmarkSub: { fontSize: 11, fontWeight: '500', letterSpacing: 6, color: colors.labelSecondary, marginTop: 2 },
+
+  hero: {
+    marginHorizontal: spacing.xl,
+    borderRadius: radius.sheet,
+    overflow: 'hidden',
+    backgroundColor: colors.card,
+  },
+  heroPressed: { opacity: 0.92 },
+  heroImage: { width: '100%', aspectRatio: 0.86 },
+  heroPlaceholder: { alignItems: 'center', justifyContent: 'center', backgroundColor: colors.elevated },
+  recentBadge: {
+    position: 'absolute',
+    top: spacing.md,
+    right: spacing.md,
+    backgroundColor: colors.material,
+    borderRadius: radius.sm,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 4,
+  },
+  recentBadgeText: { fontSize: 11, fontWeight: '600', letterSpacing: 1.2, color: colors.label },
+  heroMeta: {
+    position: 'absolute',
+    left: spacing.lg,
+    right: spacing.lg,
+    bottom: spacing.lg,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+  },
+  heroName: { ...typeScale.headline, fontSize: 19, color: colors.label, flexShrink: 1 },
+
+  cta: { paddingHorizontal: spacing.xl, marginTop: spacing.xxl },
+  newVideo: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.sm,
+    backgroundColor: colors.accent,
+    borderRadius: radius.pill,
+    minHeight: 60,
+    paddingHorizontal: spacing.xl,
+  },
+  newVideoPressed: { opacity: 0.88, transform: [{ scale: 0.98 }] },
+  newVideoLabel: { fontSize: 19, fontWeight: '600', color: colors.onAccent },
+
+  empty: { paddingHorizontal: spacing.xl, paddingTop: spacing.xxxl, gap: spacing.md },
+  emptyTitle: { ...typeScale.title2, color: colors.label },
+  emptyBody: { ...typeScale.subhead, color: colors.labelSecondary, lineHeight: 21, marginBottom: spacing.lg },
 });

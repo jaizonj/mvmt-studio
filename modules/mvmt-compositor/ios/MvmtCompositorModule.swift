@@ -40,11 +40,128 @@ struct CompositeClipRecord: Record {
   @Field
   var transitionInHalfSeconds: Double? = nil
 
+  /// True catalog kind (src/lib/transitions.ts / edl.ts inspector
+  /// kinds); transitionInKind is the legacy fallback. The core
+  /// GPU engine (Transitions.swift) prefers this field.
+  @Field
+  var transitionInStyleKind: String? = nil
+
+  /// Effect strength 0..1.
+  @Field
+  var transitionInIntensity: Double? = nil
+
+  /// Travel direction: 'left' | 'right' | 'up' | 'down'.
+  @Field
+  var transitionInDirection: String? = nil
+
+  /// Auto Mode picked this transition (kind already resolved).
+  @Field
+  var transitionInAuto: Bool? = nil
+
+  /// 'stable' = background continuity across this boundary.
+  @Field
+  var backgroundContinuity: String? = nil
+
+  /// Location jump-cut on the beat (background hard-swap).
+  @Field
+  var locationJumpCutOnBeat: Bool? = nil
+
+  /// Jump-cut beat offset from the boundary, EDL frames.
+  @Field
+  var locationJumpCutOffsetFrames: Double? = nil
+
+  /// Resolved catalog params as JSON (edl.ts transitionInParams).
+  @Field
+  var transitionInParamsJson: String? = nil
+
+  @Field
+  var transitionInSeed: Double? = nil
+
+  @Field
+  var transitionInEasing: String? = nil
+
+  @Field
+  var transitionInMotionBlur: Double? = nil
+
+  @Field
+  var transitionInFocalX: Double? = nil
+
+  @Field
+  var transitionInFocalY: Double? = nil
+
+  @Field
+  var transitionInColorHex: String? = nil
+
+  /// Beat-aligned peak offset from boundary, EDL frames.
+  @Field
+  var transitionInPeakOffsetFrames: Double? = nil
+
+  /// Background mode (transitions.ts): 'continuity' | 'person-only'
+  /// | 'background-only' | 'background-cut'; absent = with-clip.
+  @Field
+  var transitionBackgroundMode: String? = nil
+
+  /// Person-masking background for this clip (Transitions.swift
+  /// stage: mask + background compose BEFORE any transition).
+  @Field
+  var background: CompositeClipBackgroundRecord? = nil
+
+  /// This clip's OWN resolved look (per-take look, stamped by
+  /// withPerTakeLooks in src/lib/backgrounds.ts). Only read when
+  /// `lookIsOverride` is true: then it REPLACES the request-level
+  /// look (the project grade) for this clip's span, and nil is an
+  /// explicit no-grade (the take's Original) even when the
+  /// project is graded. Absent/false = inherit the request grade.
+  @Field
+  var look: LookParamsRecord? = nil
+
+  /// True = `look` above (incl. nil) overrides the request grade.
+  @Field
+  var lookIsOverride: Bool? = nil
+
+  /// Person placement for this clip (Editor → Frame), resolved
+  /// segment > take > project in JS: subject scale 0.5..1.6,
+  /// offsets as canvas fractions (+right/+down). Applied ONCE:
+  /// masked clips read the background payload's copies in the
+  /// Transitions stage (subject + mask move, plate stays), so
+  /// the builder folds these into the layer transform only when
+  /// the clip has NO background (whole-clip reframe). Nil =
+  /// identity, the historical aspect-fill transform.
+  @Field
+  var personScale: Double? = nil
+
+  @Field
+  var personOffsetX: Double? = nil
+
+  @Field
+  var personOffsetY: Double? = nil
+
+  /// Stable take id the precomputed person-mask cache is keyed
+  /// by (preparePersonMasks must use the same id). Nil = keyed
+  /// by file identity only.
+  @Field
+  var takeId: String? = nil
+
   @Field
   var muted: Bool = false
 
   @Field
   var volume: Double = 1.0
+}
+
+/// Background continuity across the boundary INTO a clip: the
+/// legacy 'stable' flag OR any non-'with-clip'
+/// transitionBackgroundMode (continuity / person-only /
+/// background-only / background-cut all stage against a
+/// composition-clock plate). ONE definition for core-kind
+/// routing, the transition descriptor, and body spans — the
+/// body span once read only the legacy flag, so a mode-only
+/// boundary staged its window continuous but its bodies
+/// clip-local, jumping the plate phase at the window edge.
+private func backgroundContinuityStable(into clip: CompositeClipRecord) -> Bool {
+  clip.backgroundContinuity == "stable"
+    || (clip.transitionBackgroundMode != nil
+      && clip.transitionBackgroundMode != "with-clip")
 }
 
 struct CompositeRequestRecord: Record {
@@ -67,6 +184,14 @@ struct CompositeRequestRecord: Record {
   /// Output canvas height in pixels. Default 1920.
   @Field
   var canvasHeight: Int? = nil
+
+  /// Output aspect mode ('9:16' | '16:9' | '4:5' | '1:1' |
+  /// '21:9'). Nil = '9:16'. JS sends the mode's exact export
+  /// canvas (tier-scaled for Balanced/Small); AspectFraming
+  /// repairs a canvas whose ratio disagrees with the mode and
+  /// otherwise leaves the requested size untouched.
+  @Field
+  var aspect: String? = nil
 
   /// Requested frame rate. Default 30 (the EDL grid); the builder
   /// floors the composition's render grid at 60fps regardless — the
@@ -107,23 +232,6 @@ struct CompositeRequestRecord: Record {
   @Field
   var look: LookParamsRecord? = nil
 
-  /// Extra Styles 2.0 (docs/EXTRA-STYLES-2.0.md §6.6): the handle
-  /// of a prepared scene (from `prepareExtraStyleScene`). Preview
-  /// builds attach ExtraStylesCompositor to the composition
-  /// (grade folded in); export builds carry the handle through to
-  /// the post-render transcode instead — the transcode's
-  /// single-instruction composition is where a custom compositor
-  /// and the animation tool already combine freely, while direct
-  /// attachment to the export composition is unproven alongside
-  /// the animation tool in one AVAssetExportSession pass. The
-  /// compositor class is the same either way, so switching to
-  /// direct export attachment later is a one-line change in
-  /// buildComposition + removing the transcode forcing in render.
-  /// Nil = no scene; a stale/unknown handle renders without a
-  /// scene, never a failure.
-  @Field
-  var extraStyleSceneHandle: String? = nil
-
   /// Export size control — RENDER-ONLY fields (read by `render`,
   /// never by the builder): the export session can't take a bitrate,
   /// so when either is set the finished file is transcoded at an
@@ -141,11 +249,65 @@ struct CompositeRequestRecord: Record {
   @Field
   var exportCodec: String? = nil
 
+  /// HQ export tier (docs/HQ-EXPORT.md) — RENDER-ONLY, read by
+  /// render() only. Nil/'standard' = historical single pass.
+  /// 'hq' = multi-pass (clean stage -> grade/lyrics/watermark
+  /// burn-in pass). 'max' = hq + supersampled stage Lanczos-
+  /// downscaled in pass 2. Unknown values render as standard.
+  @Field
+  var exportTier: String? = nil
+
+  /// Stage supersample factor per axis (Max: 1.25, clamped
+  /// 1...1.5 natively). Nil = 1. The delivery canvas stays
+  /// canvasWidth/canvasHeight; only the stage renders larger.
+  @Field
+  var exportSupersample: Double? = nil
+
   /// Auto volume: measure the master song and gain it inside the
   /// composition to −14 LUFS (peaks capped at −1 dBFS). Nil/false =
   /// unity gain, the historical behaviour.
   @Field
   var normalizeVolume: Bool? = nil
+
+  /// Before/after compare INITIAL state (Editor → Scene) —
+  /// PREVIEW-ONLY: the builder seeds a preview build's live
+  /// compare state from it and ignores it entirely on export
+  /// builds (JS renderVideo strips it before the bridge too, so
+  /// it should never arrive on a render at all). Live changes go
+  /// through setPreviewCompare, never a rebuild. Nil = off.
+  @Field
+  var previewCompare: PreviewCompareRecord? = nil
+
+  /// Animate-switch morph INITIAL state — PREVIEW-ONLY, same
+  /// discipline as previewCompare: seeded into a preview
+  /// build's live morph state, ignored on export builds (JS
+  /// renderVideo strips it too). Live amount updates go
+  /// through setPreviewPosterMorph at rAF rate, never a
+  /// rebuild. Nil = no morph.
+  @Field
+  var previewPosterMorph: PreviewPosterMorphRecord? = nil
+}
+
+/// Animate-switch morph state as it crosses the bridge
+/// (mirrors PreviewPosterMorphPayload in src/index.ts):
+/// amount 0..1 scoped to takeIds (empty = all poster clips).
+struct PreviewPosterMorphRecord: Record {
+  @Field
+  var amount: Double = -1
+
+  @Field
+  var takeIds: [String] = []
+}
+
+/// Scene-tab compare state as it crosses the bridge (mirrors
+/// PreviewComparePayload in src/index.ts). Mode is validated
+/// natively (unknown = off); splitX clamps to 0...1.
+struct PreviewCompareRecord: Record {
+  @Field
+  var mode: String = "off"
+
+  @Field
+  var splitX: Double = 0.5
 }
 
 /// The resolved numeric grade of a video look — mirrors
@@ -183,34 +345,129 @@ struct LookParamsRecord: Record {
 
 // MARK: - Preview look compositor
 
-/// The resolved look params LookVideoCompositor grades with.
-/// The composition builder writes the slot whenever it builds a
-/// preview composition with a non-identity look (and points that
-/// composition's customVideoCompositorClass at
-/// LookVideoCompositor); a graded render transcode writes its
-/// pending grade before starting its reader and clears the slot
-/// when the attempt finishes. The compositor reads the slot per
-/// request. Lock-guarded: owners write from their queues while
-/// requests read on AVFoundation's compositor queue. A stale slot
-/// is never observable in previews — a preview composition only
-/// runs the compositor when the builder just set both the class
-/// and the slot for it — and the transcode installs its own grade
-/// explicitly rather than relying on whatever a preview left here.
-enum LookCompositorStore {
-  private static let lock = NSLock()
-  private static var stored: LookParamsRecord?
+/// Per-composition grade/scene params, carried on the instruction
+/// itself (audit P0-1). The custom compositors used to read ONE
+/// process-global slot per frame, so a preview build during an
+/// export transcode (or the transcode's exit-clear during a
+/// preview) silently swapped/cleared the other side's grade —
+/// wrong-look export delivered as success. Now every preview and
+/// transcode instruction carries its own params and the compositor
+/// reads them from the request's instruction, so concurrent
+/// preview/export (and two previews) cannot cross-contaminate.
+/// `mvmtParamsInstalled` distinguishes "params deliberately nil
+/// (identity look)" from an instruction AVFoundation
+/// copied without our subclass fields — only the latter falls
+/// back to the global slot below.
+final class MvmtVideoCompositionInstruction: AVMutableVideoCompositionInstruction {
+  var mvmtParamsInstalled = false
+  /// True only on export builds (buildComposition forExport):
+  /// the transparent background plate renders its solid fallback
+  /// colour instead of the preview checkerboard (MP4, no alpha).
+  var mvmtForExport = false
+  /// Provably a preview frame: params installed by a preview
+  /// build and not an export build. Adaptive preview quality
+  /// (AdaptivePreviewQuality.swift) keys off this — export,
+  /// transcode, and copied instructions are all false, so they
+  /// always render full quality.
+  var mvmtIsPreview: Bool { mvmtParamsInstalled && !mvmtForExport }
+  var mvmtLook: LookParamsRecord?
+  /// Core GPU transition window (Transitions.swift), if any.
+  /// Per-instruction only — no global slot (architecture §4.1).
+  var mvmtCoreTransition: MvmtTransitionDescriptor?
+  /// Body span whose clip needs the mask/background stage.
+  var mvmtSingleClip: MvmtClipLayerDescriptor?
+  /// Scene-tab before/after compare state (Transitions.swift).
+  /// Installed ONLY on preview builds' instructions, shared by
+  /// every instruction of that one preview so JS can flip it
+  /// live; export/transcode instructions carry nil, so no export
+  /// frame can render original/matte/split. Per-instruction only
+  /// — no global slot (audit P0-1).
+  var mvmtCompare: MvmtPreviewCompareState?
+  /// Animate-switch morph state (Transitions.swift). Installed
+  /// ONLY on preview builds' instructions, shared by every
+  /// instruction of that one preview so JS can drive the amount
+  /// live; export/transcode instructions carry nil.
+  var mvmtPosterMorph: MvmtPosterMorphState?
+  /// Max pass 2: Lanczos-downscale the supersampled stage frame
+  /// to the render size inside LookVideoCompositor (the layer
+  /// transform's default sampling is not Lanczos). Only set on
+  /// the transcode's per-grade-span composition, whose source
+  /// is the stage file at the delivery aspect.
+  var mvmtLanczosDownscale = false
+}
 
-  static var current: LookParamsRecord? {
-    get {
-      lock.lock()
-      defer { lock.unlock() }
-      return stored
+/// Fallback slot for the copied-instruction case above, with
+/// export priority: a transcode's params win over any preview
+/// build that lands mid-export (the delivered file must be
+/// right; the preview may show the export grade until the
+/// transcode ends, then the latest preview value takes over).
+/// Preview writes never disturb an in-flight export, and an
+/// export ending restores the preview value instead of clearing
+/// it. Lock-guarded: owners write from their queues while
+/// requests read on AVFoundation's compositor queue.
+final class CompositorSlotStore<Value> {
+  private let lock = NSLock()
+  private var previewValue: Value?
+  private var exportStack: [Value] = []
+
+  var current: Value? {
+    lock.lock()
+    defer { lock.unlock() }
+    return exportStack.last ?? previewValue
+  }
+
+  func setPreview(_ value: Value?) {
+    lock.lock()
+    previewValue = value
+    lock.unlock()
+  }
+
+  func beginExport(_ value: Value) {
+    lock.lock()
+    exportStack.append(value)
+    lock.unlock()
+  }
+
+  func endExport() {
+    lock.lock()
+    if !exportStack.isEmpty {
+      exportStack.removeLast()
     }
-    set {
-      lock.lock()
-      stored = newValue
-      lock.unlock()
+    lock.unlock()
+  }
+}
+
+/// The resolved look params LookVideoCompositor grades with when
+/// an instruction carries none (see MvmtVideoCompositionInstruction).
+enum LookCompositorStore {
+  private static let store = CompositorSlotStore<LookParamsRecord>()
+
+  static var current: LookParamsRecord? { store.current }
+  static func setPreview(_ value: LookParamsRecord?) { store.setPreview(value) }
+  static func beginExport(_ value: LookParamsRecord) { store.beginExport(value) }
+  static func endExport() { store.endExport() }
+}
+
+/// Reused CIFilter instances for the look grade chain (audit
+/// P1-4): allocating up to 6 filters + parameter dictionaries per
+/// frame was the preview lag/heat budget at 60fps. CIFilter is
+/// not thread-safe, so each compositor instance owns one cache
+/// and requests arrive serially per instance (the same discipline
+/// the shared ciContext already relies on); the render inside
+/// startRequest forces evaluation before the next request reuses
+/// a filter, so no lazy graph outlives its frame.
+final class LookGradeFilterCache {
+  private var filters: [String: CIFilter] = [:]
+
+  func filter(named name: String) -> CIFilter? {
+    if let cached = filters[name] {
+      return cached
     }
+    let created = CIFilter(name: name)
+    if let created {
+      filters[name] = created
+    }
+    return created
   }
 }
 
@@ -264,6 +521,16 @@ final class LookVideoCompositor: NSObject, AVVideoCompositing {
   /// changes, per the protocol's contract.
   private var ciContext = CIContext(options: [.useSoftwareRenderer: false])
   private var renderContext: AVVideoCompositionRenderContext?
+  private let gradeFilters = LookGradeFilterCache()
+  /// Per-layer opacity filters: two faded layers in one frame
+  /// graph must not share an instance (lazy CI graph reads the
+  /// filter's current params — masking QA P0-4 discipline).
+  private var opacityFilters: [CIFilter?] = []
+  /// Max pass-2 Lanczos downscale (single layer, single slot —
+  /// the transcode composition has exactly one instruction).
+  private var lanczosFilter: CIFilter?
+  /// Core transitions + mask/background stage (Transitions.swift).
+  private let coreTransitionRenderer = MvmtTransitionRenderer()
 
   func renderContextChanged(_ newRenderContext: AVVideoCompositionRenderContext) {
     renderContext = newRenderContext
@@ -329,6 +596,19 @@ final class LookVideoCompositor: NSObject, AVVideoCompositing {
   }
 
   func startRequest(_ request: AVAsynchronousVideoCompositionRequest) {
+    // Measured frame time for adaptive preview quality +
+    // diagnostics (AdaptivePreviewQuality.swift): graph build +
+    // synchronous render, preview frames drive adaptation,
+    // export frames are counted only.
+    let frameStart = ProcessInfo.processInfo.systemUptime
+    let frameIsPreview =
+      (request.videoCompositionInstruction as? MvmtVideoCompositionInstruction)?
+        .mvmtIsPreview ?? false
+    defer {
+      AdaptivePreviewQuality.shared.recordFrame(
+        durationMs: (ProcessInfo.processInfo.systemUptime - frameStart) * 1000,
+        isPreview: frameIsPreview)
+    }
     autoreleasepool {
       let renderSize = request.renderContext.size
       guard renderSize.width > 0, renderSize.height > 0,
@@ -357,13 +637,69 @@ final class LookVideoCompositor: NSObject, AVVideoCompositing {
         (request.videoCompositionInstruction as? AVVideoCompositionInstruction)?
         .layerInstructions ?? []
       let time = request.compositionTime
-      for layerInstruction in layerInstructions {
+      // Core transition / mask-background span, resolved before
+      // the layer loop: the core renderer fetches and stages the
+      // frames itself (mask+background first, then blend), so
+      // building the plain over-composite is dead GPU graph work.
+      // Rendered FIRST so a nil core image (exception guard,
+      // missing source frame) falls through to the legacy layer
+      // composite below — unmasked foreground, NEVER the black
+      // base (masking QA P0-5; previously the loop was skipped on
+      // coreHandlesFrame alone and a nil core finished black).
+      let coreHandlesFrame =
+        (request.videoCompositionInstruction as? MvmtVideoCompositionInstruction)
+        .map { $0.mvmtCoreTransition != nil || $0.mvmtSingleClip != nil } ?? false
+      let coreImage = coreHandlesFrame
+        ? coreTransitionRenderer.render(request: request, extent: renderExtent)
+        : nil
+      for (layerIndex, layerInstruction) in layerInstructions.enumerated() {
+        if coreImage != nil { break }
+        // A fully transparent layer contributes nothing to the
+        // plain composite (crossfade tail start / dip boundary
+        // frame): skip its source wrap, matrix, transform and
+        // over node. Creative layers keep their slots — the
+        // effect reads them positionally as [outgoing, incoming].
+        let opacity = layerOpacity(layerInstruction, at: time)
+        if opacity <= 0.001 {
+          continue
+        }
         guard
           let sourceBuffer = request.sourceFrame(byTrackID: layerInstruction.trackID)
         else { continue }
         let sourceImage = CIImage(cvPixelBuffer: sourceBuffer)
         let sourceExtent = sourceImage.extent
         var image = sourceImage
+        // Max pass 2 (mvmtLanczosDownscale): the source is the
+        // supersampled stage file at the delivery aspect, so a
+        // true Lanczos scale to the render extent replaces the
+        // layer transform entirely (its default sampling is not
+        // Lanczos). Aspect mismatch >2% falls through to the
+        // transform path — never a stretched frame.
+        var lanczosApplied = false
+        let wantsLanczos =
+          (request.videoCompositionInstruction as? MvmtVideoCompositionInstruction)?
+          .mvmtLanczosDownscale ?? false
+        if wantsLanczos, sourceExtent.width > renderSize.width,
+          sourceExtent.height > renderSize.height,
+          abs(sourceExtent.width / sourceExtent.height
+            - renderSize.width / renderSize.height)
+            / (renderSize.width / renderSize.height) < 0.02
+        {
+          if lanczosFilter == nil {
+            lanczosFilter = CIFilter(name: "CILanczosScaleTransform")
+          }
+          if let lanczosFilter {
+            let scaleX = renderSize.width / sourceExtent.width
+            let scaleY = renderSize.height / sourceExtent.height
+            lanczosFilter.setValue(sourceImage, forKey: kCIInputImageKey)
+            lanczosFilter.setValue(scaleX, forKey: "inputScale")
+            lanczosFilter.setValue(scaleY / scaleX, forKey: "inputAspectRatio")
+            if let scaled = lanczosFilter.outputImage {
+              image = scaled.cropped(to: renderExtent)
+              lanczosApplied = true
+            }
+          }
+        }
 
         // No crop handling: the EDL builder never sets a crop
         // ramp on its layer instructions (full frames only), and
@@ -374,19 +710,30 @@ final class LookVideoCompositor: NSObject, AVVideoCompositing {
 
         // Opacity: CI works premultiplied, so scale all four
         // components — the over-composite then blends by exactly
-        // the layer's opacity factor.
-        let opacity = layerOpacity(layerInstruction, at: time)
+        // the layer's opacity factor. (`opacity` was resolved at
+        // the top of the loop for the transparent-layer skip.)
         if opacity < 0.999 {
           let factor = CGFloat(max(0, min(1, opacity)))
-          image = image.applyingFilter(
-            "CIColorMatrix",
-            parameters: [
-              "inputRVector": CIVector(x: factor, y: 0, z: 0, w: 0),
-              "inputGVector": CIVector(x: 0, y: factor, z: 0, w: 0),
-              "inputBVector": CIVector(x: 0, y: 0, z: factor, w: 0),
-              "inputAVector": CIVector(x: 0, y: 0, z: 0, w: factor),
-            ]
-          )
+          while opacityFilters.count <= layerIndex {
+            opacityFilters.append(nil)
+          }
+          if opacityFilters[layerIndex] == nil {
+            opacityFilters[layerIndex] = CIFilter(name: "CIColorMatrix")
+          }
+          if let opacityFilter = opacityFilters[layerIndex] {
+            opacityFilter.setValue(image, forKey: kCIInputImageKey)
+            opacityFilter.setValue(
+              CIVector(x: factor, y: 0, z: 0, w: 0), forKey: "inputRVector")
+            opacityFilter.setValue(
+              CIVector(x: 0, y: factor, z: 0, w: 0), forKey: "inputGVector")
+            opacityFilter.setValue(
+              CIVector(x: 0, y: 0, z: factor, w: 0), forKey: "inputBVector")
+            opacityFilter.setValue(
+              CIVector(x: 0, y: 0, z: 0, w: factor), forKey: "inputAVector")
+            if let faded = opacityFilter.outputImage {
+              image = faded
+            }
+          }
         }
 
         // Transform: the layer transform is expressed in AV space
@@ -402,19 +749,36 @@ final class LookVideoCompositor: NSObject, AVVideoCompositing {
         let flipRender = CGAffineTransform(
           a: 1, b: 0, c: 0, d: -1, tx: 0, ty: renderSize.height
         )
-        let ciTransform =
-          flipSource.concatenating(avTransform).concatenating(flipRender)
-        image = image.transformed(by: ciTransform)
+        if !lanczosApplied {
+          let ciTransform =
+            flipSource.concatenating(avTransform).concatenating(flipRender)
+          image = image.transformed(by: ciTransform)
+        }
 
         composed = image.composited(over: composed)
+      }
+
+      // Core transition / staged single clip replaces the plain
+      // composite; the grade still applies after it
+      // (transition -> grade, architecture §4.2). Nil core image
+      // keeps the legacy composite built above (P0-5).
+      if let coreImage {
+        composed = coreImage
       }
 
       // Grade the finished composite with the same chain the
       // export transcode applies. gradedImage pins its output to
       // its input's extent, so hand it exactly the render frame.
       var output = composed.cropped(to: renderExtent)
-      if let look = LookCompositorStore.current {
-        output = MvmtCompositorEngine.gradedImage(output, look: look)
+      var look = LookCompositorStore.current
+      if let mvmtInstruction =
+        request.videoCompositionInstruction as? MvmtVideoCompositionInstruction,
+        mvmtInstruction.mvmtParamsInstalled
+      {
+        look = mvmtInstruction.mvmtLook
+      }
+      if let look {
+        output = MvmtCompositorEngine.gradedImage(output, look: look, cache: gradeFilters)
       }
       ciContext.render(output, to: outputBuffer)
       request.finish(withComposedVideoFrame: outputBuffer)
@@ -637,6 +1001,15 @@ struct CompositeResultRecord: Record {
   /// song counted as silence.
   @Field
   var appliedGainDb: Double? = nil
+
+  /// Tier that actually rendered the delivered file ('standard' |
+  /// 'hq' | 'max'); hq/max only report after pass 2 succeeded.
+  @Field
+  var appliedExportTier: String? = nil
+
+  /// Stage supersample actually applied (Max: 1.25, else 1).
+  @Field
+  var appliedSupersample: Double? = nil
 }
 
 struct AssetInfoRecord: Record {
@@ -801,6 +1174,38 @@ private func exceptionError(_ context: String, _ exception: NSException) -> NSEr
   compositorError("\(context) (\(exception.name.rawValue): \(exception.reason ?? "no reason given"))")
 }
 
+/// Guarded `AVAssetWriterInput.append`: append returns false on an
+/// ordinary writer failure, but it RAISES an NSException when the
+/// writer is no longer writing or the sample timing is invalid for
+/// the session — exactly the states a failing writer is in when the
+/// pump/capture path appends one buffer too many. A raise reads as
+/// a plain false here, so callers take their existing
+/// append-failed path (finish the input / finish the take) instead
+/// of aborting the process.
+private func appendGuarded(_ input: AVAssetWriterInput, _ buffer: CMSampleBuffer) -> Bool {
+  var appended = false
+  let exception = avTry {
+    appended = input.append(buffer)
+  }
+  return exception == nil && appended
+}
+
+/// One-shot flag for callbacks AVFoundation may invoke more than
+/// once (requestMediaDataWhenReady handlers, finishWriting
+/// completions): the first caller wins, later ones no-op, so a
+/// DispatchGroup is never over-left and a CheckedContinuation is
+/// never resumed twice — both are process aborts. Callers touch it
+/// from one serial queue at a time (the input's media queue, or the
+/// writer's completion), so no lock is needed.
+private final class OnceFlag {
+  private(set) var isSet = false
+  func claim() -> Bool {
+    if isSet { return false }
+    isSet = true
+    return true
+  }
+}
+
 /// Guarded `AVMutableCompositionTrack.insertTimeRange`: the bridged
 /// Swift error covers most rejections, but out-of-range insertions
 /// can also raise an NSException. Both become an ordinary thrown
@@ -851,6 +1256,18 @@ private func scaleTimeRangeGuarded(
 
 // MARK: - Shared composition builder output
 
+/// One timed grade span of a built cut: the effective look for
+/// [range] (a clip's own look when it overrides, else the project
+/// grade; nil = ungraded). Spans partition the timeline in
+/// instruction order, so the export transcode can rebuild them as
+/// per-span instructions over the finished file — the grade still
+/// never rides the EDL composition itself (the RULE in
+/// buildComposition).
+private struct MvmtGradeSpan {
+  var range: CMTimeRange
+  var look: LookParamsRecord?
+}
+
 private struct BuiltComposition {
   let composition: AVMutableComposition
   let videoComposition: AVMutableVideoComposition
@@ -861,19 +1278,30 @@ private struct BuiltComposition {
   /// measurement produced one. Surfaced on the render result; the
   /// preview path ignores it (it just plays the gained mix).
   let appliedGainDb: Double?
-  /// EXPORT builds only: the resolved look the render path must
-  /// still apply to the finished file (render grades it in the
-  /// post-render transcode — see the RULE at the builder's look
-  /// application). Always nil for preview builds: their video
-  /// composition grades at display time through
-  /// LookVideoCompositor instead.
-  let pendingGrade: LookParamsRecord?
-  /// EXPORT builds only: the Extra Styles 2.0 scene handle the
-  /// render path must still apply to the finished file (in the
-  /// same post-render transcode as the grade). Always nil for
-  /// preview builds: their video composition carries the scene
-  /// through ExtraStylesCompositor instead.
-  let pendingExtraStyleSceneHandle: String?
+  /// EXPORT builds only: the timed grade spans the render path
+  /// must still apply to the finished file (render grades them in
+  /// the post-render transcode — see the RULE at the builder's
+  /// look application). Empty = no grade anywhere (project look
+  /// absent/identity and no clip override grades). Always empty
+  /// for preview builds: their video composition grades at
+  /// display time through LookVideoCompositor instead.
+  let pendingGradeSpans: [MvmtGradeSpan]
+  /// EXPORT builds with a core GPU transition / background: the
+  /// animation tool was kept off the first pass (custom
+  /// compositor + animation tool is the unproven pairing), so
+  /// render() must burn watermark/lyrics in the post-render
+  /// transcode instead (architecture §4.4).
+  let overlaysDeferred: Bool
+  /// PREVIEW builds only: this preview's live compare state,
+  /// already installed on its instructions; PreviewStore keeps
+  /// the reference so setPreviewCompare can flip it in place.
+  /// Always nil for export builds.
+  let previewCompare: MvmtPreviewCompareState?
+  /// PREVIEW builds only: this preview's live animate-switch
+  /// morph state, already installed on its instructions;
+  /// PreviewStore keeps the reference so setPreviewPosterMorph
+  /// can drive it in place. Always nil for export builds.
+  let previewPosterMorph: MvmtPosterMorphState?
 }
 
 // MARK: - Loudness measurement support (auto volume)
@@ -904,6 +1332,9 @@ private final class LoudnessCache {
 
   func set(_ key: String, _ value: LoudnessMeasurement) {
     lock.lock()
+    // Bounded: values are cheap to recompute, so a full cache just
+    // starts over instead of growing for the whole session.
+    if values.count >= 128, values[key] == nil { values.removeAll() }
     values[key] = value
     lock.unlock()
   }
@@ -927,6 +1358,9 @@ private final class EqRenderCache {
 
   func set(_ key: String, _ value: String) {
     lock.lock()
+    // Bounded like LoudnessCache: a dropped entry only costs a
+    // file-existence check (the render itself is on disk).
+    if values.count >= 128, values[key] == nil { values.removeAll() }
     values[key] = value
     lock.unlock()
   }
@@ -1011,22 +1445,17 @@ private final class KWeightingFilter {
 // (crash log MVMTStudio-2026-11-09-220942); the app overlays the logo
 // in previews at the JS layer instead.
 
-// MARK: - Extra Styles 2.0 support
+// MARK: - Person-mask support
 //
-// Narrow internal surface for the Extra Styles engine
-// (ExtraStyles*.swift). MvmtCompositorEngine is file-private, so
-// the two calls the scene compositor needs — URL resolution and
-// the Look grade — are forwarded here rather than widening the
-// whole engine's visibility. Nothing else in the engine is
-// exposed; the scene compositor never touches compositions,
-// export sessions, or capture.
-enum ExtraStyleEngineSupport {
+// Narrow internal surface for PersonMaskEngine.swift.
+// MvmtCompositorEngine is file-private, so the one call the mask
+// engine needs — URL resolution — is forwarded here rather than
+// widening the whole engine's visibility. (Renamed from the
+// Extra Styles support surface in the 2026-12-24 Phase B
+// deletion; the grade forwarder went with the scene engine.)
+enum PersonMaskEngineSupport {
   static func resolveURL(_ raw: String) -> URL {
     MvmtCompositorEngine.resolveURL(raw)
-  }
-
-  static func gradedImage(_ source: CIImage, look: LookParamsRecord) -> CIImage {
-    MvmtCompositorEngine.gradedImage(source, look: look)
   }
 }
 
@@ -1045,7 +1474,8 @@ private enum MvmtCompositorEngine {
     _ request: CompositeRequestRecord,
     forExport: Bool,
     includeAnimationTool: Bool = true,
-    includeAudioMix: Bool = true
+    includeAudioMix: Bool = true,
+    deferOverlays: Bool = false
   ) async throws -> BuiltComposition {
     let clips = request.clips
     guard !clips.isEmpty else {
@@ -1056,12 +1486,29 @@ private enum MvmtCompositorEngine {
     }
 
     // ---- Project canvas + frame rate (v2: no longer first-clip canvas) ----
-    let canvasWidth = request.canvasWidth ?? 1080
-    let canvasHeight = request.canvasHeight ?? 1920
-    guard canvasWidth > 0, canvasHeight > 0 else {
-      throw compositorError("Invalid canvas size \(canvasWidth)x\(canvasHeight).")
+    // Aspect/framing: the requested canvas is the renderSize;
+    // an explicit aspect mode repairs a ratio mismatch (stale
+    // canvas) but never overrides a tier-scaled size. No aspect
+    // = the historical canvas, untouched (AspectFraming.swift).
+    if let w = request.canvasWidth, !(1...8192).contains(w) {
+      throw compositorError("Invalid canvas size \(w)x\(request.canvasHeight ?? 0).")
     }
-    let canvasSize = CGSize(width: canvasWidth, height: canvasHeight)
+    if let h = request.canvasHeight, !(1...8192).contains(h) {
+      throw compositorError("Invalid canvas size \(request.canvasWidth ?? 0)x\(h).")
+    }
+    let canvasSize = AspectFraming.canvasSize(
+      aspect: request.aspect,
+      requestedWidth: request.canvasWidth,
+      requestedHeight: request.canvasHeight)
+    // Upper bound too: the canvas sizes every render buffer, so an
+    // absurd JS-supplied size is a memory blow-up / encoder
+    // rejection, not a render. 8192 covers 8K portrait/landscape.
+    guard canvasSize.width > 0, canvasSize.height > 0,
+      canvasSize.width <= 8192, canvasSize.height <= 8192
+    else {
+      throw compositorError(
+        "Invalid canvas size \(Int(canvasSize.width))x\(Int(canvasSize.height)).")
+    }
 
     let frameRate = request.frameRate ?? 30
     guard frameRate >= 1, frameRate <= 240 else {
@@ -1092,6 +1539,14 @@ private enum MvmtCompositorEngine {
     // A composition with no crossfade never creates it.
     var compositionVideoTrack2: AVMutableCompositionTrack?
 
+    // Third video track (core GPU transitions), created lazily
+    // only when a boundary needs the outgoing clip's tail
+    // extension over [B, B+h] — the window's second half, where
+    // the main track already shows the incoming clip. Two overlay
+    // tracks total; windows never overlap (transitionWindows).
+    var compositionVideoTrack3: AVMutableCompositionTrack?
+
+
     func overlayVideoTrack() throws -> AVMutableCompositionTrack {
       if let existing = compositionVideoTrack2 {
         return existing
@@ -1105,6 +1560,22 @@ private enum MvmtCompositorEngine {
         throw compositorError("Could not create the composition overlay video track.")
       }
       compositionVideoTrack2 = track
+      return track
+    }
+
+    func outgoingExtensionTrack() throws -> AVMutableCompositionTrack {
+      if let existing = compositionVideoTrack3 {
+        return existing
+      }
+      guard
+        let track = composition.addMutableTrack(
+          withMediaType: .video,
+          preferredTrackID: kCMPersistentTrackID_Invalid
+        )
+      else {
+        throw compositorError("Could not create the composition extension video track.")
+      }
+      compositionVideoTrack3 = track
       return track
     }
 
@@ -1127,6 +1598,10 @@ private enum MvmtCompositorEngine {
     var cursor = CMTime.zero
     var segmentRanges: [CMTimeRange] = []
     var segmentTransforms: [CGAffineTransform] = []
+    /// Per-segment take-local source mapping for the precomputed
+    /// person-mask lookup (clamped source start + speed).
+    var segmentSourceStarts: [Double] = []
+    var segmentSpeeds: [Double] = []
     var clipAudioMixParameters: AVMutableAudioMixInputParameters?
     /// Per clip, whether its cross-dissolve head was actually
     /// inserted on track 2 (Edit Modes Stage 3). A boundary whose
@@ -1134,6 +1609,38 @@ private enum MvmtCompositorEngine {
     /// instruction builder below reads this, never the request
     /// alone.
     var crossfadeActive = [Bool](repeating: false, count: clips.count)
+    /// Per clip, whether its outgoing tail extension (core
+    /// transition INTO the NEXT clip) was inserted on track 3.
+    var extensionActive = [Bool](repeating: false, count: clips.count)
+    /// Core GPU kind per boundary (index = incoming clip), nil =
+    /// legacy ramp / hard cut. Plain dip/crossfade stays nil
+    /// unless a background/continuity/jump-cut forces the GPU
+    /// path for stage order (Transitions.swift header).
+    let coreKinds: [MvmtTransitionKind?] = clips.indices.map { index in
+      guard index > 0, (clips[index].transitionInHalfSeconds ?? 0) > 0 else {
+        return nil
+      }
+      return MvmtTransitionKind.gpuKind(
+        styleKind: clips[index].transitionInStyleKind,
+        legacyKind: clips[index].transitionInKind,
+        outgoingHasBackground: clips[index - 1].background != nil,
+        incomingHasBackground: clips[index].background != nil,
+        backgroundContinuityStable: backgroundContinuityStable(into: clips[index]),
+        locationJumpCut: clips[index].locationJumpCutOnBeat == true,
+        // Dip-to-white/colour, hold, gamma, explicit easing: the
+        // opacity ramp cannot express these, route GPU.
+        needsGpuParams: MvmtTransitionKind.legacyNeedsGpuParams(
+          styleKind: clips[index].transitionInStyleKind,
+          legacyKind: clips[index].transitionInKind,
+          paramsJson: clips[index].transitionInParamsJson,
+          colorHex: clips[index].transitionInColorHex,
+          easing: clips[index].transitionInEasing))
+    }
+    let hasCoreTransition = coreKinds.contains { $0 != nil }
+    let hasBackground = clips.contains { $0.background != nil }
+    /// Custom compositor needed on preview AND the first export
+    /// pass (both frames / mask stage live only there).
+    let needsCustomCompositor = hasCoreTransition || hasBackground
 
     // ---- Video (and clip audio), sequentially at the cursor ----
     for (index, clip) in clips.enumerated() {
@@ -1209,7 +1716,8 @@ private enum MvmtCompositorEngine {
       // be inserted at all degrades this boundary to a dip
       // instead (see crossfadeActive — the failure is caught, it
       // never fails the build).
-      if index > 0, clip.transitionInKind == "crossfade",
+      if index > 0,
+        clip.transitionInKind == "crossfade" || coreKinds[index] != nil,
         let halfSeconds = clip.transitionInHalfSeconds, halfSeconds > 0
       {
         let headSourceStart = clampedStart - halfSeconds * speed
@@ -1255,6 +1763,58 @@ private enum MvmtCompositorEngine {
         }
       }
 
+      // Core-transition tail extension: when the NEXT clip enters
+      // through a core GPU transition, this clip's footage
+      // continues past the boundary on track 3 over [B, B+h], so
+      // the effect has the outgoing frame for the whole window.
+      // Source [end, end + h*speed], clamped to what exists; a
+      // take that ends at the boundary freeze-pads its last slice
+      // (architecture §3 handles ladder: shrink/freeze before
+      // degrading kind). Any failure degrades to no extension —
+      // never a build failure, same discipline as the head.
+      if index + 1 < clips.count, coreKinds[index + 1] != nil,
+        let halfSeconds = clips[index + 1].transitionInHalfSeconds, halfSeconds > 0
+      {
+        let sourceEnd = clampedStart + clampedDuration
+        let neededSource = halfSeconds * speed
+        let availableSource = sourceLimitSeconds - sourceEnd
+        let boundary = CMTimeAdd(cursor, scaledDuration)
+        do {
+          let track3 = try outgoingExtensionTrack()
+          if availableSource >= neededSource {
+            let extRange = CMTimeRange(
+              start: CMTime(seconds: sourceEnd, preferredTimescale: timescale),
+              duration: CMTime(seconds: neededSource, preferredTimescale: timescale))
+            try insertTimeRangeGuarded(
+              into: track3, extRange, of: sourceVideoTrack, at: boundary,
+              "Clip \(index + 1)'s transition extension could not be added to the composition")
+            if abs(speed - 1.0) > 0.001 {
+              try scaleTimeRangeGuarded(
+                track3,
+                CMTimeRange(start: boundary, duration: extRange.duration),
+                toDuration: CMTime(seconds: halfSeconds, preferredTimescale: timescale),
+                "Clip \(index + 1)'s transition extension could not be retimed")
+            }
+          } else {
+            let slice = min(0.04, clampedDuration)
+            let extRange = CMTimeRange(
+              start: CMTime(seconds: sourceEnd - slice, preferredTimescale: timescale),
+              duration: CMTime(seconds: slice, preferredTimescale: timescale))
+            try insertTimeRangeGuarded(
+              into: track3, extRange, of: sourceVideoTrack, at: boundary,
+              "Clip \(index + 1)'s transition extension could not be added to the composition")
+            try scaleTimeRangeGuarded(
+              track3,
+              CMTimeRange(start: boundary, duration: extRange.duration),
+              toDuration: CMTime(seconds: halfSeconds, preferredTimescale: timescale),
+              "Clip \(index + 1)'s transition extension could not be retimed")
+          }
+          extensionActive[index] = true
+        } catch {
+          extensionActive[index] = false
+        }
+      }
+
       // Normalise this segment into the project canvas: apply the
       // source's preferredTransform, take its display size, then scale
       // ASPECT-FILL (max scale — never stretch) and centre the result.
@@ -1265,22 +1825,32 @@ private enum MvmtCompositorEngine {
       guard displaySize.width > 0, displaySize.height > 0 else {
         throw compositorError("Clip \(index + 1) has an empty display size: \(clip.uri)")
       }
-      let fillScale = max(canvasSize.width / displaySize.width, canvasSize.height / displaySize.height)
-      // Built in steps — the fully chained expression defeats the Swift
-      // type-checker ("unable to type-check in reasonable time", CI).
-      var transform = preferredTransform
-      transform = transform.concatenating(
-        CGAffineTransform(translationX: -displayRect.origin.x, y: -displayRect.origin.y)
-      )
-      transform = transform.concatenating(CGAffineTransform(scaleX: fillScale, y: fillScale))
-      let centreX = (canvasSize.width - displaySize.width * fillScale) / 2
-      let centreY = (canvasSize.height - displaySize.height * fillScale) / 2
-      transform = transform.concatenating(CGAffineTransform(translationX: centreX, y: centreY))
+      // Person placement (Editor → Frame): masked clips apply it
+      // in the Transitions stage from the background payload
+      // (subject + mask, plate untouched) — folding it in here
+      // too would double-apply. Unmasked clips reframe whole:
+      // scale about the canvas centre + offset, on top of the
+      // aspect-fill. Identity reproduces the historical
+      // transform exactly (AspectFraming.clipTransform).
+      let person =
+        clip.background == nil
+        ? AspectFraming.personTransform(
+          clipScale: clip.personScale, clipOffsetX: clip.personOffsetX,
+          clipOffsetY: clip.personOffsetY)
+        : AspectFraming.PersonTransform()
+      let transform = AspectFraming.clipTransform(
+        preferredTransform: preferredTransform,
+        displayRect: displayRect,
+        displaySize: displaySize,
+        canvasSize: canvasSize,
+        person: person)
       // The video composition instruction covers the RETIMED range:
       // the segment's span on the composition timeline is the scaled
       // duration, not the source duration.
       segmentRanges.append(CMTimeRange(start: cursor, duration: scaledDuration))
       segmentTransforms.append(transform)
+      segmentSourceStarts.append(clampedStart)
+      segmentSpeeds.append(speed)
 
       // Clip's own audio, only when wanted (the app mutes takes by
       // default — song-only is the product default). When the clip
@@ -1445,59 +2015,225 @@ private enum MvmtCompositorEngine {
       var transform: CGAffineTransform
       var opacityRamps: [(Float, Float, CMTimeRange)] = []
     }
-    func makeInstruction(range: CMTimeRange, layers: [LayerSpec]) -> AVMutableVideoCompositionInstruction {
-      let instruction = AVMutableVideoCompositionInstruction()
-      instruction.timeRange = range
-      instruction.layerInstructions = layers.map { spec in
-        let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: spec.track)
-        layerInstruction.setTransform(spec.transform, at: range.start)
-        for (startOpacity, endOpacity, rampRange) in spec.opacityRamps {
-          layerInstruction.setOpacityRamp(
-            fromStartOpacity: startOpacity, toEndOpacity: endOpacity, timeRange: rampRange)
+    // Instruction construction is validate-and-throw territory
+    // (audit P1-1): a malformed range/ramp raises NSException,
+    // which used to abort the process on the builder queue — the
+    // 2026-11-09/10 device-crash class. Guarded like insert/scale
+    // above; a raise becomes an ordinary build error.
+    // Effective grade per clip: the clip's own look when it
+    // overrides (nil = explicitly ungraded), else the request
+    // grade (the project look); identity collapses to nil either
+    // way. Every instruction built for a segment carries that
+    // segment's grade — head/body/tail spans alike — so the
+    // grade switches exactly at the segment boundary: a dip
+    // switches under black, a crossfade/core window grades its
+    // first half as the outgoing clip and its second half as the
+    // incoming one, identically in preview and export.
+    func effectiveLook(_ clip: CompositeClipRecord) -> LookParamsRecord? {
+      let raw = clip.lookIsOverride == true ? clip.look : request.look
+      guard let raw, !MvmtCompositorEngine.lookIsIdentity(raw) else { return nil }
+      return raw
+    }
+    let clipGrades: [LookParamsRecord?] = clips.map { effectiveLook($0) }
+    let hasGrade = clipGrades.contains { $0 != nil }
+    func makeInstruction(
+      range: CMTimeRange, layers: [LayerSpec],
+      coreTransition: MvmtTransitionDescriptor? = nil,
+      singleClip: MvmtClipLayerDescriptor? = nil,
+      grade: LookParamsRecord?
+    ) throws -> MvmtVideoCompositionInstruction {
+      let instruction = MvmtVideoCompositionInstruction()
+      instruction.mvmtCoreTransition = coreTransition
+      instruction.mvmtSingleClip = singleClip
+      // The span's effective grade. Preview reads it off the
+      // instruction; export builds clear it below and carry the
+      // spans out as pendingGradeSpans instead (the RULE at the
+      // look application) — it never grades the first pass.
+      instruction.mvmtLook = grade
+      let exception = avTry {
+        instruction.timeRange = range
+        instruction.layerInstructions = layers.map { spec in
+          let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: spec.track)
+          layerInstruction.setTransform(spec.transform, at: range.start)
+          for (startOpacity, endOpacity, rampRange) in spec.opacityRamps {
+            layerInstruction.setOpacityRamp(
+              fromStartOpacity: startOpacity, toEndOpacity: endOpacity, timeRange: rampRange)
+          }
+          return layerInstruction
         }
-        return layerInstruction
+      }
+      if let exception {
+        throw exceptionError("The video composition instruction was rejected", exception)
       }
       return instruction
     }
-    var instructions: [AVMutableVideoCompositionInstruction] = []
+    // Core-transition descriptor for the boundary INTO clip i.
+    // Track IDs differ per span (tail: outgoing=main,
+    // incoming=head; head: outgoing=extension, incoming=head),
+    // so the caller passes the tracks this span actually carries.
+    // Poster runs: maximal adjacent spans sharing one poster
+    // identity (plate + poster config, continuityIdentity).
+    // Animate-mode poster phase/bloom read the run-local clock
+    // (stageClip), so the same poster across cuts blooms once
+    // and never restarts; a changed poster starts a new run.
+    // Mirrors posterRunStartSeconds in src/lib/loopSpeed.ts.
+    var posterRunStarts: [Double] = []
+    var previousPosterIdentity: String? = nil
+    for (index, clip) in clips.enumerated() {
+      let identity = clip.background?.poster != nil
+        ? clip.background?.continuityIdentity : nil
+      if let identity, identity == previousPosterIdentity,
+        let runStart = posterRunStarts.last
+      {
+        posterRunStarts.append(runStart)
+      } else {
+        posterRunStarts.append(segmentRanges[index].start.seconds)
+      }
+      previousPosterIdentity = identity
+    }
+    func clipLayer(
+      _ clipIndex: Int, track: AVMutableCompositionTrack, stable: Bool
+    ) -> MvmtClipLayerDescriptor {
+      MvmtClipLayerDescriptor(
+        trackID: track.trackID,
+        avTransform: segmentTransforms[clipIndex],
+        background: clips[clipIndex].background,
+        clipStartSeconds: segmentRanges[clipIndex].start.seconds,
+        backgroundClockContinuous: stable,
+        posterRunStartSeconds: posterRunStarts[clipIndex],
+        takeUri: clips[clipIndex].uri,
+        takeId: clips[clipIndex].takeId ?? "",
+        sourceStartSeconds: segmentSourceStarts[clipIndex],
+        speed: segmentSpeeds[clipIndex])
+    }
+    func coreDescriptor(
+      into i: Int, boundary: CMTime, half: Double,
+      outgoingTrack: AVMutableCompositionTrack,
+      incomingTrack: AVMutableCompositionTrack
+    ) -> MvmtTransitionDescriptor? {
+      guard let kind = coreKinds[i] else { return nil }
+      let mode = clips[i].transitionBackgroundMode
+      let stable = backgroundContinuityStable(into: clips[i])
+      let boundarySeconds = boundary.seconds
+      // Params JSON -> flat string map (kernels read declared keys).
+      var params: [String: String] = [:]
+      if let json = clips[i].transitionInParamsJson,
+        let data = json.data(using: .utf8),
+        let obj = try? JSONSerialization.jsonObject(with: data),
+        let dict = obj as? [String: Any]
+      {
+        for (k, v) in dict { params[k] = "\(v)" }
+      }
+      let jumpSeconds: Double? = {
+        if clips[i].locationJumpCutOnBeat == true {
+          return boundarySeconds
+            + (clips[i].locationJumpCutOffsetFrames ?? 0) / frameRate
+        }
+        // background-cut / location-jump-cut: plate swaps on boundary.
+        if mode == "background-cut" || kind == .locationJumpCut {
+          return boundarySeconds
+        }
+        // person-only: incoming plate already in place at window start.
+        if mode == "person-only" { return boundarySeconds - half }
+        return nil
+      }()
+      var descriptor = MvmtTransitionDescriptor(
+        kind: kind,
+        startSeconds: boundarySeconds - half,
+        endSeconds: boundarySeconds + half,
+        intensity: clips[i].transitionInIntensity ?? 0.5,
+        direction: clips[i].transitionInDirection ?? "left",
+        seed: clips[i].transitionInSeed.map { Int($0) }
+          ?? (Int((boundarySeconds * frameRate).rounded()) ^ kind.seedHash),
+        backgroundContinuity: stable,
+        locationJumpCutSeconds: jumpSeconds,
+        outgoing: clipLayer(i - 1, track: outgoingTrack, stable: stable),
+        incoming: clipLayer(i, track: incomingTrack, stable: stable))
+      descriptor.params = params
+      descriptor.easing = clips[i].transitionInEasing
+      descriptor.motionBlur = clips[i].transitionInMotionBlur
+      descriptor.focalX = clips[i].transitionInFocalX
+      descriptor.focalY = clips[i].transitionInFocalY
+      descriptor.colorHex = clips[i].transitionInColorHex
+      descriptor.backgroundMode = mode
+      if let peakOffset = clips[i].transitionInPeakOffsetFrames, peakOffset != 0 {
+        descriptor.peakSeconds = boundarySeconds + peakOffset / frameRate
+      }
+      return descriptor
+    }
+    var instructions: [MvmtVideoCompositionInstruction] = []
     for (index, range) in segmentRanges.enumerated() {
+      // Core GPU boundaries split spans like crossfades but carry
+      // no opacity ramps — the compositor blends staged frames.
+      let inCore =
+        index > 0 && coreKinds[index] != nil && effectiveHalf[index] > 0
+      let outCore =
+        index + 1 < clips.count && coreKinds[index + 1] != nil
+        && effectiveHalf[index + 1] > 0
       let inCross =
-        index > 0 && clips[index].transitionInKind == "crossfade" && effectiveHalf[index] > 0
-        && crossfadeActive[index]
+        !inCore && index > 0 && clips[index].transitionInKind == "crossfade"
+        && effectiveHalf[index] > 0 && crossfadeActive[index]
       let inDip =
-        index > 0 && effectiveHalf[index] > 0
+        !inCore && index > 0 && effectiveHalf[index] > 0
         && (clips[index].transitionInKind == "dip"
           || (clips[index].transitionInKind == "crossfade" && !crossfadeActive[index]))
       let outCross =
-        index + 1 < clips.count && clips[index + 1].transitionInKind == "crossfade"
+        !outCore && index + 1 < clips.count
+        && clips[index + 1].transitionInKind == "crossfade"
         && effectiveHalf[index + 1] > 0 && crossfadeActive[index + 1]
       let outDip =
-        index + 1 < clips.count && effectiveHalf[index + 1] > 0
+        !outCore && index + 1 < clips.count && effectiveHalf[index + 1] > 0
         && (clips[index + 1].transitionInKind == "dip"
           || (clips[index + 1].transitionInKind == "crossfade" && !crossfadeActive[index + 1]))
-      let hIn = (inCross || inDip) ? effectiveHalf[index] : 0
-      let hOut = (outCross || outDip) ? effectiveHalf[index + 1] : 0
+      let hIn = (inCross || inDip || inCore) ? effectiveHalf[index] : 0
+      let hOut = (outCross || outDip || outCore) ? effectiveHalf[index + 1] : 0
       let start = range.start
       let end = range.end
+      // Head span — second half of the incoming core window:
+      // [outgoing extension (track 3), incoming head (track 2)].
+      // A missing side falls back to the main track's frame (the
+      // incoming clip) — the effect still plays, degraded.
+      if inCore {
+        let headRange = CMTimeRange(start: start, duration: CMTime(seconds: hIn, preferredTimescale: timescale))
+        let outgoingTrack =
+          extensionActive[index - 1] ? (compositionVideoTrack3 ?? compositionVideoTrack)
+          : compositionVideoTrack
+        let incomingTrack =
+          crossfadeActive[index] ? (compositionVideoTrack2 ?? compositionVideoTrack)
+          : compositionVideoTrack
+        instructions.append(try makeInstruction(
+          range: headRange,
+          layers: [
+            LayerSpec(
+              track: outgoingTrack,
+              transform: extensionActive[index - 1]
+                ? segmentTransforms[index - 1] : segmentTransforms[index]),
+            LayerSpec(track: incomingTrack, transform: segmentTransforms[index]),
+          ],
+          coreTransition: coreDescriptor(
+            into: index, boundary: start, half: hIn,
+            outgoingTrack: outgoingTrack, incomingTrack: incomingTrack),
+          grade: clipGrades[index]))
+      }
       // Head span — second half of the incoming crossfade: the
       // incoming clip fades in on track 2 while the main track's
       // copy of it fades out (they show the same frame, so the
       // sum stays constant).
       if inCross, let track2 = compositionVideoTrack2 {
         let headRange = CMTimeRange(start: start, duration: CMTime(seconds: hIn, preferredTimescale: timescale))
-        instructions.append(makeInstruction(range: headRange, layers: [
+        instructions.append(try makeInstruction(range: headRange, layers: [
           LayerSpec(
             track: compositionVideoTrack, transform: segmentTransforms[index],
             opacityRamps: [(0.5, 0, headRange)]),
           LayerSpec(
             track: track2, transform: segmentTransforms[index],
             opacityRamps: [(0.5, 1, headRange)]),
-        ]))
+        ], grade: clipGrades[index]))
       }
       // Body span — the segment minus any crossfade head/tail.
       // Dip ramps attach here (they never split spans).
-      let bodyStart = inCross ? CMTimeAdd(start, CMTime(seconds: hIn, preferredTimescale: timescale)) : start
-      let bodyEnd = outCross ? CMTimeSubtract(end, CMTime(seconds: hOut, preferredTimescale: timescale)) : end
+      let bodyStart = (inCross || inCore) ? CMTimeAdd(start, CMTime(seconds: hIn, preferredTimescale: timescale)) : start
+      let bodyEnd = (outCross || outCore) ? CMTimeSubtract(end, CMTime(seconds: hOut, preferredTimescale: timescale)) : end
       if bodyEnd > bodyStart {
         var ramps: [(Float, Float, CMTimeRange)] = []
         if inDip {
@@ -1508,10 +2244,26 @@ private enum MvmtCompositorEngine {
             start: CMTimeSubtract(end, CMTime(seconds: hOut, preferredTimescale: timescale)),
             duration: CMTime(seconds: hOut, preferredTimescale: timescale))))
         }
-        instructions.append(makeInstruction(
+        instructions.append(try makeInstruction(
           range: CMTimeRange(start: bodyStart, end: bodyEnd),
           layers: [LayerSpec(
-            track: compositionVideoTrack, transform: segmentTransforms[index], opacityRamps: ramps)]
+            track: compositionVideoTrack, transform: segmentTransforms[index], opacityRamps: ramps)],
+          // Mask/background stage for this clip's body span;
+          // nil for plain clips (today's exact path). Preview
+          // builds with a background SOMEWHERE also stage plain
+          // clips (no opacity ramps — the stage ignores ramps, so
+          // dip spans keep the legacy composite) so Scene-tab
+          // compare (matte especially) reads consistently across
+          // cuts; export builds are untouched.
+          singleClip: clips[index].background != nil
+            || (!forExport && hasBackground && ramps.isEmpty)
+            ? clipLayer(
+              index, track: compositionVideoTrack,
+              stable: (index > 0 && backgroundContinuityStable(into: clips[index]))
+                || (index + 1 < clips.count
+                  && backgroundContinuityStable(into: clips[index + 1])))
+            : nil,
+          grade: clipGrades[index]
         ))
       }
       // Tail span — first half of the outgoing crossfade: the
@@ -1520,17 +2272,41 @@ private enum MvmtCompositorEngine {
       if outCross, let track2 = compositionVideoTrack2 {
         let tailRange = CMTimeRange(
           start: CMTimeSubtract(end, CMTime(seconds: hOut, preferredTimescale: timescale)), end: end)
-        instructions.append(makeInstruction(range: tailRange, layers: [
+        instructions.append(try makeInstruction(range: tailRange, layers: [
           LayerSpec(
             track: compositionVideoTrack, transform: segmentTransforms[index],
             opacityRamps: [(1, 0.5, tailRange)]),
           LayerSpec(
             track: track2, transform: segmentTransforms[index + 1],
             opacityRamps: [(0, 0.5, tailRange)]),
-        ]))
+        ], grade: clipGrades[index]))
+      }
+      // Tail span — first half of the outgoing core window:
+      // [outgoing (main), incoming head (track 2)].
+      if outCore {
+        let tailRange = CMTimeRange(
+          start: CMTimeSubtract(end, CMTime(seconds: hOut, preferredTimescale: timescale)), end: end)
+        let incomingTrack =
+          crossfadeActive[index + 1] ? (compositionVideoTrack2 ?? compositionVideoTrack)
+          : compositionVideoTrack
+        instructions.append(try makeInstruction(
+          range: tailRange,
+          layers: [
+            LayerSpec(track: compositionVideoTrack, transform: segmentTransforms[index]),
+            LayerSpec(
+              track: incomingTrack,
+              transform: crossfadeActive[index + 1]
+                ? segmentTransforms[index + 1] : segmentTransforms[index]),
+          ],
+          coreTransition: coreDescriptor(
+            into: index + 1, boundary: end, half: hOut,
+            outgoingTrack: compositionVideoTrack, incomingTrack: incomingTrack),
+          grade: clipGrades[index]))
       }
     }
-    videoComposition.instructions = instructions
+    if let exception = avTry({ videoComposition.instructions = instructions }) {
+      throw exceptionError("The video composition instructions were rejected", exception)
+    }
 
     var audioMix: AVMutableAudioMix?
     if includeAudioMix, !audioMixParameters.isEmpty {
@@ -1553,14 +2329,22 @@ private enum MvmtCompositorEngine {
     // burn in through the SAME tool's layer tree — created for the
     // lyrics alone when the watermark is off — and degrade the same
     // way: any lyric problem renders without them.
-    if forExport, includeAnimationTool,
+    // Core GPU transitions/backgrounds render in this first
+    // export pass via the custom compositor (installed below);
+    // the animation tool is deferred to the post-render
+    // transcode then (overlaysDeferred, architecture §4.4).
+    if forExport, includeAnimationTool, !needsCustomCompositor, !deferOverlays,
       let tool = makeAnimationTool(
         request: request,
         renderSize: canvasSize,
         durationSeconds: CMTimeGetSeconds(totalDuration)
       )
     {
-      videoComposition.animationTool = tool
+      if avTry({ videoComposition.animationTool = tool }) != nil {
+        // A rejected tool degrades to rendering without overlays,
+        // like an unloadable watermark image — never a crash.
+        avTry { videoComposition.animationTool = nil }
+      }
     }
 
     // ---- Optional look (edit/export-stage grade) ----
@@ -1579,60 +2363,105 @@ private enum MvmtCompositorEngine {
     //  • PREVIEW builds: LookVideoCompositor hangs off this plain
     //    EDL composition and grades each frame as the player
     //    requests it, reading the resolved params from
-    //    LookCompositorStore. Preview compositions never carry
+    //    its own instructions (LookCompositorStore is only the
+    //    copied-instruction fallback). Preview compositions never carry
     //    the animation tool (see above), and the editor must show
     //    the grade it will export.
     //  • EXPORT builds: this composition is left EXACTLY as it was
     //    before looks existed (animation tool and all); the
-    //    resolved params travel out as BuiltComposition.pendingGrade
-    //    and render() applies them in its post-render transcode —
-    //    export grade = LookVideoCompositor inside the
-    //    transcode's single-instruction composition over the
-    //    finished file (watermark/lyrics already burned in).
-    var pendingGrade: LookParamsRecord?
+    //    resolved params travel out as
+    //    BuiltComposition.pendingGradeSpans and render() applies
+    //    them in its post-render transcode — export grade =
+    //    LookVideoCompositor inside the transcode's per-span
+    //    instruction composition over the finished file
+    //    (watermark/lyrics already burned in).
+    // Per-take looks change only WHICH params each span carries
+    // (clipGrades, above): a clip's own look overrides the
+    // project grade for its segment, an explicit Original leaves
+    // that segment ungraded, and with no overrides every span
+    // carries the project grade exactly as before. A project on
+    // Original with one graded take still installs the preview
+    // compositor / forces the grade transcode (hasGrade reads
+    // the clips, not just the request).
+    var pendingGradeSpans: [MvmtGradeSpan] = []
+    // Copied-instruction fallback only: the project grade (a
+    // single slot cannot hold per-clip grades; the instructions
+    // themselves are authoritative).
+    var previewLook: LookParamsRecord?
     if let look = request.look, !lookIsIdentity(look) {
+      previewLook = look
+    }
+    if hasGrade {
       if forExport {
-        pendingGrade = look
+        pendingGradeSpans = instructions.map {
+          MvmtGradeSpan(range: $0.timeRange, look: $0.mvmtLook)
+        }
       } else {
-        LookCompositorStore.current = look
-        videoComposition.customVideoCompositorClass = LookVideoCompositor.self
+        avTry { videoComposition.customVideoCompositorClass = LookVideoCompositor.self }
       }
-    } else if !forExport {
-      // A no-look / identity preview build must not inherit a stale
-      // grade from an earlier preview build (2026-11-13, Leak D):
-      // the store is only written above, never cleared, so clear it
-      // here — matching the transcode's defer discipline.
-      LookCompositorStore.current = nil
     }
 
-    // ---- Optional Extra Style scene (2.0) ----
-    // Same two-home rule as the grade. PREVIEW builds attach
-    // ExtraStylesCompositor (the grade folded in via the shared
-    // slot, §6.2: grade first, then the scene) — it replaces
-    // LookVideoCompositor when both are present, so the look block
-    // above installs the Look class and this overrides it. EXPORT
-    // builds carry the handle out as
-    // BuiltComposition.pendingExtraStyleSceneHandle and render()
-    // applies it in the post-render transcode. A stale/unknown
-    // handle renders without a scene: the store lookup is the only
-    // gate, and a miss is not an error.
-    var pendingExtraStyleSceneHandle: String?
-    if let handle = request.extraStyleSceneHandle,
-      let scene = ExtraStyleSceneStore.shared.get(handle)
-    {
-      if forExport {
-        pendingExtraStyleSceneHandle = handle
-      } else {
-        let slotLook = request.look.flatMap { lookIsIdentity($0) ? nil : $0 }
-        ExtraStyleCompositorStore.current = ExtraStyleCompositorSlot(
-          scene: scene, look: slotLook)
-        videoComposition.customVideoCompositorClass = ExtraStylesCompositor.self
+    // Core transitions/backgrounds need the custom compositor on
+    // BOTH sides (preview + first export pass) — the only seat
+    // where both frames and the mask stage meet. Grade order is
+    // preserved: preview folds the look in after the effect,
+    // export grades in the pendingGradeSpans transcode after it.
+    if needsCustomCompositor {
+      avTry { videoComposition.customVideoCompositorClass = LookVideoCompositor.self }
+    }
+
+    // Scene-tab compare + animate-switch morph states: created
+    // ONLY for preview builds, seeded from the payload's initial
+    // state so a rebuild mid-compare/mid-morph never flashes.
+    // Export builds get nil whatever the payload carried (JS
+    // strips both too).
+    let previewCompare: MvmtPreviewCompareState? = forExport
+      ? nil
+      : MvmtPreviewCompareState(
+        mode: request.previewCompare?.mode,
+        splitX: request.previewCompare?.splitX ?? 0.5)
+    let previewPosterMorph: MvmtPosterMorphState? = forExport
+      ? nil
+      : MvmtPosterMorphState(
+        amount: request.previewPosterMorph?.amount,
+        takeIds: request.previewPosterMorph?.takeIds ?? [])
+
+    if !forExport {
+      // Per-instruction params (audit P0-1): this preview's grade
+      // travels on its own instructions (mvmtLook was set per
+      // span by makeInstruction — the segment's effective grade,
+      // nil where that clip is ungraded), so a concurrent export
+      // transcode or second preview cannot swap them. Nil params
+      // are installed deliberately (identity look must not
+      // inherit a stale grade — 2026-11-13, Leak D).
+      // The global slots are still written as the fallback for an
+      // instruction AVFoundation copies without our fields;
+      // setPreview never disturbs an in-flight export's slot.
+      // No grade anywhere = nil fallback, so a copied instruction
+      // can never resurrect the project grade over takes that
+      // all override to Original.
+      for instruction in instructions {
+        instruction.mvmtParamsInstalled = true
+        instruction.mvmtCompare = previewCompare
+        instruction.mvmtPosterMorph = previewPosterMorph
       }
-    } else if !forExport {
-      // Same stale-slot discipline as the grade above: a preview
-      // build with no resolvable scene must not inherit a previous
-      // build's scene slot.
-      ExtraStyleCompositorStore.current = nil
+      LookCompositorStore.setPreview(hasGrade ? previewLook : nil)
+    } else {
+      // Export first pass NEVER grades (the RULE above): clear
+      // the per-span grades makeInstruction stamped — they travel
+      // out as pendingGradeSpans for the transcode instead. On a
+      // core/background pass the deliberately-nil params are
+      // installed so the copied-instruction store fallback can
+      // never leak a preview grade into the delivered file.
+      for instruction in instructions {
+        instruction.mvmtLook = nil
+        if needsCustomCompositor {
+          instruction.mvmtParamsInstalled = true
+          instruction.mvmtForExport = true
+          instruction.mvmtCompare = nil
+          instruction.mvmtPosterMorph = nil
+        }
+      }
     }
 
     return BuiltComposition(
@@ -1641,8 +2470,15 @@ private enum MvmtCompositorEngine {
       audioMix: audioMix,
       duration: totalDuration,
       appliedGainDb: appliedGainDb,
-      pendingGrade: pendingGrade,
-      pendingExtraStyleSceneHandle: pendingExtraStyleSceneHandle
+      pendingGradeSpans: pendingGradeSpans,
+      // deferOverlays (HQ/Max multi-pass): the stage renders
+      // clean even without a custom compositor; render() burns
+      // grade/lyrics/watermark in pass 2 instead.
+      overlaysDeferred: forExport && (needsCustomCompositor || deferOverlays)
+        && (request.watermarkEnabled == true
+          || !(request.lyrics?.lines.isEmpty ?? true)),
+      previewCompare: previewCompare,
+      previewPosterMorph: previewPosterMorph
     )
   }
 
@@ -1722,9 +2558,14 @@ private enum MvmtCompositorEngine {
       return false
     }
 
-    let watermarkWidth = renderSize.width * 0.27
+    // Safe area (AspectFraming): 27% / 4.5% of the SHORT side —
+    // portrait is the historical width-based size exactly;
+    // landscape keeps the 1080p lockup instead of ballooning
+    // with the wider frame. JS WatermarkOverlay mirrors this.
+    let safe = AspectFraming.safeArea(canvasSize: renderSize)
+    let watermarkWidth = safe.watermarkWidth
     let watermarkHeight = watermarkWidth * CGFloat(cgImage.height) / CGFloat(cgImage.width)
-    let margin = renderSize.width * 0.045
+    let margin = safe.watermarkMargin
 
     let watermarkLayer = CALayer()
     watermarkLayer.contents = cgImage
@@ -1834,7 +2675,8 @@ private enum MvmtCompositorEngine {
     let lower = text.lowercased()
     if lower.hasPrefix("rgba(") || lower.hasPrefix("rgb(") {
       guard let close = text.firstIndex(of: ")") else { return nil }
-      let inner = text[text.index(after: text.firstIndex(of: "(")!)..<close]
+      guard let open = text.firstIndex(of: "("), open < close else { return nil }
+      let inner = text[text.index(after: open)..<close]
       let parts = inner.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
       guard parts.count == 3 || parts.count == 4,
         let r = Double(parts[0]), let g = Double(parts[1]), let b = Double(parts[2])
@@ -2607,9 +3449,14 @@ private enum MvmtCompositorEngine {
     }
     let strokeColor = lyricColor(style.strokeColor)
     let strokeFraction = max(0, lyricFinite(style.strokeWidthRatio ?? 0, 0))
-    // Font size = sizeRatio × canvas width (contract), clamped.
+    // Font size = sizeRatio × the canvas SHORT side (safe-area
+    // contract, AspectFraming): portrait/square ref == width, so
+    // the historical size exactly; landscape type keeps its
+    // 1080p size instead of scaling with the wider frame. The
+    // JS overlay mirrors this — preview == export.
     let sizeRatio = lyricClamp(lyricFinite(style.sizeRatio, 0.045), 0.005, 0.5)
-    let baseFontSize = CGFloat(sizeRatio) * renderSize.width
+    let baseFontSize =
+      CGFloat(sizeRatio) * AspectFraming.safeArea(canvasSize: renderSize).ref
     guard baseFontSize >= 4 else { return false }
 
     var added = false
@@ -2711,7 +3558,9 @@ private enum MvmtCompositorEngine {
     // lineBox maxWidth does — the old text-only limit let a
     // backed line run past maxWidthRatio by its padding.
     let maxTextWidth = max(
-      renderSize.width * CGFloat(lyricClamp(lyricFinite(style.maxWidthRatio ?? 0.88, 0.88), 0.3, 1.0))
+      AspectFraming.lyricMaxLineWidth(
+        canvasSize: renderSize,
+        maxWidthRatio: lyricFinite(style.maxWidthRatio ?? 0.88, 0.88))
         - (pillPadX + decorPadX) * 2,
       renderSize.width * 0.2
     )
@@ -3024,24 +3873,26 @@ private enum MvmtCompositorEngine {
     // Anchor: horizontally per the decor align (Minimal Mono
     // sits left, at the 4% margin; 'right' mirrors it; 'center'
     // is the classic behaviour); vertically per style.position.
-    // The margins are fractions of the canvas WIDTH — the JS
-    // overlay pads top by 0.16 × width and bottom by 0.20 ×
-    // width (0.09 / 0.1125 of a 9:16 height), and the old
-    // 10%-of-height margins sat ~1% off the preview in both
-    // directions (Stage 4 parity audit).
+    // The margins are safe-area insets (AspectFraming): keyed
+    // off the SHORT side and capped as height fractions, so
+    // 9:16 keeps the historical 0.16/0.20 × width pads exactly
+    // (0.09 / 0.1125 of a 9:16 height — Stage 4 parity audit)
+    // while landscape anchors stay inside the frame's safe
+    // area. The JS overlay pads identically.
     // CALayer space is bottom-left origin, y up.
+    let safe = AspectFraming.safeArea(canvasSize: renderSize)
     var centreX: CGFloat
     switch decor?.align ?? "center" {
-    case "left": centreX = containerSize.width / 2 + renderSize.width * 0.04
-    case "right": centreX = renderSize.width - containerSize.width / 2 - renderSize.width * 0.04
+    case "left": centreX = containerSize.width / 2 + safe.insetX
+    case "right": centreX = renderSize.width - containerSize.width / 2 - safe.insetX
     default: centreX = renderSize.width / 2
     }
     // Chat bubbles (and typing-dots bubbles) shift sideways by
-    // line: sender right, receiver left, 6% of the canvas width
+    // line: sender right, receiver left, 6% of the short side
     // — the JS overlay translates the bubble View the same way;
     // the old code never shifted, so every bubble sat centred.
     if decorKind == "chat-bubble" || decorKind == "typing-dots" {
-      centreX += (lineIndex % 2 == 0 ? 1 : -1) * renderSize.width * 0.06
+      centreX += (lineIndex % 2 == 0 ? 1 : -1) * safe.ref * 0.06
     }
     // Duet: lines alternate top/bottom by line index — sender
     // low, receiver high (the JS preview mirrors this).
@@ -3049,11 +3900,11 @@ private enum MvmtCompositorEngine {
     var rawCentreY: CGFloat
     switch effectivePosition {
     case "top":
-      rawCentreY = renderSize.height - renderSize.width * 0.16 - containerSize.height / 2
+      rawCentreY = renderSize.height - safe.lyricTopInset - containerSize.height / 2
     case "center":
       rawCentreY = renderSize.height / 2
     default: // "bottom" and anything unrecognised
-      rawCentreY = renderSize.width * 0.20 + containerSize.height / 2
+      rawCentreY = safe.lyricBottomInset + containerSize.height / 2
     }
     // Fine vertical nudge (Jaizon): a fraction of the canvas
     // height on top of the anchor — positive moves the line UP
@@ -3567,38 +4418,49 @@ private enum MvmtCompositorEngine {
       framesInBlock = 0
     }
 
-    while let sampleBuffer = output.copyNextSampleBuffer() {
-      guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
-      let byteLength = CMBlockBufferGetDataLength(blockBuffer)
-      let floatCount = byteLength / 4
-      guard floatCount >= streamChannels else { continue }
-      var floats = [Float](repeating: 0, count: floatCount)
-      let copyStatus = floats.withUnsafeMutableBytes { pointer -> OSStatus in
-        guard let baseAddress = pointer.baseAddress else { return OSStatus(-1) }
-        return CMBlockBufferCopyDataBytes(
-          blockBuffer,
-          atOffset: 0,
-          dataLength: floatCount * 4,
-          destination: baseAddress
-        )
-      }
-      guard copyStatus == noErr else { return nil }
-      let frameCount = floatCount / streamChannels
-      for frame in 0..<frameCount {
-        let base = frame * streamChannels
-        for channel in 0..<measuredChannels {
-          let sample = Double(floats[base + channel])
-          let magnitude = abs(sample)
-          if magnitude > peak { peak = magnitude }
-          let weighted = filters[channel].process(sample)
-          blockSums[channel] += weighted * weighted
+    // Per-iteration autoreleasepool (audit P0-2): sample/block
+    // buffers and ObjC temporaries drain each iteration instead
+    // of accumulating in the caller's pool for the whole file
+    // (the classic reader OOM on long decodes).
+    var decodeFailed = false
+    while true {
+      let iterationDone: Bool = autoreleasepool {
+        guard let sampleBuffer = output.copyNextSampleBuffer() else { return true }
+        guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return false }
+        let byteLength = CMBlockBufferGetDataLength(blockBuffer)
+        let floatCount = byteLength / 4
+        guard floatCount >= streamChannels else { return false }
+        var floats = [Float](repeating: 0, count: floatCount)
+        let copyStatus = floats.withUnsafeMutableBytes { pointer -> OSStatus in
+          guard let baseAddress = pointer.baseAddress else { return OSStatus(-1) }
+          return CMBlockBufferCopyDataBytes(
+            blockBuffer,
+            atOffset: 0,
+            dataLength: floatCount * 4,
+            destination: baseAddress
+          )
         }
-        framesInBlock += 1
-        if framesInBlock == blockFrames {
-          flushBlock()
+        guard copyStatus == noErr else { decodeFailed = true; return true }
+        let frameCount = floatCount / streamChannels
+        for frame in 0..<frameCount {
+          let base = frame * streamChannels
+          for channel in 0..<measuredChannels {
+            let sample = Double(floats[base + channel])
+            let magnitude = abs(sample)
+            if magnitude > peak { peak = magnitude }
+            let weighted = filters[channel].process(sample)
+            blockSums[channel] += weighted * weighted
+          }
+          framesInBlock += 1
+          if framesInBlock == blockFrames {
+            flushBlock()
+          }
         }
+        return false
       }
+      if iterationDone { break }
     }
+    if decodeFailed { return nil }
     if reader.status == .failed {
       return nil
     }
@@ -3676,6 +4538,8 @@ private enum MvmtCompositorEngine {
     }
     guard let outputURL = eqCacheFileURL(cacheKey: cacheKey) else { return uri }
     if FileManager.default.fileExists(atPath: outputURL.path) {
+      touchRenderCacheFile(outputURL)
+      pruneRenderCache(directory: outputURL.deletingLastPathComponent())
       EqRenderCache.shared.set(cacheKey, outputURL.absoluteString)
       return outputURL.absoluteString
     }
@@ -3692,8 +4556,63 @@ private enum MvmtCompositorEngine {
     guard renderEqSong(sourceURL: sourceURL, gainsDb: gainsDb, outputURL: outputURL) else {
       return uri
     }
+    pruneRenderCache(directory: outputURL.deletingLastPathComponent())
     EqRenderCache.shared.set(cacheKey, outputURL.absoluteString)
     return outputURL.absoluteString
+  }
+
+
+  /// Renders kept per cache directory (eq / mixmaster). Each render
+  /// is a full-song Float32 WAV (~23 MB/min at 48 kHz stereo), and
+  /// every Mix & Master settings change mints a new one — without a
+  /// bound, Application Support (never system-purged) grows forever.
+  /// The JS preparation memos are FIFO-capped below this count, so a
+  /// memoized URI can never point at a pruned file.
+  private static let renderCacheKeepCount = 8
+
+  /// Mark a render-cache directory excluded from iCloud backup
+  /// (renders are re-creatable, like the Whisper model) and prune it
+  /// to the newest `renderCacheKeepCount` WAVs by modification date,
+  /// deleting each pruned render's profile JSON with it. Stale temp
+  /// files from interrupted renders go too. Best-effort throughout.
+  private static func pruneRenderCache(directory: URL) {
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    var mutableDirectory = directory
+    try? mutableDirectory.setResourceValues(values)
+
+    guard
+      let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path)
+    else { return }
+    let staleTempCutoff = Date().addingTimeInterval(-60 * 60)
+    var renders: [(url: URL, modified: Date)] = []
+    for name in names where name.hasSuffix(".wav") {
+      let url = directory.appendingPathComponent(name)
+      let modified =
+        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate]
+        as? Date ?? .distantPast
+      if name.contains(".tmp-") {
+        if modified < staleTempCutoff {
+          try? FileManager.default.removeItem(at: url)
+        }
+        continue
+      }
+      renders.append((url, modified))
+    }
+    guard renders.count > renderCacheKeepCount else { return }
+    let sorted = renders.sorted { $0.modified > $1.modified }
+    for stale in sorted.dropFirst(renderCacheKeepCount) {
+      try? FileManager.default.removeItem(at: stale.url)
+      try? FileManager.default.removeItem(
+        at: stale.url.deletingPathExtension().appendingPathExtension("json"))
+    }
+  }
+
+  /// Refresh a cached render's modification date on a disk hit, so
+  /// pruning evicts genuinely cold renders, not the active song's.
+  private static func touchRenderCacheFile(_ url: URL) {
+    try? FileManager.default.setAttributes(
+      [.modificationDate: Date()], ofItemAtPath: url.path)
   }
 
   /// The on-disk home of one rendered song: Application Support,
@@ -3788,36 +4707,47 @@ private enum MvmtCompositorEngine {
     var rawSums = [Double](repeating: 0, count: measuredChannels)
     var frameCount = 0
 
-    while let sampleBuffer = output.copyNextSampleBuffer() {
-      guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
-      let byteLength = CMBlockBufferGetDataLength(blockBuffer)
-      let floatCount = byteLength / 4
-      guard floatCount >= streamChannels else { continue }
-      var floats = [Float](repeating: 0, count: floatCount)
-      let copyStatus = floats.withUnsafeMutableBytes { pointer -> OSStatus in
-        guard let baseAddress = pointer.baseAddress else { return OSStatus(-1) }
-        return CMBlockBufferCopyDataBytes(
-          blockBuffer,
-          atOffset: 0,
-          dataLength: floatCount * 4,
-          destination: baseAddress
-        )
-      }
-      guard copyStatus == noErr else { return nil }
-      let frames = floatCount / streamChannels
-      for frame in 0..<frames {
-        let base = frame * streamChannels
-        for channel in 0..<measuredChannels {
-          let sample = Double(floats[base + channel])
-          rawSums[channel] += sample * sample
-          for band in 0..<bandCount where measurable[band] {
-            let filtered = filters[channel][band].process(sample)
-            bandSums[channel][band] += filtered * filtered
+    // Per-iteration autoreleasepool (audit P0-2): sample/block
+    // buffers and ObjC temporaries drain each iteration instead
+    // of accumulating in the caller's pool for the whole file
+    // (the classic reader OOM on long decodes).
+    var decodeFailed = false
+    while true {
+      let iterationDone: Bool = autoreleasepool {
+        guard let sampleBuffer = output.copyNextSampleBuffer() else { return true }
+        guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return false }
+        let byteLength = CMBlockBufferGetDataLength(blockBuffer)
+        let floatCount = byteLength / 4
+        guard floatCount >= streamChannels else { return false }
+        var floats = [Float](repeating: 0, count: floatCount)
+        let copyStatus = floats.withUnsafeMutableBytes { pointer -> OSStatus in
+          guard let baseAddress = pointer.baseAddress else { return OSStatus(-1) }
+          return CMBlockBufferCopyDataBytes(
+            blockBuffer,
+            atOffset: 0,
+            dataLength: floatCount * 4,
+            destination: baseAddress
+          )
+        }
+        guard copyStatus == noErr else { decodeFailed = true; return true }
+        let frames = floatCount / streamChannels
+        for frame in 0..<frames {
+          let base = frame * streamChannels
+          for channel in 0..<measuredChannels {
+            let sample = Double(floats[base + channel])
+            rawSums[channel] += sample * sample
+            for band in 0..<bandCount where measurable[band] {
+              let filtered = filters[channel][band].process(sample)
+              bandSums[channel][band] += filtered * filtered
+            }
           }
         }
+        frameCount += frames
+        return false
       }
-      frameCount += frames
+      if iterationDone { break }
     }
+    if decodeFailed { return nil }
     if reader.status == .failed {
       return nil
     }
@@ -4331,6 +5261,8 @@ private enum MvmtCompositorEngine {
           to: profileURL
         )
       }
+      touchRenderCacheFile(outputURL)
+      pruneRenderCache(directory: outputURL.deletingLastPathComponent())
       EqRenderCache.shared.set(cacheKey, outputURL.absoluteString)
       return outputURL.absoluteString
     }
@@ -4367,6 +5299,7 @@ private enum MvmtCompositorEngine {
       ),
       to: profileURL
     )
+    pruneRenderCache(directory: outputURL.deletingLastPathComponent())
     EqRenderCache.shared.set(cacheKey, outputURL.absoluteString)
     return outputURL.absoluteString
   }
@@ -4642,68 +5575,79 @@ private enum MvmtCompositorEngine {
     var nextWindowStart = hopFrames
     var frameIndex = 0
 
-    while let sampleBuffer = output.copyNextSampleBuffer() {
-      guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
-      let byteLength = CMBlockBufferGetDataLength(blockBuffer)
-      let floatCount = byteLength / 4
-      guard floatCount >= streamChannels else { continue }
-      var floats = [Float](repeating: 0, count: floatCount)
-      let copyStatus = floats.withUnsafeMutableBytes { pointer -> OSStatus in
-        guard let baseAddress = pointer.baseAddress else { return OSStatus(-1) }
-        return CMBlockBufferCopyDataBytes(
-          blockBuffer,
-          atOffset: 0,
-          dataLength: floatCount * 4,
-          destination: baseAddress
-        )
-      }
-      guard copyStatus == noErr else { return nil }
-      let frames = floatCount / streamChannels
-      for frame in 0..<frames {
-        // A new window starts every hop (50% overlap with the one
-        // before it); the previous windows stay live until full.
-        if frameIndex == nextWindowStart {
-          active.append(WindowAccumulator(
-            startFrame: frameIndex,
-            bandSums: zeroBandSums(),
-            rawSums: [Double](repeating: 0, count: measuredChannels),
-            frames: 0
-          ))
-          nextWindowStart += hopFrames
+    // Per-iteration autoreleasepool (audit P0-2): sample/block
+    // buffers and ObjC temporaries drain each iteration instead
+    // of accumulating in the caller's pool for the whole file
+    // (the classic reader OOM on long decodes).
+    var decodeFailed = false
+    while true {
+      let iterationDone: Bool = autoreleasepool {
+        guard let sampleBuffer = output.copyNextSampleBuffer() else { return true }
+        guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return false }
+        let byteLength = CMBlockBufferGetDataLength(blockBuffer)
+        let floatCount = byteLength / 4
+        guard floatCount >= streamChannels else { return false }
+        var floats = [Float](repeating: 0, count: floatCount)
+        let copyStatus = floats.withUnsafeMutableBytes { pointer -> OSStatus in
+          guard let baseAddress = pointer.baseAddress else { return OSStatus(-1) }
+          return CMBlockBufferCopyDataBytes(
+            blockBuffer,
+            atOffset: 0,
+            dataLength: floatCount * 4,
+            destination: baseAddress
+          )
         }
-        let base = frame * streamChannels
-        for channel in 0..<measuredChannels {
-          let sample = Double(floats[base + channel])
-          var filtered = [Double](repeating: 0, count: bandCount)
-          for band in 0..<bandCount where measurable[band] {
-            filtered[band] = filters[channel][band].process(sample)
+        guard copyStatus == noErr else { decodeFailed = true; return true }
+        let frames = floatCount / streamChannels
+        for frame in 0..<frames {
+          // A new window starts every hop (50% overlap with the one
+          // before it); the previous windows stay live until full.
+          if frameIndex == nextWindowStart {
+            active.append(WindowAccumulator(
+              startFrame: frameIndex,
+              bandSums: zeroBandSums(),
+              rawSums: [Double](repeating: 0, count: measuredChannels),
+              frames: 0
+            ))
+            nextWindowStart += hopFrames
           }
-          for w in active.indices {
-            active[w].rawSums[channel] += sample * sample
+          let base = frame * streamChannels
+          for channel in 0..<measuredChannels {
+            let sample = Double(floats[base + channel])
+            var filtered = [Double](repeating: 0, count: bandCount)
+            for band in 0..<bandCount where measurable[band] {
+              filtered[band] = filters[channel][band].process(sample)
+            }
+            for w in active.indices {
+              active[w].rawSums[channel] += sample * sample
+              for band in 0..<bandCount where measurable[band] {
+                let f = filtered[band]
+                active[w].bandSums[channel][band] += f * f
+              }
+            }
+            // Whole-song accumulators (Master EQ): same values,
+            // summed over the entire decode.
+            wholeRawSums[channel] += sample * sample
             for band in 0..<bandCount where measurable[band] {
               let f = filtered[band]
-              active[w].bandSums[channel][band] += f * f
+              wholeBandSums[channel][band] += f * f
             }
           }
-          // Whole-song accumulators (Master EQ): same values,
-          // summed over the entire decode.
-          wholeRawSums[channel] += sample * sample
-          for band in 0..<bandCount where measurable[band] {
-            let f = filtered[band]
-            wholeBandSums[channel][band] += f * f
+          for w in active.indices {
+            active[w].frames += 1
+          }
+          wholeFrames += 1
+          frameIndex += 1
+          while let first = active.first, frameIndex >= first.startFrame + windowFrames {
+            flushWindow(first)
+            active.removeFirst()
           }
         }
-        for w in active.indices {
-          active[w].frames += 1
-        }
-        wholeFrames += 1
-        frameIndex += 1
-        while let first = active.first, frameIndex >= first.startFrame + windowFrames {
-          flushWindow(first)
-          active.removeFirst()
-        }
+        return false
       }
+      if iterationDone { break }
     }
+    if decodeFailed { return nil }
     if reader.status == .failed {
       return nil
     }
@@ -4955,19 +5899,23 @@ private enum MvmtCompositorEngine {
       && abs(look.vignette) < 0.001
   }
 
-  /// The filter chain for one composed frame, built per request
-  /// (CIFilter instances are not shared across the compositor's
-  /// concurrent calls). Stages at identity values are skipped, in
+  /// The filter chain for one composed frame. Filter instances
+  /// come from the calling compositor instance's cache when one
+  /// is passed (audit P1-4 — per-frame CIFilter allocation was
+  /// the preview lag budget); without a cache they are created
+  /// per call, as before. Stages at identity values are skipped, in
   /// the fixed order: exposure → temperature → colour controls →
   /// vibrance → sharpen → vignette. Applied by
   /// LookVideoCompositor in both grade homes — preview
-  /// compositions and the render transcode's single-instruction
+  /// compositions and the render transcode's per-grade-span
   /// composition — internal rather than private so the compositor
   /// class can reach it.
-  static func gradedImage(_ source: CIImage, look: LookParamsRecord) -> CIImage {
+  static func gradedImage(
+    _ source: CIImage, look: LookParamsRecord, cache: LookGradeFilterCache? = nil
+  ) -> CIImage {
     var image = source
     func apply(_ name: String, _ parameters: [String: Any]) {
-      guard let filter = CIFilter(name: name) else { return }
+      guard let filter = cache?.filter(named: name) ?? CIFilter(name: name) else { return }
       filter.setValue(image, forKey: kCIInputImageKey)
       for (key, value) in parameters {
         filter.setValue(value, forKey: key)
@@ -5020,7 +5968,9 @@ private enum MvmtCompositorEngine {
   /// first render keeps render()'s own progress-wired session).
   /// Creation and videoComposition assignment are validate-and-
   /// throw territory, guarded like every other session here.
-  private static func runRepairSession(built: BuiltComposition, outputURL: URL) async throws {
+  private static func runRepairSession(
+    built: BuiltComposition, outputURL: URL, exportId: String? = nil
+  ) async throws {
     var createdExporter: AVAssetExportSession?
     let exporterException = avTry {
       guard
@@ -5046,6 +5996,11 @@ private enum MvmtCompositorEngine {
     guard let exporter = createdExporter else {
       throw compositorError("Could not create the export session.")
     }
+    // Registered like the main session so Cancel reaches a repair
+    // render too; render()'s defer ends the registration.
+    if let exportId {
+      ExportSessionStore.shared.register(exportId, session: exporter)
+    }
     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
       exporter.exportAsynchronously {
         switch exporter.status {
@@ -5065,11 +6020,103 @@ private enum MvmtCompositorEngine {
     }
   }
 
+  /// Throws the canonical cancellation error (removing any
+  /// intermediate files first) when the user cancelled this
+  /// export. Checked between every render stage: a cancelled
+  /// export must never fall through a stage's failure-recovery
+  /// path and deliver a file anyway.
+  private static func throwIfExportCancelled(
+    _ exportId: String?, removing urls: [URL] = []
+  ) throws {
+    guard ExportSessionStore.shared.isCancelled(exportId) else { return }
+    for url in urls {
+      try? FileManager.default.removeItem(at: url)
+    }
+    throw compositorError("The export was cancelled.")
+  }
+
+  /// Reclaims stale module-owned cache files (audit P1-3).
+  /// Exports and captures land in caches with UUID names (the
+  /// retired Extra Style preview prefix is still swept so old
+  /// installs reclaim those files too) and nothing deleted them (nor the
+  /// partials a killed app leaves behind), so they accumulated
+  /// unbounded until iOS purged caches under pressure — then
+  /// writer/export start failing. Ages are conservative:
+  /// exports/previews a day (far beyond any live completion
+  /// screen, whose state is in-memory only, and any in-flight
+  /// render); raw captures a week (the JS side copies a landed
+  /// take into Documents, so the cache original is only a
+  /// retry source). Only this module's own prefixes are touched.
+  /// Fire-and-forget at low priority; never blocks or fails.
+  static func sweepStaleCacheFiles() {
+    Task.detached(priority: .background) {
+      guard
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first,
+        let names = try? FileManager.default.contentsOfDirectory(atPath: caches.path)
+      else { return }
+      let dayAgo = Date().addingTimeInterval(-24 * 60 * 60)
+      let weekAgo = Date().addingTimeInterval(-7 * 24 * 60 * 60)
+      for name in names {
+        let cutoff: Date?
+        if name.hasPrefix("mvmt-export-") && name.hasSuffix(".mp4") {
+          cutoff = dayAgo
+        } else if name.hasPrefix("mvmt-capture-") && name.hasSuffix(".mp4") {
+          cutoff = weekAgo
+        } else if name.hasPrefix("mvmt-extra-style-")
+          && (name.hasSuffix(".mp4") || name.hasSuffix(".png"))
+        {
+          cutoff = dayAgo
+        } else {
+          cutoff = nil
+        }
+        guard let cutoff else { continue }
+        let url = caches.appendingPathComponent(name)
+        let modified = (try? FileManager.default.attributesOfItem(atPath: url.path))?[
+          .modificationDate] as? Date
+        if let modified, modified < cutoff {
+          try? FileManager.default.removeItem(at: url)
+        }
+      }
+    }
+  }
+
   static func render(
     _ request: CompositeRequestRecord,
     onProgress: ((Double) -> Void)? = nil
   ) async throws -> CompositeResultRecord {
-    let built = try await buildComposition(request, forExport: true)
+    // Registered before the composition build so a Cancel during
+    // the build (no session exists yet) is recorded, not lost.
+    let exportId = request.exportId
+    if let exportId {
+      ExportSessionStore.shared.begin(exportId)
+    }
+    defer {
+      if let exportId {
+        ExportSessionStore.shared.end(exportId)
+      }
+    }
+    sweepStaleCacheFiles()
+    // HQ export tiers (docs/HQ-EXPORT.md): hq/max render the
+    // stage CLEAN (deferOverlays) and burn grade/lyrics/watermark
+    // in pass 2; max's stage canvas is supersampled (1.25x/axis,
+    // even dims) and Lanczos-downscaled to the delivery canvas in
+    // pass 2. The delivery canvas/frame rate/bitrate stay the
+    // request's — the tier changes the pipeline, not the format.
+    let exportTier = ["hq", "max"].contains(request.exportTier ?? "")
+      ? request.exportTier! : "standard"
+    let multiPass = exportTier != "standard"
+    let requestedSupersample = request.exportSupersample ?? 1.25
+    let supersample = exportTier == "max" && requestedSupersample.isFinite
+      ? min(1.5, max(1.0, requestedSupersample)) : 1.0
+    var stageRequest = request
+    if supersample > 1.0, let w = request.canvasWidth, let h = request.canvasHeight {
+      func even(_ v: Double) -> Int { max(2, Int((v / 2).rounded()) * 2) }
+      stageRequest.canvasWidth = even(Double(w) * supersample)
+      stageRequest.canvasHeight = even(Double(h) * supersample)
+    }
+    let built = try await buildComposition(
+      stageRequest, forExport: true, deferOverlays: multiPass)
+    try throwIfExportCancelled(exportId)
 
     guard
       let cachesDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -5112,36 +6159,42 @@ private enum MvmtCompositorEngine {
       throw compositorError("Could not create the export session.")
     }
 
-    // Register for cancellation + progress when the caller gave an id.
-    let exportId = request.exportId
+    // Register the live session for cancellation (the id itself
+    // was begun above; later stages re-register their sessions).
     if let exportId {
       ExportSessionStore.shared.register(exportId, session: exporter)
-    }
-    defer {
-      if let exportId {
-        ExportSessionStore.shared.unregister(exportId)
-      }
     }
 
     // When a post-render transcode will follow (size control and/or
     // a pending export grade — see below), the export session owns
     // only the first 80% of the progress bar — the transcode
     // reports the rest, so the bar never sits at 100% mid-work.
-    let pendingGrade = built.pendingGrade
-    let pendingExtraStyleSceneHandle = built.pendingExtraStyleSceneHandle
-    let transcodePlanned =
-      request.exportVideoBitrate != nil || request.exportTargetSizeMB != nil || pendingGrade != nil
-      || pendingExtraStyleSceneHandle != nil
-    let progressCeiling = transcodePlanned ? 0.8 : 1.0
+    let pendingGradeSpans = built.pendingGradeSpans
+    let transcodePlanned = multiPass
+      || request.exportVideoBitrate != nil || request.exportTargetSizeMB != nil
+      || !pendingGradeSpans.isEmpty
+    // Honest progress split (mirrors EXPORT_TIERS in
+    // src/lib/exportTiers.ts): multi-pass stage/pass-2 weights
+    // reflect the pixel work of each pass; standard keeps 0.8/0.2.
+    let stageProgressWeight = exportTier == "max" ? 0.45 : exportTier == "hq" ? 0.55 : 0.8
+    let progressCeiling = transcodePlanned ? stageProgressWeight : 1.0
 
     let progressTask: Task<Void, Never>? = (exportId != nil && onProgress != nil)
       ? Task {
+          var lastEmitted = -1.0
           while !Task.isCancelled {
             let status = exporter.status
             if status != .waiting && status != .exporting {
               break
             }
-            onProgress?(Double(exporter.progress) * progressCeiling)
+            // Emit on change only (>=0.5%): the bar shows whole
+            // percents, and every event re-renders the Export
+            // screen on the JS side.
+            let value = Double(exporter.progress) * progressCeiling
+            if value - lastEmitted >= 0.005 {
+              lastEmitted = value
+              onProgress?(value)
+            }
             try? await Task.sleep(nanoseconds: 100_000_000)
           }
         }
@@ -5167,9 +6220,13 @@ private enum MvmtCompositorEngine {
       }
     } catch {
       progressTask?.cancel()
+      // A failed/cancelled session leaves a partial file behind;
+      // it is never deliverable, so it never stays in caches.
+      try? FileManager.default.removeItem(at: outputURL)
       throw error
     }
     progressTask?.cancel()
+    try throwIfExportCancelled(exportId, removing: [outputURL])
     if exportId != nil {
       onProgress?(progressCeiling)
     }
@@ -5177,13 +6234,21 @@ private enum MvmtCompositorEngine {
     // MEASURE the written file — the result reports the rendered asset's
     // real duration and display size, never the requested values.
     let outputAsset = AVURLAsset(url: outputURL)
-    let measuredDuration = try await outputAsset.load(.duration)
-    let outputVideoTracks = try await outputAsset.loadTracks(withMediaType: .video)
-    guard let outputVideoTrack = outputVideoTracks.first else {
-      throw compositorError("The exported file has no video track.")
+    let measuredDuration: CMTime
+    let outputNaturalSize: CGSize
+    let outputTransform: CGAffineTransform
+    do {
+      measuredDuration = try await outputAsset.load(.duration)
+      let outputVideoTracks = try await outputAsset.loadTracks(withMediaType: .video)
+      guard let outputVideoTrack = outputVideoTracks.first else {
+        throw compositorError("The exported file has no video track.")
+      }
+      outputNaturalSize = try await outputVideoTrack.load(.naturalSize)
+      outputTransform = try await outputVideoTrack.load(.preferredTransform)
+    } catch {
+      try? FileManager.default.removeItem(at: outputURL)
+      throw error
     }
-    let outputNaturalSize = try await outputVideoTrack.load(.naturalSize)
-    let outputTransform = try await outputVideoTrack.load(.preferredTransform)
     var outputDisplay = outputNaturalSize.applying(outputTransform)
     let measuredSeconds = CMTimeGetSeconds(measuredDuration)
     var renderSeconds = measuredSeconds.isFinite ? measuredSeconds : 0
@@ -5203,12 +6268,12 @@ private enum MvmtCompositorEngine {
     // post-render pass below burns them in instead
     // (overlaysPending), so a repair never costs the lyrics or
     // the watermark — and a healthy first render is untouched.
-    var overlaysPending = false
+    var overlaysPending = built.overlaysDeferred
     var acceptedGainDb = built.appliedGainDb
     let audioExpected = !(request.audioUri ?? "").isEmpty && request.audioVolume > 0
     if audioExpected, renderSeconds > 0 {
       let masterAudio = await trackDurationSeconds(outputURL, mediaType: .audio)
-      if masterAudio == nil || masterAudio! < renderSeconds * 0.85 {
+      if (masterAudio ?? 0) < renderSeconds * 0.85 {
         var bestURL: URL? = nil
         var bestAudio = masterAudio ?? 0
         var bestGainDb: Double? = acceptedGainDb
@@ -5219,10 +6284,12 @@ private enum MvmtCompositorEngine {
           )
           do {
             let repairBuilt = try await buildComposition(
-              request, forExport: true,
-              includeAnimationTool: withTool, includeAudioMix: withMix
+              stageRequest, forExport: true,
+              includeAnimationTool: withTool, includeAudioMix: withMix,
+              deferOverlays: multiPass
             )
-            try await runRepairSession(built: repairBuilt, outputURL: repairURL)
+            try await runRepairSession(
+              built: repairBuilt, outputURL: repairURL, exportId: exportId)
             let repairAudio = await trackDurationSeconds(repairURL, mediaType: .audio) ?? 0
             if repairAudio > bestAudio {
               if let stale = bestURL {
@@ -5239,6 +6306,14 @@ private enum MvmtCompositorEngine {
             }
           } catch {
             try? FileManager.default.removeItem(at: repairURL)
+            // Cancellation is not a repair failure to recover
+            // from — it ends the export, intermediates included.
+            if ExportSessionStore.shared.isCancelled(exportId) {
+              if let stale = bestURL {
+                try? FileManager.default.removeItem(at: stale)
+              }
+              try throwIfExportCancelled(exportId, removing: [outputURL])
+            }
             continue
           }
         }
@@ -5255,10 +6330,12 @@ private enum MvmtCompositorEngine {
       }
     }
 
+    try throwIfExportCancelled(exportId, removing: [outputURL])
+
     // ---- Post-render pass (render-only): transcode the finished
     // file at an explicit video bitrate (see transcodeVideoFile),
     // for size control and/or to apply the export grade the builder
-    // carried out as pendingGrade (the factory filter composition
+    // carried out as pendingGradeSpans (the factory filter composition
     // is banned — the grade cannot ride the export composition
     // itself; see the RULE in buildComposition).
     // The composition is untouched — the preview built from this
@@ -5280,8 +6357,8 @@ private enum MvmtCompositorEngine {
       targetBitrate = videoBitrate(forTargetSizeMB: targetMB, durationSeconds: renderSeconds)
     } else if let fixed = request.exportVideoBitrate, fixed > 0 {
       targetBitrate = Int(fixed)
-    } else if pendingGrade != nil || pendingExtraStyleSceneHandle != nil {
-      // Grade/scene-only pass: no size fields were set, so the rate
+    } else if !pendingGradeSpans.isEmpty || multiPass {
+      // Grade-only pass: no size fields were set, so the rate
       // is chosen for transparency — 0.22 bits per pixel-frame
       // clamped to 16–50 Mbps, one generation down from a
       // HighestQuality master, at the render's own canvas/frame
@@ -5293,16 +6370,20 @@ private enum MvmtCompositorEngine {
     // A repaired master carries no burned overlays — burn them in
     // during the post-render pass, forcing a transparent pass when
     // no size/grade work was planned (the tool then rides the
-    // pass's single-instruction composition, the same seat the
+    // pass's per-grade-span composition, the same seat the
     // export grade uses).
     var burnTool: AVVideoCompositionCoreAnimationTool? = nil
     if overlaysPending {
       burnTool = makeAnimationTool(
         request: request,
-        renderSize: CGSize(width: abs(outputDisplay.width), height: abs(outputDisplay.height)),
+        // Multi-pass burns at the DELIVERY canvas (pass 2's
+        // render size); the stage file may be supersampled.
+        renderSize: multiPass
+          ? transcodeCanvasSize
+          : CGSize(width: abs(outputDisplay.width), height: abs(outputDisplay.height)),
         durationSeconds: renderSeconds
       )
-      if targetBitrate == nil {
+      if targetBitrate == nil, burnTool != nil {
         let pixels = Double(transcodeCanvasSize.width) * Double(transcodeCanvasSize.height)
         targetBitrate = min(50_000_000, max(16_000_000, Int(pixels * transcodeFrameRate * 0.22)))
         transcodeCodec = "h264"
@@ -5313,7 +6394,9 @@ private enum MvmtCompositorEngine {
       let codec = transcodeCodec
       let transcodeProgress: ((Double) -> Void)? =
         (exportId != nil && onProgress != nil)
-        ? { fraction in onProgress?(0.8 + 0.2 * fraction) }
+        ? { fraction in
+            onProgress?(stageProgressWeight + (1 - stageProgressWeight) * fraction)
+          }
         : nil
       // A master whose animation tool carried lyric layers is a
       // sound final file but corrupts in the reader/writer pass
@@ -5323,20 +6406,21 @@ private enum MvmtCompositorEngine {
       var transcodeSourceURL = outputURL
       var flattenedURL: URL? = nil
       if !overlaysPending, let lyrics = request.lyrics, !lyrics.lines.isEmpty,
-        let flattened = await flattenRenderedFile(sourceURL: outputURL)
+        let flattened = await flattenRenderedFile(sourceURL: outputURL, exportId: exportId)
       {
         flattenedURL = flattened
         transcodeSourceURL = flattened
       }
       var delivered = await transcodeVideoFile(
         sourceURL: transcodeSourceURL,
+        exportId: exportId,
         videoBitrateBps: targetBitrate,
         codec: codec,
         canvasSize: canvasSize,
         frameRate: transcodeFrameRate,
-        grade: pendingGrade,
+        gradeSpans: pendingGradeSpans,
         animationTool: burnTool,
-        sceneHandle: pendingExtraStyleSceneHandle,
+        lanczosDownscale: supersample > 1.0,
         onProgress: transcodeProgress
       )
       var usedBitrate = targetBitrate
@@ -5355,14 +6439,15 @@ private enum MvmtCompositorEngine {
           if corrected < targetBitrate,
             let second = await transcodeVideoFile(
               sourceURL: transcodeSourceURL,
+              exportId: exportId,
               videoBitrateBps: corrected,
               codec: codec,
               canvasSize: canvasSize,
               frameRate: transcodeFrameRate,
-              grade: pendingGrade,
+              gradeSpans: pendingGradeSpans,
               animationTool: burnTool,
-              sceneHandle: pendingExtraStyleSceneHandle,
-              onProgress: transcodeProgress
+              lanczosDownscale: supersample > 1.0,
+                    onProgress: transcodeProgress
             )
           {
             try? FileManager.default.removeItem(at: first)
@@ -5370,6 +6455,15 @@ private enum MvmtCompositorEngine {
             usedBitrate = corrected
           }
         }
+      }
+      // A cancel during the transcode (or its corrective pass)
+      // ends the export here — the failure-recovery fallback
+      // below must not deliver the master the user just cancelled.
+      if ExportSessionStore.shared.isCancelled(exportId) {
+        var intermediates = [outputURL]
+        if let delivered { intermediates.append(delivered) }
+        if let flattenedURL { intermediates.append(flattenedURL) }
+        try throwIfExportCancelled(exportId, removing: intermediates)
       }
       // Duration guard: a transcode that comes back drastically
       // shorter than the render carries the corruption signature
@@ -5422,6 +6516,19 @@ private enum MvmtCompositorEngine {
       }
     }
 
+    // Multi-pass honesty: hq/max promised grade/lyrics burn-in
+    // (and Max its Lanczos downscale) in pass 2. If pass 2 failed
+    // or was rejected by the guards above, the clean stage file
+    // is NOT the tier the user chose — fail visibly (retry or
+    // Standard) instead of silently delivering it. Standard keeps
+    // the historical never-fail fallback.
+    if multiPass, finalURL == outputURL {
+      try? FileManager.default.removeItem(at: outputURL)
+      throw compositorError(
+        "The \(exportTier == "max" ? "Max" : "HQ") finishing pass couldn't complete, "
+          + "so nothing was saved. Try again, or export with Standard.")
+    }
+
     // Re-measure when the delivered file is the transcoded one.
     var resultDuration = renderSeconds
     var resultWidth = Int(abs(outputDisplay.width).rounded())
@@ -5444,6 +6551,8 @@ private enum MvmtCompositorEngine {
       }
     }
 
+    try throwIfExportCancelled(exportId, removing: [finalURL])
+
     let result = CompositeResultRecord()
     result.uri = finalURL.absoluteString
     result.durationSeconds = resultDuration
@@ -5452,6 +6561,8 @@ private enum MvmtCompositorEngine {
     result.fileSizeBytes = fileSizeBytes(finalURL) ?? 0
     result.appliedVideoBitrate = appliedBitrate
     result.appliedGainDb = acceptedGainDb
+    result.appliedExportTier = exportTier
+    result.appliedSupersample = supersample
     return result
   }
 
@@ -5545,7 +6656,7 @@ private enum MvmtCompositorEngine {
   /// the flattened file is the vanilla structure the reader/writer
   /// pass handles everywhere else, with the overlays already
   /// burned into its pixels.
-  private static func flattenRenderedFile(sourceURL: URL) async -> URL? {
+  private static func flattenRenderedFile(sourceURL: URL, exportId: String? = nil) async -> URL? {
     // Precise timing: the composition inserts below are only as
     // faithful as the loaded track ranges, and the approximate
     // load is exactly what lets pre-roll hide inside a track.
@@ -5623,6 +6734,9 @@ private enum MvmtCompositorEngine {
       return nil
     }
     guard let session = createdSession else { return nil }
+    if let exportId {
+      ExportSessionStore.shared.register(exportId, session: session)
+    }
     let completed: Bool = await withCheckedContinuation { continuation in
       session.exportAsynchronously {
         continuation.resume(returning: session.status == .completed)
@@ -5640,25 +6754,23 @@ private enum MvmtCompositorEngine {
   /// (watermark/lyrics already burned in). Without a grade there is
   /// NO video composition at all: a track output vends the file's
   /// own frames and timestamps, and the writer re-encodes them at
-  /// the canvas (the render's own dimensions). When `grade` is set,
-  /// the reader side uses a plain single-instruction composition
-  /// whose custom compositor is LookVideoCompositor — the
-  /// export-side home of the look. When `sceneHandle` resolves to
-  /// a prepared Extra Styles scene, the same composition carries
-  /// ExtraStylesCompositor instead (the grade folded in, §6.2) —
-  /// the export-side home of the scene. Audio is re-encoded to AAC
+  /// the canvas (the render's own dimensions). When grade spans
+  /// are set, the reader side uses a plain per-span instruction
+  /// composition whose custom compositor is LookVideoCompositor — the
+  /// export-side home of the look. Audio is re-encoded to AAC
   /// 192k stereo first (a format this code fully controls), with
   /// stored-format passthrough as the fallback attempt. Returns
   /// nil on ANY failure — the caller delivers the original render.
   private static func transcodeVideoFile(
     sourceURL: URL,
+    exportId: String? = nil,
     videoBitrateBps: Int,
     codec: String,
     canvasSize: CGSize,
     frameRate: Double,
-    grade: LookParamsRecord? = nil,
+    gradeSpans: [MvmtGradeSpan] = [],
     animationTool: AVVideoCompositionCoreAnimationTool? = nil,
-    sceneHandle: String? = nil,
+    lanczosDownscale: Bool = false,
     onProgress: ((Double) -> Void)? = nil
   ) async -> URL? {
     let asset = AVURLAsset(url: sourceURL)
@@ -5682,7 +6794,12 @@ private enum MvmtCompositorEngine {
     // AAC), passthrough second. The Bool is `passthroughAudio`.
     let attempts: [Bool] = audioTrack != nil ? [false, true] : [false]
     for passthroughAudio in attempts {
+      // Never start (or retry) a full encode the user cancelled:
+      // the passthrough retry after a cancelled first attempt
+      // used to re-run the whole transcode.
+      if ExportSessionStore.shared.isCancelled(exportId) { return nil }
       if let url = await transcodeAttempt(
+        exportId: exportId,
         asset: asset,
         videoTrack: videoTrack,
         audioTrack: audioTrack,
@@ -5694,9 +6811,9 @@ private enum MvmtCompositorEngine {
         codec: codec,
         canvasSize: canvasSize,
         frameRate: frameRate,
-        grade: grade,
+        gradeSpans: gradeSpans,
         animationTool: animationTool,
-        sceneHandle: sceneHandle,
+        lanczosDownscale: lanczosDownscale,
         passthroughAudio: passthroughAudio,
         onProgress: onProgress
       ) {
@@ -5711,6 +6828,7 @@ private enum MvmtCompositorEngine {
   /// inside avTry with Swift errors collected (the
   /// insertTimeRangeGuarded pattern).
   private static func transcodeAttempt(
+    exportId: String?,
     asset: AVAsset,
     videoTrack: AVAssetTrack,
     audioTrack: AVAssetTrack?,
@@ -5722,36 +6840,32 @@ private enum MvmtCompositorEngine {
     codec: String,
     canvasSize: CGSize,
     frameRate: Double,
-    grade: LookParamsRecord?,
+    gradeSpans: [MvmtGradeSpan],
     animationTool: AVVideoCompositionCoreAnimationTool?,
-    sceneHandle: String? = nil,
+    lanczosDownscale: Bool = false,
     passthroughAudio: Bool,
     onProgress: ((Double) -> Void)?
   ) async -> URL? {
     // Install a graded attempt's params BEFORE any reader using
-    // the composition below can start, and clear them when this
-    // attempt exits by ANY path (setup failure, pump failure, or
-    // success). The defer is registered first and only acts for a
-    // graded attempt, so an ungraded attempt never disturbs a
-    // preview's slot. A scene attempt installs the scene slot the
-    // same way (grade folded in — the scene compositor is the one
-    // reading it).
+    // the composition below can start, and uninstall them when
+    // this attempt exits by ANY path (setup failure, pump
+    // failure, or success). The params primarily travel on the
+    // transcode instruction itself (audit P0-1); the global slot
+    // is the copied-instruction fallback, where beginExport gives
+    // this attempt priority over preview builds and endExport
+    // RESTORES the preview value instead of clearing it — the old
+    // clear-on-exit ungraded a concurrently playing preview, and
+    // a preview build mid-transcode could swap the export grade.
+    var installedGradeSlot = false
     defer {
-      if grade != nil {
-        LookCompositorStore.current = nil
-      }
-      if sceneHandle != nil {
-        ExtraStyleCompositorStore.current = nil
+      if installedGradeSlot {
+        LookCompositorStore.endExport()
       }
     }
-    if let grade {
-      LookCompositorStore.current = grade
-    }
-    var scene: PreparedExtraStyleScene? = nil
-    if let sceneHandle, let found = ExtraStyleSceneStore.shared.get(sceneHandle) {
-      scene = found
-      ExtraStyleCompositorStore.current = ExtraStyleCompositorSlot(
-        scene: found, look: grade)
+    let hasGrade = gradeSpans.contains { $0.look != nil }
+    if let fallbackGrade = gradeSpans.first(where: { $0.look != nil })?.look {
+      LookCompositorStore.beginExport(fallbackGrade)
+      installedGradeSlot = true
     }
 
     guard
@@ -5779,10 +6893,10 @@ private enum MvmtCompositorEngine {
         // Reader-side video path. The ungraded path is deliberately
         // boring: a plain track output with NO video composition,
         // so the master file's own frames and timestamps flow
-        // straight to the writer's encoder. Only a graded attempt,
-        // a scene attempt, or an animation-tool attempt uses a
-        // composition output, and then only a plain
-        // single-instruction composition.
+        // straight to the writer's encoder. Only a graded attempt
+        // or an animation-tool attempt uses a composition output,
+        // and then only a plain per-grade-span instruction
+        // composition over the finished file's single track.
         let targetFrameDuration = CMTime(
           value: 1,
           timescale: CMTimeScale(max(1.0, frameRate).rounded())
@@ -5792,38 +6906,61 @@ private enum MvmtCompositorEngine {
             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         ]
         let createdVideoOutput: AVAssetReaderOutput
-        if grade != nil || animationTool != nil || scene != nil {
-          // COMPOSITION pass: one instruction over the full
-          // duration, one layer carrying the aspect-fill
-          // normalisation. A grade installs LookVideoCompositor
-          // as the custom compositor (its params were installed
-          // in LookCompositorStore at the start of this attempt);
-          // a scene installs ExtraStylesCompositor instead — it
-          // folds the grade in (§6.2), reading scene + grade from
-          // ExtraStyleCompositorStore; an animation tool (a
-          // repaired master's overlay burn-in — see render())
-          // rides the same composition. The three combine freely:
-          // grade the frames, composite the scene over them, then
-          // the tool composites its layers over that.
+        if hasGrade || animationTool != nil || lanczosDownscale {
+          // COMPOSITION pass: one instruction per grade span
+          // (a single full-duration span when only the animation
+          // tool / Lanczos downscale needs the composition), each
+          // with one layer carrying the aspect-fill normalisation.
+          // A grade installs LookVideoCompositor as the custom
+          // compositor (each span's params ride on its own
+          // instruction, with the global slot as fallback); an
+          // animation tool (a repaired master's overlay burn-in —
+          // see render()) rides the same composition: grade the
+          // frames, then the tool composites its layers over that.
           let composition = AVMutableVideoComposition()
           composition.renderSize = canvasSize
           composition.frameDuration = targetFrameDuration
-          if scene != nil {
-            composition.customVideoCompositorClass = ExtraStylesCompositor.self
-          } else if grade != nil {
+          if hasGrade || lanczosDownscale {
             composition.customVideoCompositorClass = LookVideoCompositor.self
           }
           if let animationTool {
             composition.animationTool = animationTool
           }
-          let instruction = AVMutableVideoCompositionInstruction()
-          instruction.timeRange = CMTimeRange(
-            start: .zero,
-            duration: CMTime(seconds: durationSeconds, preferredTimescale: 600)
-          )
-          let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: videoTrack)
+          // Spans clamped to the measured file and repaired to a
+          // contiguous partition of [0, duration]: the builder's
+          // spans partition the cut, but the written master's
+          // duration can differ by encoder rounding, and an
+          // instruction gap/overrun is validate-and-throw
+          // territory. Earlier grade holds across any gap.
+          var spans: [MvmtGradeSpan] = []
+          for span in gradeSpans {
+            let start = max(0, min(span.range.start.seconds, durationSeconds))
+            let end = max(start, min(span.range.end.seconds, durationSeconds))
+            guard end > start else { continue }
+            spans.append(MvmtGradeSpan(
+              range: CMTimeRange(
+                start: CMTime(seconds: start, preferredTimescale: 600),
+                end: CMTime(seconds: end, preferredTimescale: 600)),
+              look: span.look))
+          }
+          if spans.isEmpty {
+            spans = [MvmtGradeSpan(
+              range: CMTimeRange(
+                start: .zero,
+                duration: CMTime(seconds: durationSeconds, preferredTimescale: 600)),
+              look: nil)]
+          }
+          for i in spans.indices {
+            let start: Double = i == 0 ? 0 : spans[i - 1].range.end.seconds
+            let end: Double =
+              i == spans.count - 1 ? durationSeconds : spans[i].range.end.seconds
+            spans[i].range = CMTimeRange(
+              start: CMTime(seconds: start, preferredTimescale: 600),
+              end: CMTime(seconds: max(start, end), preferredTimescale: 600))
+          }
           let displayRect = CGRect(origin: .zero, size: naturalSize).applying(preferredTransform)
           let displaySize = CGSize(width: abs(displayRect.width), height: abs(displayRect.height))
+          var layerTransform: CGAffineTransform?
           if displaySize.width > 0, displaySize.height > 0 {
             let fillScale = max(
               canvasSize.width / displaySize.width,
@@ -5839,10 +6976,23 @@ private enum MvmtCompositorEngine {
             transform = transform.concatenating(
               CGAffineTransform(translationX: centreX, y: centreY)
             )
-            layerInstruction.setTransform(transform, at: .zero)
+            layerTransform = transform
           }
-          instruction.layerInstructions = [layerInstruction]
-          composition.instructions = [instruction]
+          composition.instructions = spans.map { span in
+            let instruction = MvmtVideoCompositionInstruction()
+            instruction.mvmtParamsInstalled = true
+            // Transcode = export: never adaptive-preview territory.
+            instruction.mvmtForExport = true
+            instruction.mvmtLook = span.look
+            instruction.mvmtLanczosDownscale = lanczosDownscale
+            instruction.timeRange = span.range
+            let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: videoTrack)
+            if let layerTransform {
+              layerInstruction.setTransform(layerTransform, at: span.range.start)
+            }
+            instruction.layerInstructions = [layerInstruction]
+            return instruction
+          }
 
           let compositionOutput = AVAssetReaderVideoCompositionOutput(
             videoTracks: [videoTrack],
@@ -5949,14 +7099,23 @@ private enum MvmtCompositorEngine {
     guard setupException == nil, setupError == nil,
       let reader, let writer, let videoOutput, let videoInput
     else {
+      try? FileManager.default.removeItem(at: outputURL)
       return nil
     }
 
-    guard reader.startReading(), writer.startWriting() else {
+    var started = false
+    let startException = avTry {
+      started = reader.startReading() && writer.startWriting()
+      if started {
+        writer.startSession(atSourceTime: .zero)
+      }
+    }
+    guard startException == nil, started else {
       writer.cancelWriting()
+      reader.cancelReading()
+      try? FileManager.default.removeItem(at: outputURL)
       return nil
     }
-    writer.startSession(atSourceTime: .zero)
 
     // The classic reader/writer pump: each input pulls from its
     // output on its own serial queue until the output runs dry.
@@ -5973,44 +7132,95 @@ private enum MvmtCompositorEngine {
     // the guard existed).
     await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
       let group = DispatchGroup()
+      // Progress throttle state: this handler runs on one serial
+      // queue, so the var needs no lock. Emitting per frame meant
+      // up to 60 bridge events + Export-screen re-renders a second
+      // for a whole-percent bar; >=2% of the stage is plenty.
+      var lastEmittedProgress = -1.0
+      // Each pump leaves the group EXACTLY once (OnceFlag): the
+      // handler can be invoked again after markAsFinished, and an
+      // over-leave aborts the process. markAsFinished itself is
+      // guarded — it raises on an input whose writer already
+      // finished/failed.
+      let videoDone = OnceFlag()
+      func finishVideoPump() {
+        guard videoDone.claim() else { return }
+        avTry { videoInput.markAsFinished() }
+        group.leave()
+      }
       group.enter()
       videoInput.requestMediaDataWhenReady(on: DispatchQueue(label: "au.mvmtstudio.transcode.video")) {
+        if videoDone.isSet { return }
         while videoInput.isReadyForMoreMediaData {
-          guard let buffer = videoOutput.copyNextSampleBuffer() else {
-            videoInput.markAsFinished()
-            group.leave()
-            return
+          // Per-iteration autoreleasepool (audit P0-2): without
+          // it, sample buffers/temporaries accumulate in this
+          // queue's pool for the whole file — the long-export
+          // OOM/jetsam. Returns true when the pump is finished.
+          let pumpFinished: Bool = autoreleasepool {
+            // Cancel: stop feeding both inputs and finish them
+            // (NOT writer.cancelWriting() from here — a cancelled
+            // writer may never call the other handler again, and
+            // the group would never drain). The partial file is
+            // deleted below; render() throws the cancellation.
+            if ExportSessionStore.shared.isCancelled(exportId) {
+              reader.cancelReading()
+              finishVideoPump()
+              return true
+            }
+            guard let buffer = videoOutput.copyNextSampleBuffer() else {
+              finishVideoPump()
+              return true
+            }
+            if !appendGuarded(videoInput, buffer) {
+              finishVideoPump()
+              return true
+            }
+            let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
+            let seconds = CMTimeGetSeconds(pts)
+            if seconds.isFinite, durationSeconds > 0 {
+              let fraction = min(1, max(0, seconds / durationSeconds))
+              if fraction - lastEmittedProgress >= 0.02 {
+                lastEmittedProgress = fraction
+                onProgress?(fraction)
+              }
+            }
+            return false
           }
-          if !videoInput.append(buffer) {
-            videoInput.markAsFinished()
-            group.leave()
-            return
-          }
-          let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
-          let seconds = CMTimeGetSeconds(pts)
-          if seconds.isFinite, durationSeconds > 0 {
-            onProgress?(min(1, max(0, seconds / durationSeconds)))
-          }
+          if pumpFinished { return }
         }
         // Back-pressure pause: return WITHOUT finishing — the
         // input calls this handler again when it wants more.
       }
       if let audioInput, let audioOutput {
+        let audioDone = OnceFlag()
+        func finishAudioPump() {
+          guard audioDone.claim() else { return }
+          avTry { audioInput.markAsFinished() }
+          group.leave()
+        }
         group.enter()
         audioInput.requestMediaDataWhenReady(
           on: DispatchQueue(label: "au.mvmtstudio.transcode.audio")
         ) {
+          if audioDone.isSet { return }
           while audioInput.isReadyForMoreMediaData {
-            guard let buffer = audioOutput.copyNextSampleBuffer() else {
-              audioInput.markAsFinished()
-              group.leave()
-              return
+            // Per-iteration autoreleasepool, like the video pump.
+            let pumpFinished: Bool = autoreleasepool {
+              if ExportSessionStore.shared.isCancelled(exportId) {
+                finishAudioPump()
+                return true
+              }
+              guard let buffer = audioOutput.copyNextSampleBuffer() else {
+                finishAudioPump()
+                return true
+              }
+              if !appendGuarded(audioInput, buffer) {
+                finishAudioPump()
+                return true
+              }
+              return false
             }
-            if !audioInput.append(buffer) {
-              audioInput.markAsFinished()
-              group.leave()
-              return
-            }
+            if pumpFinished { return }
           }
         }
       }
@@ -6019,11 +7229,25 @@ private enum MvmtCompositorEngine {
       }
     }
     await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-      writer.finishWriting {
-        continuation.resume()
+      // finishWriting raises (and never calls its completion) when
+      // the writer is not in a writing state; either path resumes
+      // the continuation exactly once.
+      let resumed = OnceFlag()
+      func resumeOnce() {
+        if resumed.claim() { continuation.resume() }
+      }
+      let finishException = avTry {
+        writer.finishWriting {
+          resumeOnce()
+        }
+      }
+      if finishException != nil {
+        resumeOnce()
       }
     }
-    guard writer.status == .completed, reader.status != .failed else {
+    guard writer.status == .completed, reader.status != .failed,
+      !ExportSessionStore.shared.isCancelled(exportId)
+    else {
       try? FileManager.default.removeItem(at: outputURL)
       return nil
     }
@@ -6431,7 +7655,12 @@ private enum MvmtCompositorEngine {
     range: CMTimeRange
   ) throws -> DecodedPCM {
     let reader = try AVAssetReader(asset: asset)
-    reader.timeRange = range
+    // timeRange assignment validates against the asset and can
+    // raise (audit P1-1) — a corrupt range must fail the sync
+    // measurement, not abort the process.
+    if let exception = avTry({ reader.timeRange = range }) {
+      throw exceptionError("The sync reader rejected its time range", exception)
+    }
     let outputSettings: [String: Any] = [
       AVFormatIDKey: kAudioFormatLinearPCM,
       AVLinearPCMBitDepthKey: 16,
@@ -6446,49 +7675,76 @@ private enum MvmtCompositorEngine {
     guard reader.canAdd(output) else {
       throw compositorError("Could not add the audio reader output for sync measurement.")
     }
-    reader.add(output)
-    guard reader.startReading() else {
+    var decodeStarted = false
+    let decodeStartException = avTry {
+      reader.add(output)
+      decodeStarted = reader.startReading()
+    }
+    if let decodeStartException {
+      throw exceptionError(
+        "Could not start reading audio for sync measurement", decodeStartException)
+    }
+    guard decodeStarted else {
       throw compositorError(
         "Could not start reading audio for sync measurement: \(reader.error?.localizedDescription ?? "unknown error")"
       )
     }
 
     var samples: [Float] = []
-    let estimatedSamples = Int(CMTimeGetSeconds(range.duration) * syncSampleRate) + 1
-    if estimatedSamples > 0 {
+    // The range comes from track metadata, which can lie or be
+    // indefinite: Int(NaN/inf) traps, and an absurd duration would
+    // reserve gigabytes. The reserve is only a hint — clamp it;
+    // the array still grows to whatever actually decodes.
+    let rangeSeconds = CMTimeGetSeconds(range.duration)
+    if rangeSeconds.isFinite, rangeSeconds > 0 {
+      let estimatedSamples = min(Int(rangeSeconds * syncSampleRate) + 1, 2_400_000)
       samples.reserveCapacity(estimatedSamples)
     }
     var startSeconds = CMTimeGetSeconds(range.start)
     var sawFirstBuffer = false
 
-    while let sampleBuffer = output.copyNextSampleBuffer() {
-      if !sawFirstBuffer {
-        sawFirstBuffer = true
-        let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
-        if pts.isFinite {
-          startSeconds = pts
+    // Per-iteration autoreleasepool (audit P0-2): sample/block
+    // buffers and ObjC temporaries drain each iteration instead
+    // of accumulating in the caller's pool for the whole file
+    // (the classic reader OOM on long decodes).
+    var copyFailed = false
+    while true {
+      let iterationDone: Bool = autoreleasepool {
+        guard let sampleBuffer = output.copyNextSampleBuffer() else { return true }
+        if !sawFirstBuffer {
+          sawFirstBuffer = true
+          let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+          if pts.isFinite {
+            startSeconds = pts
+          }
         }
+        guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return false }
+        let byteLength = CMBlockBufferGetDataLength(blockBuffer)
+        let sampleCount = byteLength / 2 // 16-bit mono
+        guard sampleCount > 0 else { return false }
+        var int16Samples = [Int16](repeating: 0, count: sampleCount)
+        let copyStatus = int16Samples.withUnsafeMutableBytes { pointer -> OSStatus in
+          guard let baseAddress = pointer.baseAddress else { return OSStatus(-1) }
+          return CMBlockBufferCopyDataBytes(
+            blockBuffer,
+            atOffset: 0,
+            dataLength: sampleCount * 2,
+            destination: baseAddress
+          )
+        }
+        guard copyStatus == noErr else {
+          copyFailed = true
+          return true
+        }
+        for value in int16Samples {
+          samples.append(Float(value) / 32768.0)
+        }
+        return false
       }
-      guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
-      let byteLength = CMBlockBufferGetDataLength(blockBuffer)
-      let sampleCount = byteLength / 2 // 16-bit mono
-      guard sampleCount > 0 else { continue }
-      var int16Samples = [Int16](repeating: 0, count: sampleCount)
-      let copyStatus = int16Samples.withUnsafeMutableBytes { pointer -> OSStatus in
-        guard let baseAddress = pointer.baseAddress else { return OSStatus(-1) }
-        return CMBlockBufferCopyDataBytes(
-          blockBuffer,
-          atOffset: 0,
-          dataLength: sampleCount * 2,
-          destination: baseAddress
-        )
-      }
-      guard copyStatus == noErr else {
-        throw compositorError("Could not copy decoded audio samples for sync measurement.")
-      }
-      for value in int16Samples {
-        samples.append(Float(value) / 32768.0)
-      }
+      if iterationDone { break }
+    }
+    if copyFailed {
+      throw compositorError("Could not copy decoded audio samples for sync measurement.")
     }
     if reader.status == .failed {
       throw compositorError(
@@ -6625,7 +7881,9 @@ private enum MvmtCompositorEngine {
       guard duration.isFinite, duration > 0 else { return nil }
 
       let reader = try AVAssetReader(asset: asset)
-      reader.timeRange = timeRange
+      // Guarded like the sync reader's (audit P1-1): an invalid
+      // range degrades to no peaks, never an abort.
+      guard avTry({ reader.timeRange = timeRange }) == nil else { return nil }
       let outputSettings: [String: Any] = [
         AVFormatIDKey: kAudioFormatLinearPCM,
         AVLinearPCMBitDepthKey: 16,
@@ -6638,8 +7896,12 @@ private enum MvmtCompositorEngine {
       let output = AVAssetReaderTrackOutput(track: track, outputSettings: outputSettings)
       output.alwaysCopiesSampleData = false
       guard reader.canAdd(output) else { return nil }
-      reader.add(output)
-      guard reader.startReading() else { return nil }
+      var waveformStarted = false
+      let waveformStartException = avTry {
+        reader.add(output)
+        waveformStarted = reader.startReading()
+      }
+      guard waveformStartException == nil, waveformStarted else { return nil }
 
       // Bucket b covers decoded samples [b × samplesPerBucket,
       // (b+1) × samplesPerBucket) — sample 0 sits at the track
@@ -6648,32 +7910,43 @@ private enum MvmtCompositorEngine {
       var maxima = [Float](repeating: 0, count: bucketCount)
       let samplesPerBucket = duration * waveformSampleRate / Double(bucketCount)
       var decodedSamples = 0
-      while let sampleBuffer = output.copyNextSampleBuffer() {
-        guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
-        let byteLength = CMBlockBufferGetDataLength(blockBuffer)
-        let sampleCount = byteLength / 2 // 16-bit mono
-        guard sampleCount > 0 else { continue }
-        var int16Samples = [Int16](repeating: 0, count: sampleCount)
-        let copyStatus = int16Samples.withUnsafeMutableBytes { pointer -> OSStatus in
-          guard let baseAddress = pointer.baseAddress else { return OSStatus(-1) }
-          return CMBlockBufferCopyDataBytes(
-            blockBuffer,
-            atOffset: 0,
-            dataLength: sampleCount * 2,
-            destination: baseAddress
-          )
-        }
-        guard copyStatus == noErr else { return nil }
-        for value in int16Samples {
-          let bucket = min(bucketCount - 1, Int(Double(decodedSamples) / samplesPerBucket))
-          // Convert BEFORE abs: |Int16.min| overflows in Int16.
-          let magnitude = abs(Float(value) / 32768.0)
-          if magnitude > maxima[bucket] {
-            maxima[bucket] = magnitude
+      // Per-iteration autoreleasepool (audit P0-2): sample/block
+      // buffers and ObjC temporaries drain each iteration instead
+      // of accumulating in the caller's pool for the whole file
+      // (the classic reader OOM on long decodes).
+      var decodeFailed = false
+      while true {
+        let iterationDone: Bool = autoreleasepool {
+          guard let sampleBuffer = output.copyNextSampleBuffer() else { return true }
+          guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return false }
+          let byteLength = CMBlockBufferGetDataLength(blockBuffer)
+          let sampleCount = byteLength / 2 // 16-bit mono
+          guard sampleCount > 0 else { return false }
+          var int16Samples = [Int16](repeating: 0, count: sampleCount)
+          let copyStatus = int16Samples.withUnsafeMutableBytes { pointer -> OSStatus in
+            guard let baseAddress = pointer.baseAddress else { return OSStatus(-1) }
+            return CMBlockBufferCopyDataBytes(
+              blockBuffer,
+              atOffset: 0,
+              dataLength: sampleCount * 2,
+              destination: baseAddress
+            )
           }
-          decodedSamples += 1
+          guard copyStatus == noErr else { decodeFailed = true; return true }
+          for value in int16Samples {
+            let bucket = min(bucketCount - 1, Int(Double(decodedSamples) / samplesPerBucket))
+            // Convert BEFORE abs: |Int16.min| overflows in Int16.
+            let magnitude = abs(Float(value) / 32768.0)
+            if magnitude > maxima[bucket] {
+              maxima[bucket] = magnitude
+            }
+            decodedSamples += 1
+          }
+          return false
         }
+        if iterationDone { break }
       }
+      if decodeFailed { return nil }
       if reader.status == .failed { return nil }
       guard decodedSamples > 0 else { return nil }
 
@@ -6699,6 +7972,33 @@ private final class ExportSessionStore {
 
   private let lock = NSLock()
   private var sessions: [String: AVAssetExportSession] = [:]
+  /// Ids whose render() is in flight (from before composition
+  /// build until it returns/throws) and ids the user cancelled.
+  /// Cancellation used to reach only the FIRST export session:
+  /// a Cancel tap during the repair ladder, the lyric flatten, or
+  /// the size/grade transcode — often the longest stages — did
+  /// nothing and the export delivered anyway. Now cancel() both
+  /// cancels whichever session is currently registered AND sets
+  /// a token every later stage checks (the transcode pump checks
+  /// it per sample buffer), so Cancel works at any point,
+  /// including during buildComposition before any session exists.
+  private var activeIds: Set<String> = []
+  private var cancelledIds: Set<String> = []
+
+  func begin(_ exportId: String) {
+    lock.lock()
+    activeIds.insert(exportId)
+    cancelledIds.remove(exportId)
+    lock.unlock()
+  }
+
+  func end(_ exportId: String) {
+    lock.lock()
+    activeIds.remove(exportId)
+    cancelledIds.remove(exportId)
+    sessions[exportId] = nil
+    lock.unlock()
+  }
 
   func register(_ exportId: String, session: AVAssetExportSession) {
     lock.lock()
@@ -6706,17 +8006,21 @@ private final class ExportSessionStore {
     lock.unlock()
   }
 
-  func unregister(_ exportId: String) {
-    lock.lock()
-    sessions[exportId] = nil
-    lock.unlock()
-  }
-
   func cancel(_ exportId: String) {
     lock.lock()
+    if activeIds.contains(exportId) {
+      cancelledIds.insert(exportId)
+    }
     let session = sessions[exportId]
     lock.unlock()
     session?.cancelExport()
+  }
+
+  func isCancelled(_ exportId: String?) -> Bool {
+    guard let exportId else { return false }
+    lock.lock()
+    defer { lock.unlock() }
+    return cancelledIds.contains(exportId)
   }
 }
 
@@ -6727,6 +8031,12 @@ private final class PreviewEntry {
   let player: AVPlayer
   let item: AVPlayerItem
   let durationSeconds: Double
+  /// This preview's live Scene-tab compare state (the same object
+  /// its instructions read); nil only if a build ever skips it.
+  let compare: MvmtPreviewCompareState?
+  /// This preview's live animate-switch morph state (the same
+  /// object its instructions read).
+  let posterMorph: MvmtPosterMorphState?
   var timeObserver: Any?
   var statusObservation: NSKeyValueObservation?
   var rateObservation: NSKeyValueObservation?
@@ -6734,11 +8044,17 @@ private final class PreviewEntry {
   var lastStatus: String = ""
   var didEnd = false
 
-  init(id: String, player: AVPlayer, item: AVPlayerItem, durationSeconds: Double) {
+  init(
+    id: String, player: AVPlayer, item: AVPlayerItem, durationSeconds: Double,
+    compare: MvmtPreviewCompareState?,
+    posterMorph: MvmtPosterMorphState?
+  ) {
     self.id = id
     self.player = player
     self.item = item
     self.durationSeconds = durationSeconds
+    self.compare = compare
+    self.posterMorph = posterMorph
   }
 }
 
@@ -6777,14 +8093,16 @@ private final class PreviewStore {
       // falls back to NO video composition: the stitched asset
       // still plays — degraded framing, working preview.
       avTry { item.videoComposition = built.videoComposition }
-      item.audioMix = built.audioMix
+      avTry { item.audioMix = built.audioMix }
       let player = AVPlayer(playerItem: item)
       let id = UUID().uuidString
       let entry = PreviewEntry(
         id: id,
         player: player,
         item: item,
-        durationSeconds: durationSeconds.isFinite ? durationSeconds : 0
+        durationSeconds: durationSeconds.isFinite ? durationSeconds : 0,
+        compare: built.previewCompare,
+        posterMorph: built.previewPosterMorph
       )
       lock.lock()
       entries[id] = entry
@@ -6794,6 +8112,32 @@ private final class PreviewStore {
     }
     notifyViews(previewId)
     return previewId
+  }
+
+  /// Flip a live preview's compare state in place — the next
+  /// frame the compositor renders reflects it. No rebuild, no
+  /// seek, playback untouched. Unknown preview = throw, like
+  /// setPaused; JS treats it as best-effort.
+  func setCompare(previewId: String, mode: String, splitX: Double) throws {
+    guard let entry = entry(for: previewId) else {
+      throw compositorError("No preview exists with id \(previewId).")
+    }
+    entry.compare?.set(mode: mode, splitX: splitX)
+  }
+
+  /// Drive a live preview's animate-switch morph amount in
+  /// place (rAF-rate JS updates while the switch flips) — the
+  /// next frame reflects it. No rebuild, playback untouched.
+  /// amount < 0 clears the morph. Unknown preview = throw;
+  /// JS treats it as best-effort.
+  func setPosterMorph(previewId: String, amount: Double, takeIdsJson: String) throws {
+    guard let entry = entry(for: previewId) else {
+      throw compositorError("No preview exists with id \(previewId).")
+    }
+    let takeIds =
+      (try? JSONSerialization.jsonObject(with: Data(takeIdsJson.utf8)))
+      as? [String] ?? []
+    entry.posterMorph?.set(amount: amount, takeIds: takeIds)
   }
 
   func setPaused(previewId: String, paused: Bool) throws {
@@ -6817,7 +8161,9 @@ private final class PreviewStore {
     guard let entry = entry(for: previewId) else {
       throw compositorError("No preview exists with id \(previewId).")
     }
-    let time = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+    // A non-finite seek target makes an invalid CMTime; seeking to
+    // it is validate-and-throw territory. Treat it as 0.
+    let time = CMTime(seconds: seconds.isFinite ? max(0, seconds) : 0, preferredTimescale: 600)
     // Tolerance-zero seek: cut-accurate positioning.
     entry.player.seek(to: time, toleranceBefore: CMTime.zero, toleranceAfter: CMTime.zero)
     if seconds < entry.durationSeconds {
@@ -6986,6 +8332,11 @@ public final class MvmtPreviewView: ExpoView {
     backgroundColor = UIColor.black
     clipsToBounds = true
     playerLayer.videoGravity = AVLayerVideoGravity.resizeAspectFill
+    // Preview sharpness (2026-12-24): match the layer's contents
+    // scale to the display so the player layer is never composited
+    // at 1x and upscaled by CoreAnimation on a 3x screen. Display
+    // only — composition, timing and export are untouched.
+    playerLayer.contentsScale = UIScreen.main.scale
     layer.addSublayer(playerLayer)
   }
 
@@ -7432,8 +8783,14 @@ private final class CaptureCoordinator: NSObject,
       if let device = captureDevice(for: configuration.facing) {
         do {
           let input = try AVCaptureDeviceInput(device: device)
+          // addInput is validate-and-throw even after canAddInput;
+          // a raise inside beginConfiguration would also strand the
+          // session uncommitted. Guard it and take the error path.
+          var addedInput = false
           if session.canAddInput(input) {
-            session.addInput(input)
+            addedInput = avTry { session.addInput(input) } == nil
+          }
+          if addedInput {
             videoInput = input
             videoDevice = device
             configuredPosition = configuration.facing
@@ -7466,17 +8823,18 @@ private final class CaptureCoordinator: NSObject,
     }
 
     if audioInput == nil, let audioDevice = AVCaptureDevice.default(for: .audio) {
-      if let input = try? AVCaptureDeviceInput(device: audioDevice), session.canAddInput(input) {
-        session.addInput(input)
+      if let input = try? AVCaptureDeviceInput(device: audioDevice), session.canAddInput(input),
+        avTry({ session.addInput(input) }) == nil
+      {
         audioInput = input
       }
     }
 
     if session.outputs.first(where: { $0 === videoOutput }) == nil, session.canAddOutput(videoOutput) {
-      session.addOutput(videoOutput)
+      avTry { session.addOutput(videoOutput) }
     }
     if session.outputs.first(where: { $0 === audioOutput }) == nil, session.canAddOutput(audioOutput) {
-      session.addOutput(audioOutput)
+      avTry { session.addOutput(audioOutput) }
     }
     session.commitConfiguration()
     sessionConfigured = true
@@ -7490,10 +8848,14 @@ private final class CaptureCoordinator: NSObject,
   /// qualifying format. This is the exact configuration verified
   /// smooth on device before any format forcing existed.
   private func applyPresetSteeringLocked() {
+    // sessionPreset assignment is validate-and-throw territory
+    // (see applyCaptureFormatLocked's history); canSetSessionPreset
+    // is checked, and the guard keeps a surprise raise from
+    // aborting the app mid-configuration.
     if session.canSetSessionPreset(.hd1920x1080) {
-      session.sessionPreset = .hd1920x1080
+      avTry { session.sessionPreset = .hd1920x1080 }
     } else if session.canSetSessionPreset(.high) {
-      session.sessionPreset = .high
+      avTry { session.sessionPreset = .high }
     }
   }
 
@@ -7531,7 +8893,10 @@ private final class CaptureCoordinator: NSObject,
     // dimensional preset throws NSInvalidArgumentException (the
     // Round 3 launch crash) — the session must defer to the input
     // before the device format is touched.
-    session.sessionPreset = .inputPriority
+    if avTry({ session.sessionPreset = .inputPriority }) != nil {
+      applyPresetSteeringLocked()
+      return
+    }
     let frameDuration = CMTime(value: 1, timescale: 60)
     var lockError: Error?
     var deviceLocked = false
@@ -8407,21 +9772,33 @@ private final class CaptureCoordinator: NSObject,
       abortCaptureLocked(error: compositorError("The video writer input could not be created."))
       return false
     }
-    writer.add(videoInput)
-    videoWriterInput = videoInput
-
-    if let audioFormat = pendingAudioFormat {
-      addAudioInputLocked(formatDescription: audioFormat)
+    // add/startWriting/startSession are validate-and-throw like
+    // the input initialiser above; any raise aborts this take
+    // cleanly instead of the process.
+    var writerStartedOk = false
+    let writerStartException = avTry {
+      writer.add(videoInput)
+      videoWriterInput = videoInput
+      if let audioFormat = pendingAudioFormat {
+        addAudioInputLocked(formatDescription: audioFormat)
+      }
+      writerStartedOk = writer.startWriting()
+      if writerStartedOk {
+        writer.startSession(atSourceTime: pts)
+      }
     }
-
-    guard writer.startWriting() else {
+    if let writerStartException {
+      abortCaptureLocked(
+        error: exceptionError("The writer could not start", writerStartException))
+      return false
+    }
+    guard writerStartedOk else {
       abortCaptureLocked(
         error: writer.error
           ?? compositorError("The writer could not start.")
       )
       return false
     }
-    writer.startSession(atSourceTime: pts)
     writerStarted = true
     firstVideoPTS = pts
     measureFirstFrameLocked(pts: pts)
@@ -8462,8 +9839,13 @@ private final class CaptureCoordinator: NSObject,
       input.expectsMediaDataInRealTime = true
       createdInput = input
     }
-    if let input = createdInput, writer.canAdd(input) {
-      writer.add(input)
+    // Guarded add: this can run after startWriting (first audio
+    // buffer arriving after the first frame), and adding an input
+    // to a writing writer raises. A raise degrades to video-only,
+    // like a canAdd refusal.
+    if let input = createdInput, writer.canAdd(input),
+      avTry({ writer.add(input) }) == nil
+    {
       audioWriterInput = input
     }
     // If the writer refuses the input the take is video-only; the
@@ -8485,7 +9867,7 @@ private final class CaptureCoordinator: NSObject,
       }
     }
     guard let input = videoWriterInput, input.isReadyForMoreMediaData else { return }
-    if !input.append(sampleBuffer) {
+    if !appendGuarded(input, sampleBuffer) {
       // A failed append mid-recording: finish now and keep the
       // partial file rather than losing the take.
       beginFinishLocked()
@@ -8512,7 +9894,7 @@ private final class CaptureCoordinator: NSObject,
       addAudioInputLocked(formatDescription: format)
     }
     guard let input = audioWriterInput, input.isReadyForMoreMediaData else { return }
-    input.append(sampleBuffer)
+    _ = appendGuarded(input, sampleBuffer)
   }
 
   // MARK: Sample buffer delegates (callbacks arrive on `sampleBufferQueue`)
@@ -8586,10 +9968,18 @@ private final class CaptureCoordinator: NSObject,
     }
 
     let firstFrameSnapshot = firstFrameSongPosition
-    videoWriterInput?.markAsFinished()
-    audioWriterInput?.markAsFinished()
-    writer.finishWriting { [weak self] in
-      guard let self else { return }
+    if let videoWriterInput {
+      avTry { videoWriterInput.markAsFinished() }
+    }
+    if let audioWriterInput {
+      avTry { audioWriterInput.markAsFinished() }
+    }
+    // finishWriting raises (completion never called) if the writer
+    // is not writing; route that into the same completion path,
+    // exactly once, so the stop promise always resolves.
+    let finishClaimed = OnceFlag()
+    let finishCompletion: () -> Void = { [weak self] in
+      guard finishClaimed.claim(), let self else { return }
       Task {
         let outcome = await self.measureCaptureOutcome(
           url: url,
@@ -8607,6 +9997,9 @@ private final class CaptureCoordinator: NSObject,
           }
         }
       }
+    }
+    if avTry({ writer.finishWriting { finishCompletion() } }) != nil {
+      finishCompletion()
     }
   }
 
@@ -8889,7 +10282,7 @@ public class MvmtCompositorModule: Module {
   public func definition() -> ModuleDefinition {
     Name("MvmtCompositor")
 
-    Events("onExportProgress", "onPreviewProgress", "onPreviewStatus")
+    Events("onExportProgress", "onPreviewProgress", "onPreviewStatus", "onPersonMaskProgress")
 
     OnCreate {
       // Preview/export events must outlive individual function calls,
@@ -8897,6 +10290,14 @@ public class MvmtCompositorModule: Module {
       PreviewStore.shared.eventSink = { [weak self] name, body in
         self?.sendEvent(name, body)
       }
+      // Prune stale export/capture/preview cache files at startup
+      // (audit P1-3), not only when the next export happens to run.
+      MvmtCompositorEngine.sweepStaleCacheFiles()
+      // Purge stale-recipe person-mask caches + LRU cap at startup.
+      PersonMaskEngine.pruneCache()
+      // Thermal / low-power / memory-warning observers for
+      // adaptive preview quality.
+      AdaptivePreviewQuality.shared.start()
     }
 
     AsyncFunction("renderVideo") { (request: CompositeRequestRecord) -> CompositeResultRecord in
@@ -9007,10 +10408,35 @@ public class MvmtCompositorModule: Module {
       try await PreviewStore.shared.create(request: request)
     }
 
+    // Adaptive preview quality (preview only; export always full).
+    AsyncFunction("setPreviewQualityMode") { (mode: String) in
+      AdaptivePreviewQuality.shared.setMode(mode)
+    }
+
+    AsyncFunction("getPreviewQualityDiagnostics") { () -> String in
+      AdaptivePreviewQuality.shared.diagnosticsJSON()
+    }
+
     AsyncFunction("setPreviewPaused") { (previewId: String, paused: Bool) in
       try await MainActor.run {
         try PreviewStore.shared.setPaused(previewId: previewId, paused: paused)
       }
+    }
+
+    // Scene-tab before/after compare, live on the existing
+    // preview (preview-only state; exports never carry it).
+    AsyncFunction("setPreviewCompare") { (previewId: String, mode: String, splitX: Double) in
+      try PreviewStore.shared.setCompare(previewId: previewId, mode: mode, splitX: splitX)
+    }
+
+    // Animate-switch morph, live on the existing preview
+    // (preview-only state; exports never carry it). amount < 0
+    // clears; takeIdsJson is a JSON string array (empty = all
+    // poster clips).
+    AsyncFunction("setPreviewPosterMorph") {
+      (previewId: String, amount: Double, takeIdsJson: String) in
+      try PreviewStore.shared.setPosterMorph(
+        previewId: previewId, amount: amount, takeIdsJson: takeIdsJson)
     }
 
     AsyncFunction("seekPreview") { (previewId: String, seconds: Double) in
@@ -9025,52 +10451,71 @@ public class MvmtCompositorModule: Module {
       }
     }
 
-    // ---- Extra Styles 2.0 (docs/EXTRA-STYLES-2.0.md §6.6) ----
-    // The scene engine's bridge surface. Scene data crosses once
-    // at preparation; per-frame evaluation is native-only. The
-    // throwing functions reject on failure (the TS wrappers turn
-    // that into null/false); the nullable ones return null instead.
-    AsyncFunction("getExtraStyleCatalog") { () -> String in
-      ExtraStylesEngine.catalogJSON()
+    // ---- Person-mask precompute + cache (PersonMaskEngine.swift) ----
+    // Offline per-take masks: 15 fps Vision sampling, stabilized,
+    // flow-warped intermediates baked to 30 fps, HEVC mask-video
+    // cache keyed by take id + source hash. Progress arrives via
+    // onPersonMaskProgress (takeId-keyed, throttled natively).
+    AsyncFunction("preparePersonMasks") { (
+      takeId: String, takeUri: String, fps: Double, quality: String,
+      deferInLowPower: Bool, maskShortEdge: Double
+    ) -> String? in
+      await PersonMaskEngine.prepare(
+        takeUri: takeUri, takeId: takeId, fps: fps, quality: quality,
+        maskShortEdge: maskShortEdge, deferInLowPower: deferInLowPower
+      ) { [weak self] value, stage in
+        self?.sendEvent("onPersonMaskProgress", [
+          "takeId": takeId,
+          "progress": value,
+          "stage": stage,
+        ])
+      }
     }
 
-    AsyncFunction("prepareExtraStyleScene") { (input: ExtraStyleSceneBuildInputRecord) -> String in
-      try ExtraStylesEngine.prepareScene(input)
+    AsyncFunction("personMaskStatus") { (
+      takeId: String, takeUri: String, fps: Double, quality: String,
+      maskShortEdge: Double
+    ) -> String in
+      PersonMaskEngine.statusJSON(
+        takeUri: takeUri, takeId: takeId, fps: fps, quality: quality,
+        maskShortEdge: maskShortEdge)
     }
 
-    AsyncFunction("updateExtraStyleParams") { (handle: String, paramsJson: String) in
-      try ExtraStylesEngine.updateParams(handle: handle, paramsJson: paramsJson)
+    AsyncFunction("cancelPersonMaskPrepare") { (takeId: String) in
+      PersonMaskEngine.cancel(takeId: takeId)
     }
 
-    AsyncFunction("prepareAudioAutomation") { (uri: String) -> String? in
-      await ExtraStylesAudio.prepareAutomation(uri: uri)
+    AsyncFunction("invalidatePersonMaskCache") { (takeId: String) -> Int in
+      PersonMaskEngine.invalidate(takeId: takeId)
     }
 
-    AsyncFunction("prepareSubjectMasks") { (takeUri: String) -> String? in
-      await ExtraStylesMasks.prepareMasks(takeUri: takeUri)
+    AsyncFunction("prunePersonMaskCache") { (maxBytes: Double) -> String in
+      PersonMaskEngine.pruneCache(maxBytes: Int(max(0, maxBytes)))
     }
 
-    AsyncFunction("renderExtraStylePreviewFrame") { (handle: String, frame: Int, width: Double, height: Double) -> String? in
-      ExtraStylesEngine.renderPreviewFrame(handle: handle, frame: frame, width: width, height: height)
+    // Read-only diagnostics totals (entries / valid / bytes).
+    AsyncFunction("personMaskCacheStats") { () -> String in
+      PersonMaskEngine.cacheStats()
     }
 
-    AsyncFunction("renderExtraStylePreviewClip") { (handle: String, width: Double, height: Double, videoUri: String, durationSeconds: Double, fps: Double) -> String? in
-      await ExtraStylesEngine.renderPreviewClip(
-        handle: handle, width: width, height: height,
-        videoUri: videoUri, durationSeconds: durationSeconds, fps: fps
-      )
+    // Export lease: pin gated mattes against eviction for the
+    // render's duration (matte-cache audit P1).
+    AsyncFunction("pinPersonMaskCache") { (
+      takeId: String, takeUri: String, fps: Double, quality: String,
+      maskShortEdge: Double
+    ) -> Bool in
+      PersonMaskEngine.pin(
+        takeUri: takeUri, takeId: takeId, fps: fps, quality: quality,
+        maskShortEdge: maskShortEdge)
     }
 
-    AsyncFunction("releaseExtraStyleScene") { (handle: String) in
-      ExtraStylesEngine.releaseScene(handle: handle)
-    }
-
-    AsyncFunction("getExtraStyleProfile") { () -> String in
-      ExtraStyleProfiler.shared.snapshotJSON()
-    }
-
-    AsyncFunction("benchmarkExtraStyleNodes") { () -> String in
-      ExtraStylesMetalSpike.benchmarkJSON()
+    AsyncFunction("unpinPersonMaskCache") { (
+      takeId: String, takeUri: String, fps: Double, quality: String,
+      maskShortEdge: Double
+    ) in
+      PersonMaskEngine.unpin(
+        takeUri: takeUri, takeId: takeId, fps: fps, quality: quality,
+        maskShortEdge: maskShortEdge)
     }
 
     View(MvmtPreviewView.self) {

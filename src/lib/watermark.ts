@@ -28,6 +28,12 @@ export function resolveWatermarkUri(): Promise<string | null> {
         return null;
       }
     })();
+    // A null result is not cached forever: one transient failure
+    // must not mean "no watermark all session" — evict so the next
+    // caller retries.
+    void cached.then((uri) => {
+      if (!uri) cached = null;
+    });
   }
   return cached;
 }

@@ -1,6 +1,6 @@
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import Slider from '@react-native-community/slider';
-import { useState, type ReactNode } from 'react';
+import { memo, useCallback, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -15,6 +15,16 @@ import {
 } from 'react-native';
 
 import { SegmentedControl } from './SegmentedControl';
+import {
+  hapticError,
+  hapticImpact,
+  hapticSelection,
+  hapticSnap,
+  hapticSuccess,
+  hapticTick,
+  hapticWarning,
+} from '../lib/haptics';
+import { CurrentLineRise } from './ui/musicMotion';
 import { DEFAULT_FPS, framesToSeconds } from '../lib/edl';
 import {
   LYRIC_ANIMATION_CATEGORIES,
@@ -39,6 +49,7 @@ import {
 } from '../lib/lyrics';
 import { ensureModel, modelState, transcribe } from '../lib/whisper';
 import { useStudio } from '../store/StudioContext';
+import type { TickStore } from '../lib/tickStore';
 import type { LyricLine } from '../types';
 import { colors, formatTime, radius, spacing, type as typeScale } from '../theme';
 
@@ -78,8 +89,10 @@ function formatOffsetSeconds(frames: number): string {
 interface LyricsPanelProps {
   /** Song frame that composition frame 0 maps to (the region start). */
   regionStartFrame: number;
-  /** Preview playhead, composition seconds. */
-  positionSeconds: number;
+  /** Preview playhead (composition seconds) as a tick store: the
+   *  panel subscribes only to WHICH line is current, so 4Hz ticks
+   *  don't re-render it; tap-time reads use store.get(). */
+  positionStore: TickStore<number>;
   isPlaying: boolean;
   onSeek: (compositionSeconds: number) => void;
   onPlay: () => void;
@@ -87,6 +100,24 @@ interface LyricsPanelProps {
 }
 
 const FRAME_0_1S = Math.round(DEFAULT_FPS * 0.1); // 3 frames at 30fps
+/** Stable empties / option lists (perf audit 2026-12-24): this panel
+ *  re-renders on lyric edits and current-line changes, so
+ *  anything rebuilt per render here is rebuilt 4×/sec. */
+const EMPTY_LINES: LyricLine[] = [];
+const EMPTY_IDS: string[] = [];
+const LYRICS_TAB_OPTIONS = [
+  { value: 'lines' as const, label: 'Lines' },
+  { value: 'style' as const, label: 'Style' },
+];
+const LYRIC_BACKGROUND_OPTIONS = [
+  { value: 'none' as const, label: 'None' },
+  { value: 'pill' as const, label: 'Pill' },
+];
+const LYRIC_POSITION_OPTIONS = [
+  { value: 'top' as const, label: 'Top' },
+  { value: 'center' as const, label: 'Center' },
+  { value: 'bottom' as const, label: 'Bottom' },
+];
 /** Outline width range (ratio of font size). In the preview overlay
  *  the ratio IS the outline distance in points once multiplied by
  *  the font size — at the default lyric size on a phone-width stage
@@ -99,7 +130,7 @@ const STROKE_DEFAULT = 0.12;
 const COLOR_SWATCHES = [
   '#F4F1E9',
   '#FFFFFF',
-  '#C9F36B',
+  '#00C2D1',
   '#FFD60A',
   '#FF9F0A',
   '#FF6482',
@@ -108,7 +139,7 @@ const COLOR_SWATCHES = [
   '#BF5AF2',
   '#101114',
 ];
-const PILL_SWATCHES = ['rgba(10,10,12,0.55)', 'rgba(10,10,12,0.8)', '#C9F36B', '#F4F1E9', '#101114'];
+const PILL_SWATCHES = ['rgba(10,10,12,0.55)', 'rgba(10,10,12,0.8)', '#00C2D1', '#F4F1E9', '#101114'];
 
 /** Words fully before the cursor = index of the first word of the second half. */
 function wordIndexAtCursor(text: string, cursor: number): number {
@@ -132,7 +163,7 @@ function favoritesFirst<T extends { id: string }>(items: T[], favoriteIds: strin
 }
 
 /** Horizontal category chips above a picker list (Styles Redesign Stage 1). */
-function CategoryChips<T extends string>({
+const CategoryChips = memo(function CategoryChips<T extends string>({
   categories,
   value,
   onChange,
@@ -143,15 +174,19 @@ function CategoryChips<T extends string>({
   onChange: (c: 'All' | T) => void;
   label: string;
 }) {
+  const allCategories = useMemo(() => ['All', ...categories] as ('All' | T)[], [categories]);
   return (
     <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipScroll}>
       <View style={styles.chipRow}>
-        {(['All', ...categories] as ('All' | T)[]).map((c) => {
+        {allCategories.map((c) => {
           const isCurrent = value === c;
           return (
             <Pressable
               key={c}
-              onPress={() => onChange(c)}
+              onPress={() => {
+                if (!isCurrent) hapticSelection();
+                onChange(c);
+              }}
               accessibilityRole="button"
               accessibilityState={{ selected: isCurrent }}
               accessibilityLabel={`${label} category ${c}`}
@@ -163,40 +198,59 @@ function CategoryChips<T extends string>({
       </View>
     </ScrollView>
   );
-}
+}) as <T extends string>(props: {
+  categories: readonly T[];
+  value: 'All' | T;
+  onChange: (c: 'All' | T) => void;
+  label: string;
+}) => ReactNode;
 
 /** One picker chip: the label picks the style, the heart favorites it.
  *  Two sibling Pressables (never nested) so a heart tap never also
  *  picks the style. */
-function StylePickChip({
+const StylePickChip = memo(function StylePickChip({
+  id,
   label,
-  labelStyle,
+  fontFamily,
+  fontWeight,
+  fontSize,
+  labelColor,
   selected,
   favorite,
   onPick,
   onToggleFavorite,
   accessibilityLabel,
 }: {
+  id: string;
   label: string;
-  labelStyle: TextStyle;
+  fontFamily?: string;
+  fontWeight: TextStyle['fontWeight'];
+  fontSize: number;
+  labelColor: string;
   selected: boolean;
   favorite: boolean;
-  onPick: () => void;
-  onToggleFavorite: () => void;
+  onPick: (id: string) => void;
+  onToggleFavorite: (id: string) => void;
   accessibilityLabel: string;
 }) {
   return (
     <View style={[styles.pickChip, selected && styles.chipCurrent]}>
       <Pressable
-        onPress={onPick}
+        onPress={() => {
+          if (!selected) hapticSelection();
+          onPick(id);
+        }}
         accessibilityRole="button"
         accessibilityState={{ selected }}
         accessibilityLabel={accessibilityLabel}
         style={styles.pickChipLabel}>
-        <Text style={labelStyle}>{label}</Text>
+        <Text style={{ fontFamily, fontWeight, fontSize, color: labelColor }}>{label}</Text>
       </Pressable>
       <Pressable
-        onPress={onToggleFavorite}
+        onPress={() => {
+          hapticSelection();
+          onToggleFavorite(id);
+        }}
         accessibilityRole="button"
         accessibilityState={{ selected: favorite }}
         accessibilityLabel={`${favorite ? 'Unfavorite' : 'Favorite'} ${label}`}
@@ -210,7 +264,7 @@ function StylePickChip({
       </Pressable>
     </View>
   );
-}
+});
 
 /** A grouped section inside the Style tab (category header + wrapping chips). */
 function StyleSection({ title, children }: { title: string; children: ReactNode }) {
@@ -246,7 +300,10 @@ function StyleGroup({
     <View style={styles.styleGroup}>
       <Pressable
         style={styles.styleGroupHeader}
-        onPress={onToggle}
+        onPress={() => {
+          hapticSelection();
+          onToggle();
+        }}
         accessibilityRole="button"
         accessibilityLabel={`${title} style group`}
         accessibilityState={{ expanded: open }}>
@@ -263,7 +320,7 @@ function StyleGroup({
   );
 }
 
-function FontChips({
+const FontChips = memo(function FontChips({
   fonts,
   currentId,
   bold,
@@ -285,26 +342,25 @@ function FontChips({
         return (
           <StylePickChip
             key={font.id}
+            id={font.id}
             label={font.displayName}
-            labelStyle={{
-              fontFamily: font.family,
-              fontWeight: bold && font.kind === 'system' ? '700' : '400',
-              fontSize: 15,
-              color: isCurrent ? colors.accent : colors.label,
-            }}
+            fontFamily={font.family}
+            fontWeight={bold && font.kind === 'system' ? '700' : '400'}
+            fontSize={15}
+            labelColor={isCurrent ? colors.accent : colors.label}
             selected={isCurrent}
             favorite={favoriteIds.includes(font.id)}
-            onPick={() => onPick(font.id)}
-            onToggleFavorite={() => onToggleFavorite(font.id)}
+            onPick={onPick}
+            onToggleFavorite={onToggleFavorite}
             accessibilityLabel={`Font ${font.displayName}`}
           />
         );
       })}
     </View>
   );
-}
+});
 
-function AnimationChips({
+const AnimationChips = memo(function AnimationChips({
   animations,
   currentId,
   favoriteIds,
@@ -324,26 +380,29 @@ function AnimationChips({
         return (
           <StylePickChip
             key={animation.id}
+            id={animation.id}
             label={animation.name}
-            labelStyle={{
-              fontSize: 13,
-              color: isCurrent ? colors.accent : colors.label,
-            }}
+            fontWeight="400"
+            fontSize={13}
+            labelColor={isCurrent ? colors.accent : colors.label}
             selected={isCurrent}
             favorite={favoriteIds.includes(animation.id)}
-            onPick={() => onPick(animation.id)}
-            onToggleFavorite={() => onToggleFavorite(animation.id)}
+            onPick={onPick}
+            onToggleFavorite={onToggleFavorite}
             accessibilityLabel={`Animation ${animation.name}`}
           />
         );
       })}
     </View>
   );
-}
+});
 
-export function LyricsPanel({
+/** Memoized: with stable editor callbacks it only re-renders for
+ *  the current lyric line changes, or real lyric edits;
+ *  its line rows and style chips below bail out individually. */
+export const LyricsPanel = memo(function LyricsPanel({
   regionStartFrame,
-  positionSeconds,
+  positionStore,
   isPlaying,
   onSeek,
   onPlay,
@@ -352,7 +411,7 @@ export function LyricsPanel({
 }: LyricsPanelProps & { bare?: boolean }) {
   const studio = useStudio();
   const { track, lyrics } = studio;
-  const lines = lyrics?.lines ?? [];
+  const lines = lyrics?.lines ?? EMPTY_LINES;
   const style = lyrics?.style;
 
   const [tab, setTab] = useState<'lines' | 'style'>('lines');
@@ -374,32 +433,116 @@ export function LyricsPanel({
   // Style tab groups (Edit consolidation, 2026-11-13): Font / Text /
   // Animation fold behind headers showing the current choice.
   const [openStyleGroup, setOpenStyleGroup] = useState<'font' | 'text' | 'animation' | null>('font');
-  const toggleStyleGroup = (group: 'font' | 'text' | 'animation') =>
-    setOpenStyleGroup((current) => (current === group ? null : group));
+  const toggleStyleGroup = useCallback(
+    (group: 'font' | 'text' | 'animation') =>
+      setOpenStyleGroup((current) => (current === group ? null : group)),
+    [],
+  );
+  const toggleFontGroup = useCallback(() => toggleStyleGroup('font'), [toggleStyleGroup]);
+  // Slider haptic detents (map §3.6/§4): these sliders live-commit,
+  // so detent ticks only — no release tap, and ref math only so a
+  // move event gains no render work. First move of a drag seeds the
+  // bucket silently; snap feel at zero for centred sliders.
+  const sliderDetentsRef = useRef<Record<string, number>>({});
+  const noteSliderDetent = (key: string, v: number, detentStep: number, snapAtZero = false) => {
+    const bucket = Math.round(v / detentStep);
+    const last = sliderDetentsRef.current[key];
+    if (last === undefined) {
+      sliderDetentsRef.current[key] = bucket;
+      return;
+    }
+    if (bucket === last) return;
+    sliderDetentsRef.current[key] = bucket;
+    if (snapAtZero && bucket === 0) hapticSnap();
+    else hapticTick();
+  };
+  const resetSliderDetent = (key: string) => {
+    delete sliderDetentsRef.current[key];
+  };
+  const toggleTextGroup = useCallback(() => toggleStyleGroup('text'), [toggleStyleGroup]);
+  const toggleAnimationGroup = useCallback(() => toggleStyleGroup('animation'), [toggleStyleGroup]);
 
   const selectedIndex = lines.findIndex((l) => l.id === selectedId);
   const selected = selectedIndex >= 0 ? lines[selectedIndex] : null;
-  const playheadSongFrame = Math.round(positionSeconds * DEFAULT_FPS) + regionStartFrame;
-  const compSecondsOf = (songFrame: number) =>
-    Math.max(0, framesToSeconds(songFrame - regionStartFrame, DEFAULT_FPS));
+  // Playhead: exact frame at tap time from the store; for render,
+  // only the current line's id — it changes at line boundaries, not
+  // at the 4Hz tick rate, so the panel stays still during playback.
+  const getPlayheadSongFrame = useCallback(
+    () => Math.round(positionStore.get() * DEFAULT_FPS) + regionStartFrame,
+    [positionStore, regionStartFrame],
+  );
+  const getCurrentLineId = useCallback(() => {
+    const frame = getPlayheadSongFrame();
+    return lines.find((l) => frame >= l.startFrame && frame < l.endFrame)?.id ?? null;
+  }, [getPlayheadSongFrame, lines]);
+  const currentLineId = useSyncExternalStore(
+    positionStore.subscribe,
+    getCurrentLineId,
+    getCurrentLineId,
+  );
+  const compSecondsOf = useCallback(
+    (songFrame: number) => Math.max(0, framesToSeconds(songFrame - regionStartFrame, DEFAULT_FPS)),
+    [regionStartFrame],
+  );
 
   // ---- Style tab derived lists ---------------------------------------
   // The stored ids resolve through the catalogs, so a project styled
   // with an aliased animation still highlights its survivor.
-  const favoriteFontIds = lyrics?.favoriteFontIds ?? [];
-  const favoriteAnimationIds = lyrics?.favoriteAnimationIds ?? [];
+  const favoriteFontIds = lyrics?.favoriteFontIds ?? EMPTY_IDS;
+  const favoriteAnimationIds = lyrics?.favoriteAnimationIds ?? EMPTY_IDS;
   const effectiveFontId = style ? lyricFontById(style.fontId).id : '';
   const effectiveAnimationId = style ? lyricAnimationById(style.animationId).id : '';
   const styleQuery = styleSearch.trim().toLowerCase();
-  const fontMatches = LYRIC_FONTS.filter(
-    (f) =>
-      (fontCategory === 'All' || f.category === fontCategory) &&
-      (styleQuery === '' || f.displayName.toLowerCase().includes(styleQuery)),
+  // Derived catalog lists, memoized (perf audit 2026-12-24): the
+  // 50-font / 50-animation catalogs were re-filtered, re-sorted and
+  // re-grouped on every 4Hz playback tick while this panel was open.
+  const fontMatches = useMemo(
+    () =>
+      LYRIC_FONTS.filter(
+        (f) =>
+          (fontCategory === 'All' || f.category === fontCategory) &&
+          (styleQuery === '' || f.displayName.toLowerCase().includes(styleQuery)),
+      ),
+    [fontCategory, styleQuery],
   );
-  const animationMatches = PICKER_ANIMATIONS.filter(
-    (a) =>
-      (animationCategory === 'All' || a.category === animationCategory) &&
-      (styleQuery === '' || a.name.toLowerCase().includes(styleQuery)),
+  const animationMatches = useMemo(
+    () =>
+      PICKER_ANIMATIONS.filter(
+        (a) =>
+          (animationCategory === 'All' || a.category === animationCategory) &&
+          (styleQuery === '' || a.name.toLowerCase().includes(styleQuery)),
+      ),
+    [animationCategory, styleQuery],
+  );
+  const sortedFontMatches = useMemo(
+    () => favoritesFirst(fontMatches, favoriteFontIds),
+    [fontMatches, favoriteFontIds],
+  );
+  const sortedAnimationMatches = useMemo(
+    () => favoritesFirst(animationMatches, favoriteAnimationIds),
+    [animationMatches, favoriteAnimationIds],
+  );
+  const fontGroups = useMemo(
+    () =>
+      LYRIC_FONT_CATEGORIES.map((category) => ({
+        category,
+        fonts: favoritesFirst(
+          LYRIC_FONTS.filter((f) => f.category === category),
+          favoriteFontIds,
+        ),
+      })),
+    [favoriteFontIds],
+  );
+  const animationGroups = useMemo(
+    () =>
+      LYRIC_ANIMATION_CATEGORIES.map((category) => ({
+        category,
+        animations: favoritesFirst(
+          PICKER_ANIMATIONS.filter((a) => a.category === category),
+          favoriteAnimationIds,
+        ),
+      })),
+    [favoriteAnimationIds],
   );
   // Grouped sections only when browsing everything unfiltered.
   const showFontGroups = fontCategory === 'All' && styleQuery === '';
@@ -414,13 +557,42 @@ export function LyricsPanel({
         style.position.charAt(0).toUpperCase() + style.position.slice(1)
       }`
     : '';
-  const favoriteFonts = LYRIC_FONTS.filter((f) => favoriteFontIds.includes(f.id));
-  const favoriteAnimations = PICKER_ANIMATIONS.filter((a) => favoriteAnimationIds.includes(a.id));
+  const favoriteFonts = useMemo(
+    () => LYRIC_FONTS.filter((f) => favoriteFontIds.includes(f.id)),
+    [favoriteFontIds],
+  );
+  const favoriteAnimations = useMemo(
+    () => PICKER_ANIMATIONS.filter((a) => favoriteAnimationIds.includes(a.id)),
+    [favoriteAnimationIds],
+  );
+
+  // Stable style callbacks for the memoized chip lists / segmented
+  // controls (studio setters are useCallbacks in the store).
+  const {
+    setLyricStyle,
+    toggleFavoriteLyricFont,
+    toggleFavoriteLyricAnimation,
+    updateLyricLine,
+    addLyricLine,
+    deleteLyricLine,
+  } = studio;
+  const pickFont = useCallback((id: string) => setLyricStyle({ fontId: id }), [setLyricStyle]);
+  const setLyricBackground = useCallback(
+    (v: 'none' | 'pill') => setLyricStyle({ background: v }),
+    [setLyricStyle],
+  );
+  const setLyricPosition = useCallback(
+    (v: 'top' | 'center' | 'bottom') => setLyricStyle({ position: v }),
+    [setLyricStyle],
+  );
 
   // ---- Detection -----------------------------------------------------
   const runDetect = () => {
     if (!track || phase !== 'idle') return;
-    const doRun = async () => {
+    const doRun = async (confirmedReplace = false) => {
+      // Detect start tap; the replace-confirm path already thudded,
+      // so it doesn't double-fire here.
+      if (!confirmedReplace) hapticSelection();
       setError(null);
       try {
         if (modelState() !== 'ready') {
@@ -441,13 +613,16 @@ export function LyricsPanel({
           if (lines.length === 0) {
             studio.setLyrics({ lines: [], style: style ?? defaultLyricStyle() });
           }
+          hapticError();
           setError('No lyrics were detected in this song — you can add lines by hand below.');
           return;
         }
         studio.setLyrics({ lines: grouped, style: style ?? defaultLyricStyle() });
         studio.setLyricsEnabled(true);
         setSelectedId(grouped[0].id);
+        hapticSuccess();
       } catch (e) {
+        hapticError();
         setError(e instanceof Error ? e.message : 'Lyrics detection failed.');
       } finally {
         setPhase('idle');
@@ -455,9 +630,17 @@ export function LyricsPanel({
       }
     };
     if (lines.length > 0) {
+      hapticWarning();
       Alert.alert('Replace lyrics?', 'Detecting again replaces the lines you have now.', [
         { text: 'Cancel', style: 'cancel' },
-        { text: 'Replace', style: 'destructive', onPress: () => void doRun() },
+        {
+          text: 'Replace',
+          style: 'destructive',
+          onPress: () => {
+            hapticImpact('medium');
+            void doRun(true);
+          },
+        },
       ]);
     } else {
       void doRun();
@@ -465,15 +648,23 @@ export function LyricsPanel({
   };
 
   // ---- Line operations ------------------------------------------------
-  const handleSelectLine = (line: LyricLine) => {
-    setSelectedId(line.id);
-    onSeek(compSecondsOf(line.startFrame));
-  };
+  const handleSelectLine = useCallback(
+    (line: LyricLine) => {
+      setSelectedId(line.id);
+      onSeek(compSecondsOf(line.startFrame));
+    },
+    [onSeek, compSecondsOf],
+  );
+  const handleCommitLineText = useCallback(
+    (line: LyricLine, text: string) => updateLyricLine(line.id, { text }),
+    [updateLyricLine],
+  );
 
-  const handleNudge = (line: LyricLine, edge: 'start' | 'end', delta: number) => {
+  const handleNudge = useCallback(
+    (line: LyricLine, edge: 'start' | 'end', delta: number) => {
     if (edge === 'start') {
-      studio.updateLyricLine(line.id, {
-        startFrame: Math.max(0, line.startFrame + delta),
+        updateLyricLine(line.id, {
+          startFrame: Math.max(0, line.startFrame + delta),
         // Timed words travel with the line's start.
         ...(line.words
           ? {
@@ -486,48 +677,62 @@ export function LyricsPanel({
           : {}),
       });
     } else {
-      studio.updateLyricLine(line.id, { endFrame: Math.max(line.startFrame + 1, line.endFrame + delta) });
-    }
-  };
+        updateLyricLine(line.id, { endFrame: Math.max(line.startFrame + 1, line.endFrame + delta) });
+      }
+    },
+    [updateLyricLine],
+  );
 
-  const handleSplit = (line: LyricLine, wordIndex: number) => {
-    const parts = splitLineAtWord(line, wordIndex);
-    if (!parts) return;
-    const [a, b] = parts;
-    studio.updateLyricLine(a.id, { text: a.text, endFrame: a.endFrame, words: a.words });
-    studio.addLyricLine(b);
-    setSelectedId(b.id);
-  };
+  const handleSplit = useCallback(
+    (line: LyricLine, wordIndex: number) => {
+      const parts = splitLineAtWord(line, wordIndex);
+      if (!parts) return;
+      const [a, b] = parts;
+      updateLyricLine(a.id, { text: a.text, endFrame: a.endFrame, words: a.words });
+      addLyricLine(b);
+      setSelectedId(b.id);
+    },
+    [updateLyricLine, addLyricLine],
+  );
 
-  const handleMergeDown = (line: LyricLine) => {
-    const index = lines.findIndex((l) => l.id === line.id);
-    const next = lines[index + 1];
-    if (!next) return;
-    const merged = mergeLyricLines(line, next);
-    studio.updateLyricLine(line.id, {
-      text: merged.text,
-      startFrame: merged.startFrame,
-      endFrame: merged.endFrame,
-      words: merged.words,
-    });
-    studio.deleteLyricLine(next.id);
-  };
+  const handleMergeDown = useCallback(
+    (line: LyricLine) => {
+      const index = lines.findIndex((l) => l.id === line.id);
+      const next = lines[index + 1];
+      if (!next) return;
+      const merged = mergeLyricLines(line, next);
+      updateLyricLine(line.id, {
+        text: merged.text,
+        startFrame: merged.startFrame,
+        endFrame: merged.endFrame,
+        words: merged.words,
+      });
+      deleteLyricLine(next.id);
+    },
+    [lines, updateLyricLine, deleteLyricLine],
+  );
 
-  const handleDelete = (line: LyricLine) => {
-    Alert.alert('Delete this line?', line.text, [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Delete',
-        style: 'destructive',
-        onPress: () => {
-          studio.deleteLyricLine(line.id);
-          if (selectedId === line.id) setSelectedId(null);
+  const handleDelete = useCallback(
+    (line: LyricLine) => {
+      hapticWarning();
+      Alert.alert('Delete this line?', line.text, [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: () => {
+            hapticImpact('medium');
+            deleteLyricLine(line.id);
+            if (selectedId === line.id) setSelectedId(null);
+          },
         },
-      },
-    ]);
-  };
+      ]);
+    },
+    [deleteLyricLine, selectedId],
+  );
 
   const handleAddLine = () => {
+    const playheadSongFrame = getPlayheadSongFrame();
     const start =
       lines.length > 0 ? Math.max(playheadSongFrame, lines[lines.length - 1].endFrame) : playheadSongFrame;
     const line: LyricLine = {
@@ -542,6 +747,8 @@ export function LyricsPanel({
   };
 
   const handleTapSync = () => {
+    hapticTick();
+    const playheadSongFrame = getPlayheadSongFrame();
     if (!selected) {
       const next = lines.find((l) => l.endFrame > playheadSongFrame);
       if (next) setSelectedId(next.id);
@@ -556,19 +763,25 @@ export function LyricsPanel({
     if (following) setSelectedId(following.id);
   };
 
-  const previewAnimation = (animationId: string) => {
-    studio.setLyricStyle({ animationId });
-    const target = selected ?? lines[0];
-    if (target) {
-      onSeek(compSecondsOf(target.startFrame));
-      onPlay();
-    }
-  };
+  const previewAnimation = useCallback(
+    (animationId: string) => {
+      setLyricStyle({ animationId });
+      const target = selected ?? lines[0];
+      if (target) {
+        onSeek(compSecondsOf(target.startFrame));
+        onPlay();
+      }
+    },
+    [setLyricStyle, selected, lines, onSeek, onPlay, compSecondsOf],
+  );
 
   const applyHex = () => {
     if (isHexColor(hexDraft)) {
+      hapticSelection();
       studio.setLyricStyle({ color: hexDraft.trim().toUpperCase() });
       setHexDraft('');
+    } else if (hexDraft.trim() !== '') {
+      hapticWarning();
     }
   };
 
@@ -636,9 +849,12 @@ export function LyricsPanel({
                 <Text style={styles.rowLabel}>Show lyrics on the video</Text>
                 <Switch
                   value={studio.lyricsEnabled}
-                  onValueChange={studio.setLyricsEnabled}
+                  onValueChange={(v) => {
+                    hapticSelection();
+                    studio.setLyricsEnabled(v);
+                  }}
                   trackColor={{ true: colors.accent, false: colors.elevated }}
-                  thumbColor={studio.lyricsEnabled ? colors.onAccent : colors.label}
+                  thumbColor={colors.label}
                   accessibilityLabel="Show lyrics on the video"
                 />
               </View>
@@ -652,11 +868,8 @@ export function LyricsPanel({
               </Text>
             ) : null}
 
-            <SegmentedControl
-              options={[
-                { value: 'lines' as const, label: 'Lines' },
-                { value: 'style' as const, label: 'Style' },
-              ]}
+            <SegmentedControl<'lines' | 'style'>
+              options={LYRICS_TAB_OPTIONS}
               value={tab}
               onChange={setTab}
               accessibilityLabel="Lyrics editor tabs"
@@ -674,19 +887,19 @@ export function LyricsPanel({
                           index={index}
                           isLast={index === lines.length - 1}
                           selected={line.id === selectedId}
-                          playheadSongFrame={playheadSongFrame}
-                          onSelect={() => handleSelectLine(line)}
-                          onCommitText={(text) => studio.updateLyricLine(line.id, { text })}
-                          onNudge={(edge, delta) => handleNudge(line, edge, delta)}
-                          onSplit={(wordIndex) => handleSplit(line, wordIndex)}
-                          onMergeDown={() => handleMergeDown(line)}
-                          onDelete={() => handleDelete(line)}
+                          isCurrent={line.id === currentLineId}
+                          onSelect={handleSelectLine}
+                          onCommitText={handleCommitLineText}
+                          onNudge={handleNudge}
+                          onSplit={handleSplit}
+                          onMergeDown={handleMergeDown}
+                          onDelete={handleDelete}
                         />
                       ))}
                     </View>
 
                     <View style={styles.toolRow}>
-                      <Pressable style={styles.toolButton} onPress={handleAddLine} accessibilityRole="button">
+                      <Pressable style={styles.toolButton} onPress={handleAddLine} accessibilityRole="button" accessibilityLabel="Add line">
                         <Ionicons name="add" size={16} color={colors.label} />
                         <Text style={styles.toolButtonText}>Add line</Text>
                       </Pressable>
@@ -717,13 +930,18 @@ export function LyricsPanel({
                         maximumValue={45}
                         step={1}
                         onValueChange={(v) => {
+                          noteSliderDetent('offset', v, 3, true);
                           // Live commit: a pick that only saved on
                           // release could be lost entirely (Jaizon:
                           // "the size I pick isn't rendering").
                           setOffsetDraft(v);
                           studio.setLyricsOffset(v);
                         }}
-                        onSlidingComplete={() => setOffsetDraft(null)}
+                        onSlidingStart={() => resetSliderDetent('offset')}
+                        onSlidingComplete={() => {
+                          resetSliderDetent('offset');
+                          setOffsetDraft(null);
+                        }}
                         minimumTrackTintColor={colors.accent}
                         maximumTrackTintColor={colors.elevated}
                         thumbTintColor={colors.label}
@@ -746,9 +964,12 @@ export function LyricsPanel({
                       </View>
                       <Switch
                         value={syncMode}
-                        onValueChange={setSyncMode}
+                        onValueChange={(v) => {
+                          hapticSelection();
+                          setSyncMode(v);
+                        }}
                         trackColor={{ true: colors.accent, false: colors.elevated }}
-                        thumbColor={syncMode ? colors.onAccent : colors.label}
+                        thumbColor={colors.label}
                         accessibilityLabel="Tap-to-sync mode"
                       />
                     </View>
@@ -756,7 +977,11 @@ export function LyricsPanel({
                       <View style={styles.syncRow}>
                         <Pressable
                           style={styles.syncPlayButton}
-                          onPress={() => (isPlaying ? onPause() : onPlay())}
+                          onPress={() => {
+                            hapticSelection();
+                            if (isPlaying) onPause();
+                            else onPlay();
+                          }}
                           accessibilityRole="button"
                           accessibilityLabel={isPlaying ? 'Pause preview' : 'Play preview'}>
                           <Ionicons name={isPlaying ? 'pause' : 'play'} size={20} color={colors.label} />
@@ -774,7 +999,7 @@ export function LyricsPanel({
                     ) : null}
                   </>
                 ) : lyrics ? (
-                  <Pressable style={styles.toolButton} onPress={handleAddLine} accessibilityRole="button">
+                  <Pressable style={styles.toolButton} onPress={handleAddLine} accessibilityRole="button" accessibilityLabel="Add a line by hand">
                     <Ionicons name="add" size={16} color={colors.label} />
                     <Text style={styles.toolButtonText}>Add a line by hand</Text>
                   </Pressable>
@@ -818,7 +1043,7 @@ export function LyricsPanel({
                       title="Font"
                       summary={lyricFontById(effectiveFontId).displayName}
                       open={fontOpen}
-                      onToggle={() => toggleStyleGroup('font')}>
+                      onToggle={toggleFontGroup}>
                     <CategoryChips
                       categories={LYRIC_FONT_CATEGORIES}
                       value={fontCategory}
@@ -834,23 +1059,20 @@ export function LyricsPanel({
                               currentId={effectiveFontId}
                               bold={style.bold}
                               favoriteIds={favoriteFontIds}
-                              onPick={(id) => studio.setLyricStyle({ fontId: id })}
-                              onToggleFavorite={(id) => studio.toggleFavoriteLyricFont(id)}
+                              onPick={pickFont}
+                              onToggleFavorite={toggleFavoriteLyricFont}
                             />
                           </StyleSection>
                         ) : null}
-                        {LYRIC_FONT_CATEGORIES.map((category) => (
+                        {fontGroups.map(({ category, fonts }) => (
                           <StyleSection key={category} title={category}>
                             <FontChips
-                              fonts={favoritesFirst(
-                                LYRIC_FONTS.filter((f) => f.category === category),
-                                favoriteFontIds,
-                              )}
+                              fonts={fonts}
                               currentId={effectiveFontId}
                               bold={style.bold}
                               favoriteIds={favoriteFontIds}
-                              onPick={(id) => studio.setLyricStyle({ fontId: id })}
-                              onToggleFavorite={(id) => studio.toggleFavoriteLyricFont(id)}
+                              onPick={pickFont}
+                              onToggleFavorite={toggleFavoriteLyricFont}
                             />
                           </StyleSection>
                         ))}
@@ -859,12 +1081,12 @@ export function LyricsPanel({
                       <Text style={styles.caption}>No fonts match “{styleSearch.trim()}”.</Text>
                     ) : (
                       <FontChips
-                        fonts={favoritesFirst(fontMatches, favoriteFontIds)}
+                        fonts={sortedFontMatches}
                         currentId={effectiveFontId}
                         bold={style.bold}
                         favoriteIds={favoriteFontIds}
-                        onPick={(id) => studio.setLyricStyle({ fontId: id })}
-                        onToggleFavorite={(id) => studio.toggleFavoriteLyricFont(id)}
+                        onPick={pickFont}
+                        onToggleFavorite={toggleFavoriteLyricFont}
                       />
                     )}
                     </StyleGroup>
@@ -873,7 +1095,7 @@ export function LyricsPanel({
                       title="Text"
                       summary={textGroupSummary}
                       open={textOpen}
-                      onToggle={() => toggleStyleGroup('text')}>
+                      onToggle={toggleTextGroup}>
                     <View style={styles.sliderLabelRow}>
                       <Text style={styles.sliderLabel}>Size</Text>
                       <Text style={styles.sliderValue}>{Math.round(style.sizeRatio * 100)}%</Text>
@@ -884,13 +1106,18 @@ export function LyricsPanel({
                       maximumValue={0.16}
                       step={0.005}
                       onValueChange={(v) => {
+                        noteSliderDetent('size', v, 0.01);
                         // Live commit (see the Fine offset slider):
                         // the pick applies as it moves, never only
                         // on release.
                         setSizeDraft(v);
                         studio.setLyricStyle({ sizeRatio: v });
                       }}
-                      onSlidingComplete={() => setSizeDraft(null)}
+                      onSlidingStart={() => resetSliderDetent('size')}
+                      onSlidingComplete={() => {
+                        resetSliderDetent('size');
+                        setSizeDraft(null);
+                      }}
                       minimumTrackTintColor={colors.accent}
                       maximumTrackTintColor={colors.elevated}
                       thumbTintColor={colors.label}
@@ -913,10 +1140,15 @@ export function LyricsPanel({
                       maximumValue={0.9}
                       step={0.01}
                       onValueChange={(v) => {
+                        noteSliderDetent('width', v, 0.02);
                         setWidthDraft(v);
                         studio.setLyricStyle({ maxWidthRatio: v });
                       }}
-                      onSlidingComplete={() => setWidthDraft(null)}
+                      onSlidingStart={() => resetSliderDetent('width')}
+                      onSlidingComplete={() => {
+                        resetSliderDetent('width');
+                        setWidthDraft(null);
+                      }}
                       minimumTrackTintColor={colors.accent}
                       maximumTrackTintColor={colors.elevated}
                       thumbTintColor={colors.label}
@@ -944,7 +1176,7 @@ export function LyricsPanel({
                         onSubmitEditing={applyHex}
                         accessibilityLabel="Custom lyric colour, hex"
                       />
-                      <Pressable style={styles.hexApply} onPress={applyHex} accessibilityRole="button">
+                      <Pressable style={styles.hexApply} onPress={applyHex} accessibilityRole="button" accessibilityLabel="Apply custom colour">
                         <Text style={styles.hexApplyText}>Apply</Text>
                       </Pressable>
                     </View>
@@ -953,9 +1185,12 @@ export function LyricsPanel({
                       <Text style={styles.rowLabel}>Bold</Text>
                       <Switch
                         value={style.bold}
-                        onValueChange={(v) => studio.setLyricStyle({ bold: v })}
+                        onValueChange={(v) => {
+                          hapticSelection();
+                          studio.setLyricStyle({ bold: v });
+                        }}
                         trackColor={{ true: colors.accent, false: colors.elevated }}
-                        thumbColor={style.bold ? colors.onAccent : colors.label}
+                        thumbColor={colors.label}
                         accessibilityLabel="Bold lyrics"
                       />
                     </View>
@@ -965,15 +1200,16 @@ export function LyricsPanel({
                       <Text style={styles.rowLabel}>Outline (all lines)</Text>
                       <Switch
                         value={!!style.strokeColor}
-                        onValueChange={(v) =>
+                        onValueChange={(v) => {
+                          hapticSelection();
                           studio.setLyricStyle(
                             v
                               ? { strokeColor: '#000000', strokeWidthRatio: style.strokeWidthRatio ?? STROKE_DEFAULT }
                               : { strokeColor: undefined },
-                          )
-                        }
+                          );
+                        }}
                         trackColor={{ true: colors.accent, false: colors.elevated }}
-                        thumbColor={style.strokeColor ? colors.onAccent : colors.label}
+                        thumbColor={colors.label}
                         accessibilityLabel="Lyric outline for all lines"
                       />
                     </View>
@@ -996,10 +1232,15 @@ export function LyricsPanel({
                           maximumValue={STROKE_MAX}
                           step={0.01}
                           onValueChange={(v) => {
+                            noteSliderDetent('stroke', v, 0.03);
                             setStrokeDraft(v);
                             studio.setLyricStyle({ strokeWidthRatio: v });
                           }}
-                          onSlidingComplete={() => setStrokeDraft(null)}
+                          onSlidingStart={() => resetSliderDetent('stroke')}
+                          onSlidingComplete={() => {
+                            resetSliderDetent('stroke');
+                            setStrokeDraft(null);
+                          }}
                           minimumTrackTintColor={colors.accent}
                           maximumTrackTintColor={colors.elevated}
                           thumbTintColor={colors.label}
@@ -1009,13 +1250,10 @@ export function LyricsPanel({
                     ) : null}
 
                     <Text style={styles.sliderLabel}>Background</Text>
-                    <SegmentedControl
-                      options={[
-                        { value: 'none' as const, label: 'None' },
-                        { value: 'pill' as const, label: 'Pill' },
-                      ]}
+                    <SegmentedControl<'none' | 'pill'>
+                      options={LYRIC_BACKGROUND_OPTIONS}
                       value={style.background}
-                      onChange={(v) => studio.setLyricStyle({ background: v })}
+                      onChange={setLyricBackground}
                       accessibilityLabel="Lyric background"
                     />
                     {style.background === 'pill' ? (
@@ -1028,14 +1266,10 @@ export function LyricsPanel({
 
                     {/* Position — also global: it moves every line. */}
                     <Text style={styles.sliderLabel}>Position (all lines)</Text>
-                    <SegmentedControl
-                      options={[
-                        { value: 'top' as const, label: 'Top' },
-                        { value: 'center' as const, label: 'Center' },
-                        { value: 'bottom' as const, label: 'Bottom' },
-                      ]}
+                    <SegmentedControl<'top' | 'center' | 'bottom'>
+                      options={LYRIC_POSITION_OPTIONS}
                       value={style.position}
-                      onChange={(v) => studio.setLyricStyle({ position: v })}
+                      onChange={setLyricPosition}
                       accessibilityLabel="Lyric position for all lines"
                     />
 
@@ -1057,10 +1291,15 @@ export function LyricsPanel({
                       maximumValue={0.25}
                       step={0.005}
                       onValueChange={(v) => {
+                        noteSliderDetent('nudge', v, 0.01, true);
                         setNudgeDraft(v);
                         studio.setLyricStyle({ verticalOffsetRatio: v });
                       }}
-                      onSlidingComplete={() => setNudgeDraft(null)}
+                      onSlidingStart={() => resetSliderDetent('nudge')}
+                      onSlidingComplete={() => {
+                        resetSliderDetent('nudge');
+                        setNudgeDraft(null);
+                      }}
                       minimumTrackTintColor={colors.accent}
                       maximumTrackTintColor={colors.elevated}
                       thumbTintColor={colors.label}
@@ -1075,7 +1314,7 @@ export function LyricsPanel({
                       title="Animation"
                       summary={lyricAnimationById(effectiveAnimationId).name}
                       open={animationOpen}
-                      onToggle={() => toggleStyleGroup('animation')}>
+                      onToggle={toggleAnimationGroup}>
                     <CategoryChips
                       categories={LYRIC_ANIMATION_CATEGORIES}
                       value={animationCategory}
@@ -1091,21 +1330,18 @@ export function LyricsPanel({
                               currentId={effectiveAnimationId}
                               favoriteIds={favoriteAnimationIds}
                               onPick={previewAnimation}
-                              onToggleFavorite={(id) => studio.toggleFavoriteLyricAnimation(id)}
+                              onToggleFavorite={toggleFavoriteLyricAnimation}
                             />
                           </StyleSection>
                         ) : null}
-                        {LYRIC_ANIMATION_CATEGORIES.map((category) => (
+                        {animationGroups.map(({ category, animations }) => (
                           <StyleSection key={category} title={category}>
                             <AnimationChips
-                              animations={favoritesFirst(
-                                PICKER_ANIMATIONS.filter((a) => a.category === category),
-                                favoriteAnimationIds,
-                              )}
+                              animations={animations}
                               currentId={effectiveAnimationId}
                               favoriteIds={favoriteAnimationIds}
                               onPick={previewAnimation}
-                              onToggleFavorite={(id) => studio.toggleFavoriteLyricAnimation(id)}
+                              onToggleFavorite={toggleFavoriteLyricAnimation}
                             />
                           </StyleSection>
                         ))}
@@ -1114,11 +1350,11 @@ export function LyricsPanel({
                       <Text style={styles.caption}>No animations match “{styleSearch.trim()}”.</Text>
                     ) : (
                       <AnimationChips
-                        animations={favoritesFirst(animationMatches, favoriteAnimationIds)}
+                        animations={sortedAnimationMatches}
                         currentId={effectiveAnimationId}
                         favoriteIds={favoriteAnimationIds}
                         onPick={previewAnimation}
-                        onToggleFavorite={(id) => studio.toggleFavoriteLyricAnimation(id)}
+                        onToggleFavorite={toggleFavoriteLyricAnimation}
                       />
                     )}
                     <Text style={styles.caption}>
@@ -1134,19 +1370,26 @@ export function LyricsPanel({
     </View>
   );
   return bare ? body : <View style={styles.section}>{body}</View>;
-}
+});
 
 function truncate(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
-function NudgeButton({ label, onPress }: { label: string; onPress: () => void }) {
+const NudgeButton = memo(function NudgeButton({ label, onPress }: { label: string; onPress: () => void }) {
   return (
-    <Pressable style={styles.nudgeButton} onPress={onPress} accessibilityRole="button" accessibilityLabel={label}>
+    <Pressable
+      style={styles.nudgeButton}
+      onPress={() => {
+        hapticTick();
+        onPress();
+      }}
+      accessibilityRole="button"
+      accessibilityLabel={label}>
       <Text style={styles.nudgeButtonText}>{label}</Text>
     </Pressable>
   );
-}
+});
 
 function SwatchRow({
   swatches,
@@ -1164,7 +1407,10 @@ function SwatchRow({
         return (
           <Pressable
             key={swatch}
-            onPress={() => onPick(swatch)}
+            onPress={() => {
+              if (!isCurrent) hapticSelection();
+              onPick(swatch);
+            }}
             accessibilityRole="button"
             accessibilityState={{ selected: isCurrent }}
             accessibilityLabel={`Colour ${swatch}`}
@@ -1192,12 +1438,17 @@ function SwatchRow({
  *  grouped controls block: Start/End nudge rows, then a single icon
  *  row for split / merge / delete. Selecting the row seeks the
  *  preview to the line (the panel's job). */
-function LyricLineRow({
+/** Memoized on isCurrent (a boolean) instead of the raw playhead
+ *  frame: at 4Hz playback ticks every row used to re-render (with
+ *  its TextInput) though only the current-line dot can change, and
+ *  only for two rows when the playhead crosses a line boundary.
+ *  Handlers take the line so the parent passes stable callbacks. */
+const LyricLineRow = memo(function LyricLineRow({
   line,
   index,
   isLast,
   selected,
-  playheadSongFrame,
+  isCurrent,
   onSelect,
   onCommitText,
   onNudge,
@@ -1209,21 +1460,20 @@ function LyricLineRow({
   index: number;
   isLast: boolean;
   selected: boolean;
-  playheadSongFrame: number;
-  onSelect: () => void;
-  onCommitText: (text: string) => void;
-  onNudge: (edge: 'start' | 'end', delta: number) => void;
-  onSplit: (wordIndex: number) => void;
-  onMergeDown: () => void;
-  onDelete: () => void;
+  isCurrent: boolean;
+  onSelect: (line: LyricLine) => void;
+  onCommitText: (line: LyricLine, text: string) => void;
+  onNudge: (line: LyricLine, edge: 'start' | 'end', delta: number) => void;
+  onSplit: (line: LyricLine, wordIndex: number) => void;
+  onMergeDown: (line: LyricLine) => void;
+  onDelete: (line: LyricLine) => void;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
   const [cursor, setCursor] = useState<number | null>(null);
   const text = draft ?? line.text;
-  const isCurrent = playheadSongFrame >= line.startFrame && playheadSongFrame < line.endFrame;
 
   const commit = () => {
-    if (draft !== null && draft !== line.text) onCommitText(draft);
+    if (draft !== null && draft !== line.text) onCommitText(line, draft);
     setDraft(null);
   };
 
@@ -1234,8 +1484,15 @@ function LyricLineRow({
   };
 
   return (
-    <View style={[styles.lineRow, selected && styles.lineRowSelected]}>
-      <Pressable onPress={onSelect} style={styles.lineHead} accessibilityRole="button" accessibilityLabel={`Line ${index + 1}, starts at ${formatTime(framesToSeconds(line.startFrame, DEFAULT_FPS))}`}>
+    <CurrentLineRise
+      active={isCurrent && !selected}
+      style={[styles.lineRow, selected && styles.lineRowSelected]}>
+      <Pressable
+        onPress={() => {
+          hapticSelection();
+          onSelect(line);
+        }}
+        style={styles.lineHead} accessibilityRole="button" accessibilityLabel={`Line ${index + 1}, starts at ${formatTime(framesToSeconds(line.startFrame, DEFAULT_FPS))}`}>
         <Text style={[styles.lineTime, isCurrent && styles.lineTimeCurrent]}>
           {formatTime(framesToSeconds(line.startFrame, DEFAULT_FPS))} –{' '}
           {formatTime(framesToSeconds(line.endFrame, DEFAULT_FPS))}
@@ -1246,7 +1503,7 @@ function LyricLineRow({
       <TextInput
         value={text}
         onChangeText={setDraft}
-        onFocus={onSelect}
+        onFocus={() => onSelect(line)}
         onBlur={commit}
         onSubmitEditing={commit}
         onSelectionChange={(e) => setCursor(e.nativeEvent.selection.start)}
@@ -1259,32 +1516,34 @@ function LyricLineRow({
         <View style={styles.lineControls}>
           <View style={styles.nudgeGroup}>
             <Text style={styles.nudgeLabel}>Start</Text>
-            <NudgeButton label="−0.1s" onPress={() => onNudge('start', -FRAME_0_1S)} />
-            <NudgeButton label="−1f" onPress={() => onNudge('start', -1)} />
-            <NudgeButton label="+1f" onPress={() => onNudge('start', 1)} />
-            <NudgeButton label="+0.1s" onPress={() => onNudge('start', FRAME_0_1S)} />
+            <NudgeButton label="−0.1s" onPress={() => onNudge(line, 'start', -FRAME_0_1S)} />
+            <NudgeButton label="−1f" onPress={() => onNudge(line, 'start', -1)} />
+            <NudgeButton label="+1f" onPress={() => onNudge(line, 'start', 1)} />
+            <NudgeButton label="+0.1s" onPress={() => onNudge(line, 'start', FRAME_0_1S)} />
           </View>
           <View style={styles.nudgeGroup}>
             <Text style={styles.nudgeLabel}>End</Text>
-            <NudgeButton label="−0.1s" onPress={() => onNudge('end', -FRAME_0_1S)} />
-            <NudgeButton label="−1f" onPress={() => onNudge('end', -1)} />
-            <NudgeButton label="+1f" onPress={() => onNudge('end', 1)} />
-            <NudgeButton label="+0.1s" onPress={() => onNudge('end', FRAME_0_1S)} />
+            <NudgeButton label="−0.1s" onPress={() => onNudge(line, 'end', -FRAME_0_1S)} />
+            <NudgeButton label="−1f" onPress={() => onNudge(line, 'end', -1)} />
+            <NudgeButton label="+1f" onPress={() => onNudge(line, 'end', 1)} />
+            <NudgeButton label="+0.1s" onPress={() => onNudge(line, 'end', FRAME_0_1S)} />
           </View>
           <View style={styles.lineActions}>
-            <Pressable style={styles.lineAction} onPress={() => onSplit(splitWordIndex())} accessibilityRole="button">
+            <Pressable style={styles.lineAction} onPress={() => onSplit(line, splitWordIndex())} accessibilityRole="button" accessibilityLabel="Split line at cursor">
               <Ionicons name="cut-outline" size={15} color={colors.label} />
               <Text style={styles.lineActionText}>Split at cursor</Text>
             </Pressable>
             <Pressable
               style={[styles.lineAction, isLast && styles.lineActionDisabled]}
-              onPress={onMergeDown}
+              onPress={() => onMergeDown(line)}
               disabled={isLast}
-              accessibilityRole="button">
+              accessibilityRole="button"
+              accessibilityLabel="Merge line down"
+              accessibilityState={{ disabled: isLast }}>
               <Ionicons name="git-merge-outline" size={15} color={isLast ? colors.labelTertiary : colors.label} />
               <Text style={[styles.lineActionText, isLast && styles.lineActionTextDisabled]}>Merge down</Text>
             </Pressable>
-            <Pressable style={styles.lineAction} onPress={onDelete} accessibilityRole="button">
+            <Pressable style={styles.lineAction} onPress={() => onDelete(line)} accessibilityRole="button" accessibilityLabel="Delete line">
               <Ionicons name="trash-outline" size={15} color={colors.danger} />
               <Text style={[styles.lineActionText, { color: colors.danger }]}>Delete</Text>
             </Pressable>
@@ -1296,9 +1555,9 @@ function LyricLineRow({
           </Text>
         </View>
       ) : null}
-    </View>
+    </CurrentLineRise>
   );
-}
+});
 
 const styles = StyleSheet.create({
   section: { paddingHorizontal: spacing.xl, marginTop: spacing.md },
@@ -1447,8 +1706,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  categoryChipText: { ...typeScale.caption, color: colors.label },
-  categoryChipTextCurrent: { color: colors.accent },
+  categoryChipText: { ...typeScale.caption, color: colors.labelSecondary },
+  categoryChipTextCurrent: { color: colors.label },
   styleSection: { gap: spacing.xs },
   sectionHeader: { ...typeScale.subhead, color: colors.label, fontWeight: '600', marginTop: spacing.xs },
   // Collapsible Style tab groups (Edit consolidation, 2026-11-13):

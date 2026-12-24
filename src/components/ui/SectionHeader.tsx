@@ -1,5 +1,8 @@
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { StyleSheet, Text, View } from 'react-native';
 
+import { AnimatedPressable, usePressFeedback } from './motion';
+
+import { hapticSelection } from '../../lib/haptics';
 import { colors, spacing, type as typeScale } from '../../theme';
 
 interface SectionHeaderProps {
@@ -17,6 +20,7 @@ interface SectionHeaderProps {
  * the three tabs read as one product.
  */
 export function SectionHeader({ title, subtitle, variant = 'section', actionLabel, onAction }: SectionHeaderProps) {
+  const press = usePressFeedback();
   if (variant === 'group') {
     return (
       <View style={styles.groupWrap}>
@@ -32,14 +36,19 @@ export function SectionHeader({ title, subtitle, variant = 'section', actionLabe
         {subtitle ? <Text style={styles.subtitle}>{subtitle}</Text> : null}
       </View>
       {actionLabel && onAction ? (
-        <Pressable
-          onPress={onAction}
+        <AnimatedPressable
+          onPress={() => {
+            hapticSelection();
+            onAction();
+          }}
+          onPressIn={press.onPressIn}
+          onPressOut={press.onPressOut}
           hitSlop={8}
           accessibilityRole="button"
           accessibilityLabel={actionLabel}
-          style={({ pressed }) => pressed && styles.actionPressed}>
+          style={press.style}>
           <Text style={styles.action}>{actionLabel}</Text>
-        </Pressable>
+        </AnimatedPressable>
       ) : null}
     </View>
   );
@@ -50,7 +59,6 @@ const styles = StyleSheet.create({
   title: { ...typeScale.title2, color: colors.label },
   subtitle: { ...typeScale.footnote, color: colors.labelSecondary, marginTop: spacing.xs },
   action: { ...typeScale.subhead, color: colors.accent, fontWeight: '600' },
-  actionPressed: { opacity: 0.6 },
   groupWrap: { paddingHorizontal: spacing.xl, marginTop: spacing.xl, marginBottom: spacing.sm },
   groupTitle: {
     ...typeScale.caption,

@@ -15,6 +15,7 @@ const {
   applyFastCuts,
   applyFastSlowFast,
   applyRepeat,
+  repeatClippedFrames,
   clipEdlToFrames,
 } = require('./.build-edl/src/lib/editModes.js');
 const {
@@ -33,7 +34,9 @@ const {
   segmentAtFrame,
   edlToCompositeRequest,
   sanitizeTransitionIn,
+  resolvedTransitionKind,
   transitionWindows,
+  nearestBeatFrame,
   DEFAULT_TRANSITION_DURATION_FRAMES,
   DEFAULT_FPS,
 } = require('./.build-edl/src/lib/edl.js');
@@ -688,7 +691,7 @@ test('transitions: a transition on the first segment is ignored; a single cut ha
 });
 
 test('transitions: sanitisation — unknown kinds drop, bad durations default/clamp', () => {
-  assert.equal(sanitizeTransitionIn({ kind: 'wipe', durationFrames: 12 }), undefined);
+  assert.equal(sanitizeTransitionIn({ kind: 'not-a-transition', durationFrames: 12 }), undefined);
   assert.equal(sanitizeTransitionIn(undefined), undefined);
   assert.deepEqual(sanitizeTransitionIn({ kind: 'dip', durationFrames: 0 }), {
     kind: 'dip',
@@ -728,6 +731,169 @@ test('transitions: export request carries kind + effective half-seconds', () => 
   );
 });
 
+test('transitions: creative catalog kinds sanitise, window and reach the request', () => {
+  // Engineer B creative catalog (docs/TRANSITION-ENGINE.md §7):
+  // every id must survive sanitisation and produce a window whose
+  // true kind rides the composite request (transitionInStyleKind),
+  // with the legacy fallback kind alongside it.
+  const creative = [
+    'film-burn', 'light-leak', 'morph-warp', 'kaleidoscope',
+    'beat-drop-zoom', 'bass-shake', 'lyric-swipe', 'strobe-cut',
+    'vinyl-spin', 'tape-rewind', 'neon-trail', 'echo-ghost',
+    'tempo-ramp', 'shutter', 'page-curl',
+  ];
+  for (const kind of creative) {
+    const edl = makeEdl([90, 90], { 1: { kind, durationFrames: 12, intensity: 0.8 } });
+    assert.equal(edl.segments[1].transitionIn.kind, kind, kind);
+    const windows = transitionWindows(edl);
+    assert.equal(windows.length, 1, kind);
+    assert.equal(windows[0].kind, kind, kind);
+    assert.equal(windows[0].halfFrames, 6, kind);
+    const req = edlToCompositeRequest(edl, () => 'file:///take.mp4');
+    assert.equal(req.clips[1].transitionInStyleKind, kind, kind);
+    assert.equal(req.clips[1].transitionInHalfSeconds, 6 / FPS, kind);
+    assert.equal(edl.totalFrames, 180, kind);
+  }
+});
+
+test('transitions: architecture fields sanitise and reach window + request', () => {
+  const edl = makeEdl([90, 90], {
+    1: {
+      kind: 'whip-pan', durationFrames: 24, easing: 'snap',
+      motionBlur: 2, focalX: -1, focalY: 0.25, colorHex: '#00c2d1',
+      beatAlign: 1, locked: true,
+    },
+  });
+  const stored = edl.segments[1].transitionIn;
+  assert.equal(stored.easing, 'snap');
+  assert.equal(stored.motionBlur, 1); // clamped
+  assert.equal(stored.focalX, 0); // clamped
+  assert.equal(stored.colorHex, '#00C2D1');
+  assert.equal(stored.beatAlign, 1);
+  assert.equal(stored.locked, true);
+  // Invalid values drop, never throw.
+  assert.equal(
+    sanitizeTransitionIn({ kind: 'dip', durationFrames: 12, easing: 'wobbly', colorHex: 'red', beatAlign: 7 }).easing,
+    undefined,
+  );
+  const windows = transitionWindows(edl);
+  assert.equal(windows[0].easing, 'snap');
+  assert.equal(windows[0].locked, true);
+  // Boundary 90 is on the assumed 120 BPM grid (15f/beat); beatAlign +1
+  // peaks on the next beat, clamped inside the 12f half-window.
+  assert.equal(windows[0].peakFrame, 102);
+  const req = edlToCompositeRequest(edl, () => 'file:///take.mp4');
+  assert.equal(req.clips[1].transitionInEasing, 'snap');
+  assert.equal(req.clips[1].transitionInPeakOffsetFrames, 12);
+  assert.equal(req.clips[1].transitionInColorHex, '#00C2D1');
+  assert.equal(typeof req.clips[1].transitionInParamsJson, 'string');
+  assert.equal(edl.totalFrames, 180);
+});
+
+test('beat grid: swappable measured grid drives peak + jump-cut frames', () => {
+  const measured = {
+    bpm: 100, offsetFrames: 0, beatsFrames: [0, 18, 36, 54, 72, 90, 108],
+    confidence: 0.9, source: 'measured',
+  };
+  assert.equal(nearestBeatFrame(95, FPS, measured), 90);
+  assert.equal(nearestBeatFrame(95, FPS), 90); // assumed grid agrees here
+  assert.equal(nearestBeatFrame(100, FPS, measured), 108);
+  const edl = makeEdl([90, 90], {
+    1: { kind: 'location-jump-cut', durationFrames: 24, beatAlign: 1, locationJumpCutOnBeat: true },
+  });
+  const windows = transitionWindows(edl, measured);
+  assert.equal(windows[0].peakFrame, 96); // next beat 108 clamped to window edge (12f max width)
+  assert.equal(windows[0].locationJumpCutFrame, 90);
+  const req = edlToCompositeRequest(edl, () => 'file:///take.mp4', { beatGrid: measured });
+  assert.equal(req.clips[1].locationJumpCutOffsetFrames, 0);
+});
+
+test('transitions: legacy dip/crossfade migrate by identity, catalog kinds + params sanitise', () => {
+  // Legacy objects hydrate byte-identical (no invented fields).
+  assert.deepEqual(sanitizeTransitionIn({ kind: 'dip', durationFrames: 12 }), {
+    kind: 'dip',
+    durationFrames: 12,
+  });
+  assert.deepEqual(sanitizeTransitionIn({ kind: 'crossfade', durationFrames: 30 }), {
+    kind: 'crossfade',
+    durationFrames: 30,
+  });
+  // Catalog kind: duration clamps to the entry range (whip-pan max 24),
+  // unknown params drop, known params clamp, defaults go sparse.
+  const whip = sanitizeTransitionIn({
+    kind: 'whip-pan',
+    durationFrames: 90,
+    params: { blur: 5, bogus: 1, direction: 'sideways' },
+    intensity: 2,
+    direction: 'right',
+    backgroundMode: 'continuity',
+    locationJumpCutOnBeat: true,
+    auto: 'yes',
+  });
+  assert.equal(whip.kind, 'whip-pan');
+  assert.equal(whip.durationFrames, 24);
+  assert.deepEqual(whip.params, { blur: 1 });
+  assert.equal(whip.intensity, 1);
+  assert.equal(whip.direction, 'right');
+  assert.equal(whip.backgroundMode, 'continuity');
+  assert.equal(whip.locationJumpCutOnBeat, true);
+  assert.equal(whip.auto, undefined);
+});
+
+test('transitions: explicit hard cut stores boundary settings, makes no window', () => {
+  const edl = makeEdl([90, 90], {
+    1: { kind: 'none', durationFrames: 12, backgroundMode: 'continuity', locationJumpCutOnBeat: true },
+  });
+  assert.deepEqual(transitionWindows(edl), []);
+  const req = edlToCompositeRequest(edl, () => 'file:///take.mp4');
+  assert.equal(req.clips[1].transitionInKind, undefined);
+  assert.equal(req.clips[1].transitionBackgroundMode, 'continuity');
+  assert.equal(req.clips[1].locationJumpCutOnBeat, true);
+  // Boundary at frame 90 is exactly on the 120 BPM grid (15f beats).
+  assert.equal(req.clips[1].locationJumpCutOffsetFrames, 0);
+});
+
+test('transitions: Auto Mode resolves deterministically and renders a window', () => {
+  const t = { kind: 'none', durationFrames: 12, auto: true };
+  const a = resolvedTransitionKind(t, 'seg-2:calm');
+  assert.equal(a, resolvedTransitionKind(t, 'seg-2:calm'));
+  assert.notEqual(a, 'none');
+  const edl = makeEdl([90, 90], { 1: t });
+  const windows = transitionWindows(edl);
+  assert.equal(windows.length, 1);
+  assert.equal(windows[0].kind, a);
+  assert.equal(windows[0].auto, true);
+  const req = edlToCompositeRequest(edl, () => 'file:///take.mp4');
+  assert.equal(req.clips[1].transitionInStyleKind, a);
+  assert.equal(req.clips[1].transitionInAuto, true);
+  // Native fallback is always a renderable kind today.
+  assert.ok(['dip', 'crossfade'].includes(req.clips[1].transitionInKind));
+});
+
+test('transitions: continuity + jump-cut ride the window and request', () => {
+  const edl = makeEdl([100, 100], {
+    1: {
+      kind: 'slide',
+      durationFrames: 12,
+      direction: 'up',
+      intensity: 0.8,
+      backgroundMode: 'background-cut',
+      locationJumpCutOnBeat: true,
+    },
+  });
+  const windows = transitionWindows(edl);
+  assert.equal(windows[0].backgroundMode, 'background-cut');
+  assert.equal(windows[0].direction, 'up');
+  assert.equal(windows[0].intensity, 0.8);
+  // Boundary 100 → nearest 15f-grid beat is 105.
+  assert.equal(windows[0].locationJumpCutFrame, 105);
+  const req = edlToCompositeRequest(edl, () => 'file:///take.mp4');
+  assert.equal(req.clips[1].transitionBackgroundMode, 'background-cut');
+  assert.equal(req.clips[1].locationJumpCutOffsetFrames, 5);
+  assert.equal(req.clips[1].transitionInStyleKind, 'slide');
+  assert.equal(req.clips[1].transitionInKind, 'crossfade'); // fallback until kernel lands
+});
+
 test('transitions: rhythm modes strip transitions', () => {
   const edl = makeEdl([90, 90], { 1: { kind: 'dip', durationFrames: 12 } });
   const fast = applyFastCuts(edl, ['calm', 'mid']);
@@ -735,16 +901,15 @@ test('transitions: rhythm modes strip transitions', () => {
   assert.ok(fast.segments.every((s) => s.transitionIn === undefined));
 });
 
-test('modes: fast cuts split into ~0.75 s pieces alternating takes, total length unchanged', () => {
+test('modes: fast cuts split into 0.5 s pieces alternating takes, total length unchanged', () => {
   const result = applyFastCuts(makeCut(), TAKE_IDS);
   assert.ok(result);
-  // 150 frames = 23×6 + 12 per segment → 7 pieces each, 21 total.
-  assert.equal(result.segments.length, 21);
+  // 150 frames = 10 even 15-frame (0.5 s) pieces per segment, 30 total.
+  assert.equal(result.segments.length, 30);
   assert.equal(result.totalFrames, REGION_FRAMES);
   assertGapless(result, REGION_FRAMES);
-  // Pieces are ~0.75 s: 23 frames, tails 12.
   for (const s of result.segments) {
-    assert.ok(s.durationFrames === 23 || s.durationFrames === 12, `piece ${s.id} is ${s.durationFrames}f`);
+    assert.equal(s.durationFrames, 15, `piece ${s.id} is ${s.durationFrames}f`);
   }
   // Round-robin from the opening take: calm, mid, wild, calm, …
   assert.deepEqual(
@@ -757,40 +922,83 @@ test('modes: fast cuts split into ~0.75 s pieces alternating takes, total length
   }
   // Source continuity per original segment: the first segment's
   // pieces cover [0, 150) exactly, in order.
-  const first = result.segments.slice(0, 7);
+  const first = result.segments.slice(0, 10);
   assert.deepEqual(
     first.map((s) => s.sourceStartFrame),
-    [0, 23, 46, 69, 92, 115, 138],
+    [0, 15, 30, 45, 60, 75, 90, 105, 120, 135],
   );
   assert.deepEqual(
     first.map((s) => s.durationFrames),
-    [23, 23, 23, 23, 23, 23, 12],
+    [15, 15, 15, 15, 15, 15, 15, 15, 15, 15],
   );
 });
 
-test('modes: splitting preserves source continuity (tail merges, no slivers)', () => {
+test('modes: splitting is even — source continuity, no sliver or overshoot tail', () => {
   const single = layoutSegments(
     [{ id: 'seg-1', takeId: 'calm', sourceStartFrame: 0, durationFrames: 100 }],
     emptyEdl(FPS),
   );
   const result = applyFastCuts(single, ['calm', 'mid']);
   assert.ok(result);
-  // 100 frames: points at 23/46/69; the 8-frame tail at 92 merges
-  // into the previous piece instead of becoming a sliver.
+  // 100 frames → ceil(100/15) = 7 even pieces (14–15f), covering
+  // [0, 100) exactly — no merged overshoot tail piece.
   assert.deepEqual(
     result.segments.map((s) => [s.sourceStartFrame, s.durationFrames]),
     [
-      [0, 23],
-      [23, 23],
-      [46, 23],
-      [69, 31],
+      [0, 14],
+      [14, 15],
+      [29, 14],
+      [43, 14],
+      [57, 14],
+      [71, 15],
+      [86, 14],
     ],
   );
   assert.deepEqual(
     result.segments.map((s) => s.takeId),
-    ['calm', 'mid', 'calm', 'mid'],
+    ['calm', 'mid', 'calm', 'mid', 'calm', 'mid', 'calm'],
   );
   assert.equal(result.totalFrames, 100);
+});
+
+test('modes: fast cuts actually cut a fast-pace shuffle cut (regression, 2026-12-24)', () => {
+  // The shuffle's fast pace makes 1 s (30f) segments. At the old
+  // 0.75 s piece + tail-merge floor these never split, so Fast
+  // Cuts produced zero new cuts. Every segment longer than the
+  // 0.5 s piece must now gain cuts, pieces ≤ 15f.
+  const fastPace = layoutSegments(
+    Array.from({ length: 15 }, (_, i) => ({
+      id: `seg-${i + 1}`,
+      takeId: TAKE_IDS[i % 3],
+      sourceStartFrame: i * 30,
+      durationFrames: 30,
+    })),
+    { ...emptyEdl(FPS), audio: { uri: 'file:///track.mp3', regionStartFrame: 0, volume: 1 } },
+  );
+  const result = applyFastCuts(fastPace, TAKE_IDS);
+  assert.ok(result);
+  assert.equal(result.segments.length, 30); // each 1 s cut → two 0.5 s pieces
+  assert.ok(result.segments.every((s) => s.durationFrames === 15));
+  assert.equal(result.totalFrames, REGION_FRAMES);
+  assertGapless(result, REGION_FRAMES);
+  for (let i = 1; i < result.segments.length; i += 1) {
+    assert.notEqual(result.segments[i].takeId, result.segments[i - 1].takeId);
+  }
+  // Through the editor's commit path (re-anchor → validate) every
+  // piece survives and reaches the composite request as a clip.
+  const anchored = {
+    ...result,
+    segments: reanchorSegments(result.segments, () => 0, FPS),
+  };
+  const validated = validateEdl(
+    anchored,
+    TAKE_IDS.map((takeId) => ({ takeId, durationFrames: REGION_FRAMES })),
+  );
+  assert.ok(validated.ok, validated.errors.join('; '));
+  assert.equal(validated.edl.segments.length, 30);
+  const request = edlToCompositeRequest(validated.edl, (id) => `file:///${id}.mp4`);
+  assert.equal(request.clips.length, 30);
+  assert.ok(request.clips.every((c) => c.durationSeconds === 0.5));
 });
 
 test('modes: fast cuts keep a segment slow — pieces inherit its speed', () => {
@@ -808,10 +1016,20 @@ test('modes: fast cuts keep a segment slow — pieces inherit its speed', () => 
   assertGapless(result, 180);
 });
 
-test('modes: fast cuts and fast–slow–fast refuse a single take', () => {
+test('modes: fast cuts refuse a single take; fast–slow–fast works with one', () => {
+  // Fast Cuts is pure take alternation — nothing to alternate with
+  // one take. Fast–Slow–Fast's slow stretch is visible regardless.
   assert.equal(applyFastCuts(makeCut(), ['calm']), null);
-  assert.equal(applyFastSlowFast(makeCut(), ['calm'], REGION_FRAMES), null);
   assert.equal(applyFastCuts(emptyEdl(FPS), TAKE_IDS), null);
+  assert.equal(applyFastSlowFast(emptyEdl(FPS), TAKE_IDS, REGION_FRAMES), null);
+  const single = applyFastSlowFast(makeCut(), ['calm'], REGION_FRAMES);
+  assert.ok(single);
+  assert.equal(single.totalFrames, REGION_FRAMES);
+  assert.ok(single.segments.some((s) => s.speed === 0.5), 'slow middle stretch exists');
+  assert.ok(
+    single.segments.some((s) => s.timelineStartFrame >= 300 && s.speed === undefined),
+    'final fast third exists',
+  );
 });
 
 test('modes: fast–slow–fast — fast thirds around one 0.5x middle stretch', () => {
@@ -828,9 +1046,10 @@ test('modes: fast–slow–fast — fast thirds around one 0.5x middle stretch',
   assert.ok(result);
   assert.equal(result.totalFrames, 400);
   assertGapless(result, 400);
-  // First third (timeline 0–100): fast-cut pieces of seg-1.
+  // First third (timeline 0–100): fast-cut pieces of seg-1
+  // (ceil(100/15) = 7 even pieces).
   const first = result.segments.filter((s) => s.timelineStartFrame < 100);
-  assert.equal(first.length, 4);
+  assert.equal(first.length, 7);
   assert.ok(first.every((s) => s.speed === undefined));
   // Middle third (timeline 100–300): the two segments covering it,
   // each at 0.5x — one continuous slow stretch.
@@ -843,25 +1062,48 @@ test('modes: fast–slow–fast — fast thirds around one 0.5x middle stretch',
   );
   // Final third (timeline 300–400): fast cuts again.
   const last = result.segments.filter((s) => s.timelineStartFrame >= 300);
-  assert.equal(last.length, 4);
+  assert.equal(last.length, 7);
   assert.ok(last.every((s) => s.speed === undefined));
 });
 
-test('modes: fast–slow–fast re-clips to the region — the slow stretch eats the budget', () => {
-  // Full 15 s cut, 15 s region: thirds of 150; the middle doubles
-  // to 300, so first (150) + middle (300) fills the region exactly
-  // and the final third is clipped away.
+test('modes: fast–slow–fast fits the region — slow middle trims, final third survives', () => {
+  // Full 15 s cut, 15 s region: thirds of 150. Slowing the middle
+  // would stretch the cut to 600f; instead the middle's source
+  // trims to 75f (150f of timeline at 0.5x) so all three phases
+  // fit the region. (Regression: the old whole-cut re-clip deleted
+  // the entire final third on exactly this normal case.)
   const result = applyFastSlowFast(makeCut(), TAKE_IDS, REGION_FRAMES);
   assert.ok(result);
   assert.equal(result.totalFrames, REGION_FRAMES);
   assertGapless(result, REGION_FRAMES);
-  // 7 fast-cut pieces of the first third + the slowed middle; the
-  // final third's 7 pieces were clipped away entirely. (The first
-  // third's own pieces still alternate takes, wild included.)
-  assert.equal(result.segments.length, 8);
-  assert.equal(result.segments[result.segments.length - 1].takeId, 'mid');
-  assert.equal(result.segments[result.segments.length - 1].speed, 0.5);
-  assert.equal(result.segments[result.segments.length - 1].durationFrames, 150);
+  // 10 fast pieces + the trimmed slow middle + 10 fast pieces.
+  assert.equal(result.segments.length, 21);
+  const middle = result.segments.filter((s) => s.speed === 0.5);
+  assert.equal(middle.length, 1);
+  assert.equal(middle[0].takeId, 'mid');
+  assert.equal(middle[0].durationFrames, 75);
+  assert.equal(middle[0].timelineStartFrame, 150);
+  const last = result.segments.filter((s) => s.timelineStartFrame >= 300);
+  assert.equal(last.length, 10);
+  assert.ok(last.every((s) => s.speed === undefined && s.durationFrames === 15));
+});
+
+test('modes: segment ids stay unique, even re-applying a mode (regression)', () => {
+  const assertUnique = (edl, label) => {
+    const ids = edl.segments.map((s) => s.id);
+    assert.equal(new Set(ids).size, ids.length, `${label}: duplicate ids ${ids.join(',')}`);
+  };
+  // One long segment spanning all thirds: the third-split and the
+  // fast-cut split used to mint the same `-s1` id.
+  const long = layoutSegments(
+    [{ id: 'seg-1', takeId: 'calm', sourceStartFrame: 0, durationFrames: REGION_FRAMES }],
+    { ...emptyEdl(FPS), audio: { uri: 'file:///track.mp3', regionStartFrame: 0, volume: 1 } },
+  );
+  assertUnique(applyFastSlowFast(long, TAKE_IDS, REGION_FRAMES), 'fast–slow–fast');
+  assertUnique(applyFastCuts(applyFastCuts(makeCut(), TAKE_IDS), TAKE_IDS), 'fast cuts ×2');
+  const repeated = applyRepeat(makeCut(), 'seg-2', REGION_FRAMES, REPEAT_MODE);
+  assertUnique(applyRepeat(repeated, 'seg-2', REGION_FRAMES, STUTTER_MODE), 'repeat then stutter');
+  assertUnique(applyFastSlowFast(applyFastSlowFast(makeCut(), TAKE_IDS, REGION_FRAMES), TAKE_IDS, REGION_FRAMES), 'fast–slow–fast ×2');
 });
 
 test('modes: repeat loops the 1 s slice, then the remainder continues', () => {
@@ -941,6 +1183,59 @@ test('modes: stutter plays the 0.3 s slice three times, then continues', () => {
 
 test('modes: repeat returns null for an unknown segment', () => {
   assert.equal(applyRepeat(makeCut(), 'nope', REGION_FRAMES, REPEAT_MODE), null);
+});
+
+test('modes: fast cuts subdivide a rapid-pace cut too (15f segments)', () => {
+  // Shuffle rapid pace = 0.5 s (15f) segments — under every fixed
+  // piece target. The adaptive target (half the median, floored
+  // at 8f) must still increase the cut count.
+  const rapidPace = layoutSegments(
+    Array.from({ length: 30 }, (_, i) => ({
+      id: `seg-${i + 1}`,
+      takeId: TAKE_IDS[i % 3],
+      sourceStartFrame: i * 15,
+      durationFrames: 15,
+    })),
+    { ...emptyEdl(FPS), audio: { uri: 'file:///track.mp3', regionStartFrame: 0, volume: 1 } },
+  );
+  const result = applyFastCuts(rapidPace, TAKE_IDS);
+  assert.ok(result);
+  assert.equal(result.segments.length, 60); // each 15f cut → 8f + 7f
+  assert.ok(result.segments.every((s) => s.durationFrames === 8 || s.durationFrames === 7));
+  assert.equal(result.totalFrames, REGION_FRAMES);
+  assertGapless(result, REGION_FRAMES);
+  for (let i = 1; i < result.segments.length; i += 1) {
+    assert.notEqual(result.segments[i].takeId, result.segments[i - 1].takeId);
+  }
+});
+
+test('modes: repeat on the final segment signals its truncation (regression)', () => {
+  // Looping the last cut of a full-region edit adds 3×30f that
+  // must come off the end. The clip itself is inherent; what was
+  // broken is that it happened silently (and the editor erased
+  // the only notice). repeatClippedFrames is the explicit signal.
+  const cut = makeCut();
+  assert.equal(repeatClippedFrames(cut, 'seg-3', REGION_FRAMES, REPEAT_MODE), 90);
+  assert.equal(repeatClippedFrames(cut, 'seg-3', REGION_FRAMES, STUTTER_MODE), 18);
+  assert.equal(repeatClippedFrames(cut, 'nope', REGION_FRAMES, REPEAT_MODE), 0);
+  assert.equal(repeatClippedFrames(cut, 'seg-3', 0, REPEAT_MODE), 0);
+  // A cut with headroom in the region clips nothing.
+  assert.equal(repeatClippedFrames(cut, 'seg-3', REGION_FRAMES + 90, REPEAT_MODE), 0);
+  const result = applyRepeat(cut, 'seg-3', REGION_FRAMES, REPEAT_MODE);
+  assert.ok(result);
+  assert.equal(result.totalFrames, REGION_FRAMES);
+  assertGapless(result, REGION_FRAMES);
+  // Through re-anchor + validate the loop pieces survive as clips.
+  const anchored = { ...result, segments: reanchorSegments(result.segments, () => 0, FPS) };
+  const validated = validateEdl(
+    anchored,
+    TAKE_IDS.map((takeId) => ({ takeId, durationFrames: REGION_FRAMES })),
+  );
+  assert.ok(validated.ok, validated.errors.join('; '));
+  assert.equal(
+    edlToCompositeRequest(validated.edl, (id) => `file:///${id}.mp4`).clips.length,
+    validated.edl.segments.length,
+  );
 });
 
 test('modes: clip to the region truncates the last segment; a slowed one shrinks by speed', () => {
@@ -1071,4 +1366,165 @@ test('reanchor: the direct edit target is still re-anchored downstream of a slow
   assert.equal(retargeted[1].sourceStartFrame, 450);
   // The slowed cut itself is still anchored normally.
   assert.equal(retargeted[0].sourceStartFrame, 0);
+});
+
+// ---- Aspect/framing engine (EDL half) ----
+
+const { edlWithAspect, edlAspect, edlWithTakeCanvas } = require('./.build-edl/src/lib/edl.js');
+
+function framedEdl() {
+  const base = emptyEdl(FPS);
+  return layoutSegments(
+    [
+      { id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 60 },
+      {
+        id: 'b',
+        takeId: 'wild',
+        sourceStartFrame: 60,
+        durationFrames: 60,
+        personTransform: { scale: 1.4, offsetX: 0.1, offsetY: -0.05 },
+      },
+    ],
+    { ...base, audio: { uri: 'file:///song.mp3', regionStartFrame: 0, volume: 1 } },
+  );
+}
+const uriOf = (id) => `file:///${id}.mov`;
+
+test('aspect: default EDL request is byte-identical (no aspect/person fields)', () => {
+  const edl = layoutSegments(
+    [{ id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 60 }],
+    emptyEdl(FPS),
+  );
+  const req = edlToCompositeRequest(edl, uriOf);
+  assert.equal(req.canvasWidth, 1080);
+  assert.equal(req.canvasHeight, 1920);
+  assert.equal('aspect' in req, false);
+  assert.equal('personScale' in req.clips[0], false);
+  assert.equal(edlAspect(edl), '9:16');
+});
+
+test('aspect: edlWithAspect pins exact export canvas per mode', () => {
+  const edl = framedEdl();
+  for (const [aspect, w, h] of [
+    ['16:9', 1920, 1080],
+    ['4:5', 1080, 1350],
+    ['1:1', 1080, 1080],
+    ['21:9', 2520, 1080],
+  ]) {
+    const switched = edlWithAspect(edl, aspect);
+    assert.equal(switched.aspect, aspect);
+    assert.deepEqual(switched.canvas, { width: w, height: h });
+    const req = edlToCompositeRequest(switched, uriOf);
+    assert.equal(req.aspect, aspect);
+    assert.equal(req.canvasWidth, w);
+    assert.equal(req.canvasHeight, h);
+    // Timing untouched by framing.
+    assert.equal(switched.totalFrames, edl.totalFrames);
+  }
+  // Same mode = same object; back to 9:16 = floor canvas.
+  assert.equal(edlWithAspect(edl, '9:16'), edl);
+  const back = edlWithAspect(edlWithAspect(edl, '16:9'), '9:16');
+  assert.deepEqual(back.canvas, { width: 1080, height: 1920 });
+});
+
+test('aspect: stale stored canvas cannot render the wrong shape', () => {
+  const edl = { ...framedEdl(), aspect: '21:9', canvas: { width: 1080, height: 1920 } };
+  const req = edlToCompositeRequest(edl, uriOf);
+  assert.equal(req.canvasWidth, 2520);
+  assert.equal(req.canvasHeight, 1080);
+  // Take canvas never hijacks a non-default aspect.
+  const raised = edlWithTakeCanvas(edl, [{ id: 'calm', width: 2160, height: 3840 }]);
+  assert.deepEqual(raised.canvas, { width: 2520, height: 1080 });
+});
+
+test('person: segment override rides the clip; project fills the rest', () => {
+  const framing = {
+    aspect: '16:9',
+    personScale: 1.2,
+    personOffsetX: 0,
+    personOffsetY: 0.1,
+    backgroundFit: 'fill',
+    showGuides: true,
+  };
+  const req = edlToCompositeRequest(framedEdl(), uriOf, { framing });
+  assert.equal(req.aspect, '16:9');
+  assert.equal(req.canvasWidth, 1920);
+  assert.deepEqual(
+    [req.clips[0].personScale, req.clips[0].personOffsetX, req.clips[0].personOffsetY],
+    [1.2, 0, 0.1],
+  );
+  assert.deepEqual(
+    [req.clips[1].personScale, req.clips[1].personOffsetX, req.clips[1].personOffsetY],
+    [1.4, 0.1, -0.05],
+  );
+});
+
+test('person: masked clip carries placement on the background payload', () => {
+  const req = edlToCompositeRequest(framedEdl(), uriOf, {
+    takeBackground: () => ({
+      kind: 'location',
+      catalogId: 'studio',
+      edge: 0,
+      lightMatch: 0.5,
+      personScale: 1.1,
+    }),
+  });
+  // Resolved segment placement wins over the payload mirror.
+  assert.equal(req.clips[1].background.personScale, 1.4);
+  assert.equal(req.clips[1].background.personOffsetX, 0.1);
+});
+
+test('masking: composite clips carry takeId (precomputed mask cache key)', () => {
+  // Masking QA P0-1: clips used to send uri but no takeId, so the
+  // native mask provider keyed its cache lookup with "" while
+  // preparePersonMasks used the real id — the precomputed cache
+  // missed every time and masking silently ran live Vision.
+  const edl = framedEdl(); // segments: calm, then wild
+  const masked = edlToCompositeRequest(edl, uriOf, {
+    takeBackground: (takeId) =>
+      takeId === 'wild'
+        ? { kind: 'location', catalogId: 'studio', edge: 0, lightMatch: 0.5 }
+        : undefined,
+  });
+  assert.equal(masked.clips[1].background.kind, 'location');
+  assert.equal(masked.clips[1].takeId, 'wild');
+  assert.equal('background' in masked.clips[0], false);
+  // Every clip carries its segment's takeId, background or not —
+  // continuity/occlusion masks key off it too.
+  assert.deepEqual(
+    masked.clips.map((c) => c.takeId),
+    edl.segments.map((s) => s.takeId),
+  );
+  const plain = edlToCompositeRequest(edl, uriOf);
+  assert.deepEqual(
+    plain.clips.map((c) => c.takeId),
+    ['calm', 'wild'],
+  );
+});
+
+test('person: layout + validation carry the override, identity drops', () => {
+  const edl = framedEdl();
+  assert.deepEqual(edl.segments[1].personTransform, { scale: 1.4, offsetX: 0.1, offsetY: -0.05 });
+  const validated = validateEdl(edl, [
+    { takeId: 'calm', durationFrames: 450 },
+    { takeId: 'wild', durationFrames: 450 },
+  ]);
+  assert.deepEqual(validated.edl.segments[1].personTransform, {
+    scale: 1.4,
+    offsetX: 0.1,
+    offsetY: -0.05,
+  });
+  const identity = layoutSegments(
+    [
+      {
+        id: 'a',
+        takeId: 'calm',
+        sourceStartFrame: 0,
+        durationFrames: 60,
+        personTransform: { scale: 1, offsetX: 0, offsetY: 0 },
+      },
+    ],
+    emptyEdl(FPS),
+  );
+  assert.equal('personTransform' in identity.segments[0], false);
 });

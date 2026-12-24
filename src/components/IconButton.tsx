@@ -1,8 +1,10 @@
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
+import { memo } from 'react';
 import { BlurView } from 'expo-blur';
-import { Pressable, StyleSheet, Text } from 'react-native';
+import { StyleSheet, Text } from 'react-native';
 
 import { colors } from '../theme';
+import { AnimatedPressable, usePressFeedback } from './ui/motion';
 
 type IoniconName = React.ComponentProps<typeof Ionicons>['name'];
 
@@ -20,16 +22,31 @@ interface IconButtonProps {
 /**
  * Circular translucent-material button in the iOS system style: blur + tint,
  * white SF-Symbol-style (Ionicons outline) glyph, subtle border.
+ *
+ * Haptics: deliberately NO default press haptic (haptics map §3.9) —
+ * too generic (nav/back would buzz); callers that toggle state fire
+ * hapticSelection() in their own onPress.
  */
-export function IconButton({ icon, onPress, accessibilityLabel, active, disabled, label, size = 44 }: IconButtonProps) {
+/** Memoized: on the camera screen these sit above a 10Hz elapsed
+ *  timer; with stable onPress props they bail out of those ticks
+ *  instead of rebuilding their BlurView subtree. */
+export const IconButton = memo(function IconButton({ icon, onPress, accessibilityLabel, active, disabled, label, size = 44 }: IconButtonProps) {
+  // Small target, deeper press than primary buttons: scale 0.94, opacity 0.7.
+  const press = usePressFeedback({
+    pressedScale: 0.94,
+    disabled: !!disabled,
+    restOpacity: disabled ? 0.35 : 1,
+  });
   return (
-    <Pressable
+    <AnimatedPressable
       accessibilityLabel={accessibilityLabel}
       accessibilityRole="button"
       accessibilityState={{ disabled: !!disabled, selected: !!active }}
       disabled={disabled}
       onPress={onPress}
-      style={({ pressed }) => [styles.wrap, disabled && styles.disabled, pressed && styles.pressed]}>
+      onPressIn={press.onPressIn}
+      onPressOut={press.onPressOut}
+      style={[styles.wrap, press.style]}>
       <BlurView
         intensity={45}
         tint="dark"
@@ -38,36 +55,29 @@ export function IconButton({ icon, onPress, accessibilityLabel, active, disabled
           { width: size, height: size, borderRadius: size / 2 },
           active && styles.circleActive,
         ]}>
-        <Ionicons name={icon} size={size * 0.48} color={active ? '#14141F' : '#FFFFFF'} />
+        <Ionicons name={icon} size={size * 0.48} color={active ? colors.onAccent : "#FFFFFF"} />
       </BlurView>
       {label ? <Text style={styles.label}>{label}</Text> : null}
-    </Pressable>
+    </AnimatedPressable>
   );
-}
+});
 
 const styles = StyleSheet.create({
   wrap: {
     alignItems: 'center',
     gap: 4,
   },
-  pressed: {
-    opacity: 0.7,
-    transform: [{ scale: 0.94 }],
-  },
-  disabled: {
-    opacity: 0.35,
-  },
   circle: {
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.materialBorder,
     backgroundColor: colors.material,
   },
   circleActive: {
-    backgroundColor: 'rgba(255,255,255,0.92)',
-    borderColor: 'rgba(255,255,255,0.95)',
+    backgroundColor: colors.accent,
+    borderColor: colors.accent,
   },
   label: {
     color: colors.label,

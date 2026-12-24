@@ -1,6 +1,8 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { Image } from 'expo-image';
 import { StyleSheet, View } from 'react-native';
+
+import { safeAreaMetrics } from '../lib/framing';
 
 // The logo lockup (assets/logo-lockup.png, 363×175).
 const LOCKUP = require('../../assets/logo-lockup.png');
@@ -17,13 +19,16 @@ const LOCKUP = require('../../assets/logo-lockup.png');
  * same size/opacity/flip spec — this overlay is its visual stand-in
  * so what you preview is what you export.
  */
-export function WatermarkOverlay({
+export const WatermarkOverlay = memo(function WatermarkOverlay({
   enabled,
   width,
+  height,
 }: {
   enabled: boolean;
   /** Width of the preview frame the overlay sits in. */
   width: number;
+  /** Height of the preview frame; portrait assumed when omitted. */
+  height?: number;
 }) {
   const [topLeft, setTopLeft] = useState(true);
   useEffect(() => {
@@ -32,8 +37,15 @@ export function WatermarkOverlay({
     return () => clearInterval(t);
   }, [enabled]);
   if (!enabled) return null;
-  const w = width * 0.27;
-  const m = width * 0.045;
+  // Safe area: 27% / 4.5% of the SHORT side — portrait is the
+  // historical width-based size exactly; landscape keeps the
+  // 1080p lockup. The native burn-in reads the same metrics.
+  const safe = safeAreaMetrics({
+    width,
+    height: height && height > 0 ? height : width * (16 / 9),
+  });
+  const w = safe.watermarkWidth;
+  const m = safe.watermarkMargin;
   return (
     <View
       pointerEvents="none"
@@ -45,7 +57,7 @@ export function WatermarkOverlay({
       />
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   box: { position: 'absolute' },

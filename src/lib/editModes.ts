@@ -62,7 +62,9 @@ export const RHYTHM_MODES: RhythmMode[] = [
     name: 'Fast–Slow–Fast',
     description: 'Quick cuts, one long slow stretch, quick cuts again.',
     needsTarget: false,
-    needsTwoTakes: true,
+    // The slow middle stretch is visible with one take too — only
+    // Fast Cuts (pure take alternation) needs 2+ takes.
+    needsTwoTakes: false,
   },
   {
     id: 'repeat',
@@ -85,11 +87,23 @@ export const REPEAT_MODE = { sliceSeconds: 1, repeatCount: 3 } as const;
 /** Stutter: 0.3 s slice, 2 extra plays (3 total). */
 export const STUTTER_MODE = { sliceSeconds: 0.3, repeatCount: 2 } as const;
 
-/** Target piece length for Fast Cuts, seconds of timeline. */
-export const FAST_CUT_PIECE_SECONDS = 0.75;
-/** A tail shorter than this merges into the previous piece instead
- *  of becoming a sliver cut (design system §3.5 UI floor, ~0.33 s). */
-const MIN_FAST_CUT_TAIL_FRAMES = 10;
+/**
+ * Ceiling piece length for Fast Cuts, seconds of timeline — the
+ * 0.5 s low end of the docs/EDIT-MODES.md §3 range, below the
+ * shuffle's own fast pace (1 s minimum shot,
+ * SHUFFLE_FREQUENCY_LENGTHS). The effective target adapts down
+ * from here (see fastCutPartials): at the old fixed 0.75 s piece
+ * with a tail-merge floor, a segment needed ≥33f to split at all,
+ * so Fast Cuts on a fast (30f) or rapid (15f) shuffle produced
+ * zero new cuts — an identical EDL, no visible change (Jaizon,
+ * 2026-12-24: "fast/rhythm modes don't work for video cuts";
+ * docs/audits/fast-modes-diagnosis.md).
+ */
+export const FAST_CUT_PIECE_SECONDS = 0.5;
+/** Floor for the adaptive piece target (~0.27 s): rapid-pace 15f
+ *  segments still subdivide (into ~8f pieces), shorter slivers
+ *  are left alone. */
+const MIN_FAST_CUT_PIECE_FRAMES = 8;
 
 export interface RepeatOptions {
   /** Length of the looped slice, in seconds of SOURCE footage. */
@@ -109,6 +123,7 @@ type Partial = {
   durationFrames: number;
   speed?: number;
   fixedSource?: boolean;
+  personTransform?: EdlSegment['personTransform'];
 };
 
 function partialOf(s: EdlSegment): Partial {
@@ -119,7 +134,36 @@ function partialOf(s: EdlSegment): Partial {
     durationFrames: s.durationFrames,
     ...(s.speed !== undefined ? { speed: s.speed } : {}),
     ...(s.fixedSource ? { fixedSource: true } : {}),
+    // Person placement is a property of the clip, not the
+    // boundary — modes re-cut timing, they never unframe a cut.
+    ...(s.personTransform ? { personTransform: s.personTransform } : {}),
   };
+}
+
+/**
+ * Make every partial's id unique within the rebuilt cut, suffixing
+ * later collisions `-2`, `-3`, … (first occurrence keeps its id, so
+ * selection/undo targeting the opening piece still lands). Split
+ * ids are derived from the parent id (`-s1`, `-s2`, …), which
+ * collides whenever a mode splits an already-split segment —
+ * Fast–Slow–Fast splitting at the thirds and then fast-cutting the
+ * first piece re-minted the middle piece's id, and re-applying any
+ * mode did the same. Duplicate ids break selection, trim and
+ * take-swap (all find-by-id) and React keys on the timeline.
+ */
+function uniqueIds(partials: Partial[]): Partial[] {
+  const seen = new Set<string>();
+  return partials.map((p) => {
+    if (!seen.has(p.id)) {
+      seen.add(p.id);
+      return p;
+    }
+    let n = 2;
+    while (seen.has(`${p.id}-${n}`)) n += 1;
+    const id = `${p.id}-${n}`;
+    seen.add(id);
+    return { ...p, id };
+  });
 }
 
 /**
@@ -204,12 +248,27 @@ export function clipEdlToFrames(edl: Edl, maxFrames: number): Edl {
 
 /**
  * The Fast Cuts treatment, shared by applyFastCuts and the outer
- * thirds of applyFastSlowFast: split each segment into ~0.75 s
- * pieces and hand them round-robin to the takes in recording order,
- * continuing `startCounter` so the cycle runs across the whole cut.
- * A piece that keeps its take keeps its pinned source; a piece
- * handed to a different take re-anchors to that take's performance
- * at its timeline position.
+ * thirds of applyFastSlowFast: split each segment into even
+ * ≤0.5 s pieces and hand them round-robin to the takes in
+ * recording order, continuing `startCounter` so the cycle runs
+ * across the whole cut. A piece that keeps its take keeps its
+ * pinned source; a piece handed to a different take re-anchors to
+ * that take's performance at its timeline position.
+ *
+ * The split is EVEN — `ceil(timeline / piece)` pieces of near-equal
+ * length — never fixed-size pieces plus a tail. Fixed pieces with
+ * a tail-merge floor meant any segment up to piece+floor long
+ * (1 s at the old 0.75 s target: exactly the shuffle's fast pace)
+ * got no cut point at all, so the mode silently did nothing to
+ * the cuts. Even splitting guarantees: a segment longer than the
+ * piece target always gains cuts, no piece exceeds the target,
+ * and there is no sliver/overshoot tail piece.
+ *
+ * The piece target ADAPTS to the cut being re-cut: half the median
+ * segment length, capped at FAST_CUT_PIECE_SECONDS and floored at
+ * MIN_FAST_CUT_PIECE_FRAMES. A rapid-pace cut (15f segments) thus
+ * subdivides into ~8f pieces instead of no-oping, while a
+ * chill/normal cut gets the full 0.5 s pieces.
  */
 function fastCutPartials(
   segments: EdlSegment[],
@@ -217,18 +276,21 @@ function fastCutPartials(
   startCounter: number,
   fps: number,
 ): { partials: Partial[]; counter: number } {
-  const pieceFrames = Math.max(1, Math.round(FAST_CUT_PIECE_SECONDS * fps));
+  const lengths = segments.map(segmentTimelineDurationFrames).sort((a, b) => a - b);
+  const median = lengths.length > 0 ? lengths[Math.floor(lengths.length / 2)] : 0;
+  const pieceFrames = Math.max(
+    MIN_FAST_CUT_PIECE_FRAMES,
+    Math.min(Math.round(FAST_CUT_PIECE_SECONDS * fps), Math.floor(median / 2)),
+  );
   let counter = startCounter;
   const partials: Partial[] = [];
   for (const segment of segments) {
     const segStart = segment.timelineStartFrame;
-    const segEnd = segStart + segmentTimelineDurationFrames(segment);
+    const segTimeline = segmentTimelineDurationFrames(segment);
+    const count = Math.max(1, Math.ceil(segTimeline / pieceFrames));
     const points: number[] = [];
-    let p = segStart + pieceFrames;
-    while (p < segEnd) {
-      if (segEnd - p < MIN_FAST_CUT_TAIL_FRAMES) break;
-      points.push(p);
-      p += pieceFrames;
+    for (let i = 1; i < count; i += 1) {
+      points.push(segStart + Math.round((i * segTimeline) / count));
     }
     for (const piece of splitSegmentAt(segment, points)) {
       const takeId = takeIds[counter % takeIds.length];
@@ -247,19 +309,20 @@ function fastCutPartials(
 }
 
 /**
- * FAST CUTS — split the timeline into ~0.75 s pieces, alternating
- * takes. The round-robin starts at the first segment's take so the
- * opening shot doesn't change, then cycles through the take list in
- * recording order; with 2+ takes consecutive pieces always differ.
- * Pieces keep their source positions (no re-timing) and their speed,
- * so the total timeline length is unchanged. Returns null when there
- * is nothing to alternate between (fewer than 2 takes) or no cut.
+ * FAST CUTS — split the timeline into even ≤0.5 s pieces,
+ * alternating takes. The round-robin starts at the first segment's
+ * take so the opening shot doesn't change, then cycles through the
+ * take list in recording order; with 2+ takes consecutive pieces
+ * always differ. Pieces keep their source positions (no re-timing)
+ * and their speed, so the total timeline length is unchanged.
+ * Returns null when there is nothing to alternate between (fewer
+ * than 2 takes) or no cut.
  */
 export function applyFastCuts(edl: Edl, takeIds: string[]): Edl | null {
   if (edl.segments.length === 0 || takeIds.length < 2) return null;
   const startCounter = Math.max(0, takeIds.indexOf(edl.segments[0].takeId));
   const { partials } = fastCutPartials(edl.segments, takeIds, startCounter, edl.fps);
-  return layoutSegments(partials, edl);
+  return layoutSegments(uniqueIds(partials), edl);
 }
 
 /**
@@ -267,14 +330,23 @@ export function applyFastCuts(edl: Edl, takeIds: string[]): Edl | null {
  * 0.5x stretch, final third fast cuts again. The speed change itself
  * is the transition. The middle third is the segment(s) covering it,
  * each set to 0.5x — they play consecutively as one slow stretch
- * (segments of different takes can't merge into one). Slowing
- * stretches the timeline, so the cut is re-clipped to the region
- * length afterwards; the final third may shrink or vanish when the
- * slow stretch eats the budget. Returns null when there is nothing
- * to alternate between (fewer than 2 takes) or no cut.
+ * (segments of different takes can't merge into one).
+ *
+ * Slowing stretches the timeline past the region, so the MIDDLE
+ * stretch gives the time back: its source is trimmed from its end
+ * until first + middle + last fits the region exactly. (The old
+ * behaviour re-clipped the whole cut to the region, which on a
+ * normal full-region cut deleted the entire final third — the
+ * mode never got to its second "fast".) The final third keeps its
+ * source positions, so it still lands on its song position; only
+ * the slow stretch shows less of its footage, slower. With no
+ * region known (regionFrames ≤ 0) nothing is trimmed. Works with a
+ * single take — the slow stretch is the visible effect; the outer
+ * thirds still split (and alternate when 2+ takes exist). Returns
+ * null only when there is no cut or no takes at all.
  */
 export function applyFastSlowFast(edl: Edl, takeIds: string[], regionFrames: number): Edl | null {
-  if (edl.segments.length === 0 || takeIds.length < 2) return null;
+  if (edl.segments.length === 0 || takeIds.length === 0) return null;
   const total = edl.totalFrames;
   const third = Math.floor(total / 3);
   const split = layoutSegments(
@@ -290,13 +362,33 @@ export function applyFastSlowFast(edl: Edl, takeIds: string[], regionFrames: num
   // consume the cycle).
   const firstCut = fastCutPartials(first, takeIds, startCounter, edl.fps);
   const lastCut = fastCutPartials(last, takeIds, firstCut.counter, edl.fps);
-  const partials: Partial[] = [
-    ...firstCut.partials,
-    // Middle third — the slow stretch, each segment at 0.5x.
-    ...middle.map((s) => ({ ...partialOf(s), speed: 0.5 })),
-    ...lastCut.partials,
-  ];
-  return clipEdlToFrames(layoutSegments(partials, edl), regionFrames);
+  // Middle third — the slow stretch, each segment at 0.5x, trimmed
+  // from the end so the whole cut fits the region (see header).
+  const timelineOf = (partials: Partial[]) =>
+    partials.reduce(
+      (sum, p) => sum + segmentTimelineDurationFrames({ ...p, timelineStartFrame: 0 }),
+      0,
+    );
+  let middlePartials: Partial[] = middle.map((s) => ({ ...partialOf(s), speed: 0.5 }));
+  if (regionFrames > 0) {
+    const outerTimeline = timelineOf(firstCut.partials) + timelineOf(lastCut.partials);
+    const middleBudget = regionFrames - outerTimeline;
+    if (middleBudget >= 1 && timelineOf(middlePartials) > middleBudget) {
+      // Source frames the slow stretch may show: budget × speed,
+      // taken from the front of the stretch in order.
+      let sourceLeft = Math.max(1, Math.floor(middleBudget * 0.5));
+      const trimmed: Partial[] = [];
+      for (const p of middlePartials) {
+        if (sourceLeft <= 0) break;
+        const durationFrames = Math.min(p.durationFrames, sourceLeft);
+        trimmed.push({ ...p, durationFrames });
+        sourceLeft -= durationFrames;
+      }
+      middlePartials = trimmed;
+    }
+  }
+  const partials: Partial[] = [...firstCut.partials, ...middlePartials, ...lastCut.partials];
+  return clipEdlToFrames(layoutSegments(uniqueIds(partials), edl), regionFrames);
 }
 
 /**
@@ -341,5 +433,37 @@ export function applyRepeat(edl: Edl, segmentId: string, regionFrames: number, o
     });
   }
   for (let i = index + 1; i < edl.segments.length; i += 1) partials.push(partialOf(edl.segments[i]));
-  return clipEdlToFrames(layoutSegments(partials, edl), regionFrames);
+  return clipEdlToFrames(layoutSegments(uniqueIds(partials), edl), regionFrames);
+}
+
+/**
+ * How many timeline frames `applyRepeat` will clip off the end of
+ * the cut to fit the region (0 = nothing clipped, or no region
+ * known). Looping ADDS `repeatCount × slice` of timeline; on a
+ * full-region cut that time comes off the end — followers first,
+ * then the remainder, and on the final segment even later plays.
+ * That trade is inherent (the song region is fixed), but it must
+ * never be silent: the editor surfaces this as a notice instead
+ * of letting the ending vanish unexplained
+ * (docs/audits/fast-modes-diagnosis.md, root cause 3).
+ */
+export function repeatClippedFrames(
+  edl: Edl,
+  segmentId: string,
+  regionFrames: number,
+  options: RepeatOptions,
+): number {
+  if (regionFrames <= 0) return 0;
+  const segment = edl.segments.find((s) => s.id === segmentId);
+  if (!segment) return 0;
+  const sliceFrames = Math.min(
+    segment.durationFrames,
+    Math.max(1, Math.round(options.sliceSeconds * edl.fps)),
+  );
+  const sliceTimeline = segmentTimelineDurationFrames({
+    ...segment,
+    durationFrames: sliceFrames,
+  });
+  const unclippedTotal = edl.totalFrames + options.repeatCount * sliceTimeline;
+  return Math.max(0, unclippedTotal - regionFrames);
 }

@@ -1,11 +1,13 @@
-import { Ionicons } from '@expo/vector-icons';
-import { setAudioModeAsync, useAudioPlayer, useAudioPlayerStatus } from 'expo-audio';
+import Ionicons from '@expo/vector-icons/Ionicons';
+import { LinearGradient } from 'expo-linear-gradient';
+import { setAudioModeAsync, useAudioPlayer } from 'expo-audio';
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import { CameraView, useCameraPermissions, useMicrophonePermissions } from 'expo-camera';
 import * as Brightness from 'expo-brightness';
 import { router, useFocusEffect } from 'expo-router';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
+  AccessibilityInfo,
   Alert,
   AppState,
   Pressable,
@@ -15,10 +17,19 @@ import {
   View,
 } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import Animated, {
+  FadeInLeft,
+  Keyframe,
+  LinearTransition,
+  ReduceMotion,
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+} from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { IconButton } from '../../components/IconButton';
 import { RecordButton } from '../../components/RecordButton';
+import { CountInRing } from '../../components/ui/musicMotion';
 import { DEFAULT_BPM, effectiveRegion, rmsOfFrames, SectionEnergyAccumulator } from '../../lib/analysis';
 import { TrackSheet } from '../../components/TrackSheet';
 import { Image } from 'expo-image';
@@ -51,16 +62,42 @@ import {
 import { getCachedThumbnail, loadThumbnails } from '../../lib/thumbnails';
 import type { Take } from '../../types';
 import { measureTakeDurationSeconds, persistTake, pickAudioTrack } from '../../lib/media';
+import { measuredSyncPatch } from '../../lib/takeSync';
+import {
+  hapticError,
+  hapticImpact,
+  hapticRecordStart,
+  hapticRecordStop,
+  hapticSelection,
+  hapticSuccess,
+  hapticWarning,
+  setRecordingActive,
+} from '../../lib/haptics';
 import { importPickedVideo, pickVideoFromFiles, pickVideoFromLibrary } from '../../lib/importVideo';
 import { useStudio } from '../../store/StudioContext';
+import { TickStore, useTickValue } from '../../lib/tickStore';
 import { colors, formatTime, radius, spacing, type as typeScale } from '../../theme';
 
+// Labels are the ACTUAL factor the native camera applies:
+// factor = 1 + zoom × 5, clamped to the device maximum
+// (MvmtCompositorModule.applyDeviceSettingsLocked; contract in
+// modules/mvmt-compositor/src/index.ts). 0.12 → 1.6×, 0.28 → 2.4×,
+// 0.55 → 3.75× ≈ 3.8×. Do not round these up to 2×/3×/5× — the
+// framing the user picks must be the framing they get (critic P1-1).
 const ZOOM_PRESETS = [
   { label: '1×', value: 0 },
-  { label: '2×', value: 0.12 },
-  { label: '3×', value: 0.28 },
-  { label: '5×', value: 0.55 },
+  { label: '1.6×', value: 0.12 },
+  { label: '2.4×', value: 0.28 },
+  { label: '3.8×', value: 0.55 },
 ];
+/** Hoisted static lists/colors (perf audit 2026-12-24): this screen
+ *  re-renders at 10Hz while recording (elapsed) — inline arrays here
+ *  were rebuilt on every tick. */
+const TOP_SCRIM_COLORS = ['rgba(0,0,0,0.45)', 'transparent'] as const;
+const BOTTOM_SCRIM_COLORS = ['transparent', 'rgba(0,0,0,0.72)'] as const;
+const SYNC_NUDGE_DELTAS = [-5, -1, 1, 5] as const;
+const TIMER_OPTIONS = [0, 3, 5, 10] as const;
+const COUNT_IN_OPTIONS = [0, 4, 8] as const;
 
 /**
  * What the native capture module hands back when a take stops — the
@@ -84,9 +121,10 @@ const SYNC_MEASUREMENT_SANITY_SECONDS = 2;
  * Camera screen — Stage 1 (Record) of the guided flow. The app opens
  * here, full-screen, like Snapchat.
  *
- * Minimal by design (HIG): only flip / torch / track / the Settings gear
- * sit on the camera itself. ALL the little options live in Settings
- * (gear). Forward movement follows the flow — Record → Takes → Shuffle
+ * Minimal by design (HIG): only flip / torch / track sit on the camera
+ * itself, as bare glyphs. ALL the little options live in Settings
+ * (its tab / the home gear — no duplicate gear here). Forward movement
+ * follows the flow — Record → Takes → Shuffle
  * → Export — and the later stages are locked until you've recorded:
  * tapping Takes or Shuffle with zero takes shows "Record a take first"
  * instead of navigating. There is deliberately no Export action here.
@@ -184,6 +222,218 @@ function railSampleSeconds(take: Take): number {
   return take.durationSeconds ? Math.max(0.1, take.durationSeconds * 0.4) : 0.5;
 }
 
+/**
+ * Motion-1 (2026-12-24) — calm, UI-thread motion for this screen.
+ * Everything below is presentational only: no capture, sync, or
+ * navigation logic reads any of it.
+ *
+ * Live Reduce Motion state via AccessibilityInfo: flipping the system
+ * setting mid-session turns the pops/springs off (and back on)
+ * without a relaunch. The layout-animation builders additionally
+ * carry ReduceMotion.System as a belt-and-braces gate.
+ */
+function useReduceMotion(): boolean {
+  const [reduced, setReduced] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    void AccessibilityInfo.isReduceMotionEnabled().then((enabled) => {
+      if (alive) setReduced(enabled);
+    });
+    const sub = AccessibilityInfo.addEventListener('reduceMotionChanged', setReduced);
+    return () => {
+      alive = false;
+      sub.remove();
+    };
+  }, []);
+  return reduced;
+}
+
+/** Pressable that accepts Reanimated entering/exiting/layout props. */
+const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
+
+/**
+ * Rail tile arrival: slides in from the left edge with a soft spring
+ * (ζ≈0.8 — settles, barely overshoots). Runs for a newly landed take
+ * while the rail is open, and as the rail's opening gesture for the
+ * tiles already there.
+ */
+const railTileEntering = () =>
+  FadeInLeft.springify().damping(22).stiffness(240).mass(0.8).reduceMotion(ReduceMotion.System);
+
+/**
+ * Rail tile removal (delete): shrinks to 0.8 and fades over 200ms
+ * while siblings close the gap on the layout spring below — the
+ * delete itself is immediate, only the visual departure animates.
+ */
+const railTileExiting = () =>
+  new Keyframe({
+    0: { opacity: 1, transform: [{ scale: 1 }] },
+    100: { opacity: 0, transform: [{ scale: 0.8 }] },
+  })
+    .duration(200)
+    .reduceMotion(ReduceMotion.System);
+
+/** Gap-close / reshuffle spring shared by every rail cell. */
+const railCellLayout = () =>
+  LinearTransition.springify().damping(24).stiffness(260).mass(0.8).reduceMotion(ReduceMotion.System);
+
+/**
+ * Last-take thumbnail landing (bottom-left, rail collapsed): the new
+ * take's frame pops into its slot — scale 0.8→1 with a small rise —
+ * so a saved take visibly arrives somewhere even with the rail shut.
+ * Keyed by take id at the call site, so it runs once per new take.
+ */
+const lastTakeEntering = () =>
+  new Keyframe({
+    0: { opacity: 0, transform: [{ scale: 0.8 }, { translateY: 6 }] },
+    100: { opacity: 1, transform: [{ scale: 1 }, { translateY: 0 }] },
+  })
+    .duration(300)
+    .reduceMotion(ReduceMotion.System);
+
+/**
+ * Countdown / count-in number with a scale-pop: each new value
+ * (remounted via key at the call site) starts at 1.18 scale, faded,
+ * and settles to 1 on a soft spring — a heartbeat, not a bounce.
+ * Reduce Motion: rendered static.
+ */
+function CountdownPop({
+  value,
+  textStyle,
+  reducedMotion,
+}: {
+  value: number;
+  textStyle: React.ComponentProps<typeof Text>['style'];
+  reducedMotion: boolean;
+}) {
+  const settle = useSharedValue(reducedMotion ? 1 : 0);
+  useEffect(() => {
+    if (!reducedMotion) {
+      settle.value = withSpring(1, { damping: 17, stiffness: 260, mass: 0.8 });
+    }
+  }, [reducedMotion, settle]);
+  const style = useAnimatedStyle(() => ({
+    opacity: settle.value,
+    transform: [{ scale: 1.18 - 0.18 * settle.value }],
+  }));
+  return (
+    <Animated.View style={style} pointerEvents="none">
+      <Text style={textStyle}>{value}</Text>
+    </Animated.View>
+  );
+}
+
+/**
+ * Top-bar control: a BARE glyph on the camera — no blur disc, and no
+ * solid teal disc when active (QA-B3). White at rest, teal glyph only
+ * when active; the 44pt hit area stays, the chrome doesn't. A soft
+ * shadow keeps the glyph legible over bright footage.
+ */
+/** Memoized: with stable onPress props these bail out of the
+ *  10Hz elapsed ticks while recording. */
+const TopGlyphButton = memo(function TopGlyphButton({
+  icon,
+  accessibilityLabel,
+  active,
+  disabled,
+  onPress,
+}: {
+  icon: React.ComponentProps<typeof Ionicons>['name'];
+  accessibilityLabel: string;
+  active?: boolean;
+  disabled?: boolean;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      style={({ pressed }) => [
+        styles.topGlyphButton,
+        disabled && styles.topGlyphDisabled,
+        pressed && !disabled && styles.topGlyphPressed,
+      ]}
+      onPress={onPress}
+      disabled={disabled}
+      accessibilityRole="button"
+      accessibilityState={{ disabled: !!disabled, selected: !!active }}
+      accessibilityLabel={accessibilityLabel}>
+      <Ionicons
+        name={icon}
+        size={26}
+        color={active ? colors.accent : '#FFFFFF'}
+        style={styles.topGlyph}
+      />
+    </Pressable>
+  );
+});
+
+
+/**
+ * Recording leaves (perf audit 2026-12-24, P0): elapsed ticks at
+ * 10Hz for the whole take and the metronome dot at 2Hz. As screen
+ * state they re-rendered the entire camera screen (overlay, takes
+ * rail, pills, sheets) on every tick — exactly when the JS thread
+ * should be quietest. Now both live in TickStores and only these
+ * leaves subscribe. The deadline/stop logic in the parent is
+ * untouched: it already ran on refs + wall clock, and the interval
+ * still fires at 100ms — it just publishes to the store instead of
+ * setState. Display only; capture/sync timing is unchanged.
+ */
+function BeatDot({ beatStore }: { beatStore: TickStore<boolean> }) {
+  const beatFlash = useTickValue(beatStore);
+  return <View style={[styles.beatDot, beatFlash && styles.beatDotOn]} />;
+}
+
+function RecordingPill({
+  elapsedStore,
+  beatStore,
+  metronome,
+  regionLengthSeconds,
+  top,
+}: {
+  elapsedStore: TickStore<number>;
+  beatStore: TickStore<boolean>;
+  metronome: boolean;
+  regionLengthSeconds: number | null;
+  top: number;
+}) {
+  // The readout shows whole seconds (formatTime floors), so
+  // subscribe to the floored second: 1 render/sec, not 10.
+  const getSecond = useCallback(() => Math.floor(elapsedStore.get()), [elapsedStore]);
+  const elapsedSecond = useSyncExternalStore(elapsedStore.subscribe, getSecond, getSecond);
+  return (
+    <View style={[styles.recordingPill, { top }]} pointerEvents="none">
+      <View style={styles.recordingDot} />
+      <Text style={styles.recordingText}>
+        {formatTime(elapsedSecond)}
+        {regionLengthSeconds !== null ? ` / ${formatTime(regionLengthSeconds)}` : ''}
+      </Text>
+      {metronome ? <BeatDot beatStore={beatStore} /> : null}
+    </View>
+  );
+}
+
+/** Record button + progress ring: the ring interpolates between
+ *  10Hz samples on the UI thread (RecordButton), so this leaf is
+ *  the only thing that re-renders per elapsed tick. */
+function LiveRecordButton({
+  elapsedStore,
+  recording,
+  regionLengthSeconds,
+  onPress,
+}: {
+  elapsedStore: TickStore<number>;
+  recording: boolean;
+  regionLengthSeconds: number | null;
+  onPress: () => void;
+}) {
+  const elapsed = useTickValue(elapsedStore);
+  const progress =
+    recording && regionLengthSeconds !== null && regionLengthSeconds > 0
+      ? elapsed / regionLengthSeconds
+      : null;
+  return <RecordButton recording={recording} onPress={onPress} progress={progress} />;
+}
+
 export default function CameraScreen() {
   const insets = useSafeAreaInsets();
   const studio = useStudio();
@@ -214,9 +464,10 @@ export default function CameraScreen() {
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
   const [micPermission, requestMicPermission] = useMicrophonePermissions();
 
+  const reducedMotion = useReduceMotion();
   const [countingDown, setCountingDown] = useState<number | null>(null);
   const [countIn, setCountIn] = useState<number | null>(null);
-  const [beatFlash, setBeatFlash] = useState(false);
+  const [beatStore] = useState(() => new TickStore(false));
   const [recording, setRecording] = useState(false);
 
   /**
@@ -235,7 +486,7 @@ export default function CameraScreen() {
       .then((v) => {
         if (!alive) return;
         savedBrightnessRef.current = v;
-        void Brightness.setBrightnessAsync(1);
+        void Brightness.setBrightnessAsync(1).catch(() => undefined);
       })
       .catch(() => undefined);
     return () => {
@@ -245,7 +496,10 @@ export default function CameraScreen() {
       if (prev !== null) void Brightness.setBrightnessAsync(prev).catch(() => undefined);
     };
   }, [frontFlashActive]);
-  const [elapsed, setElapsed] = useState(0);
+  // Elapsed: tick store, not state (see RecordingPill). The alias
+  // keeps the recording interval's call site unchanged.
+  const [elapsedStore] = useState(() => new TickStore(0));
+  const setElapsed = elapsedStore.set;
   const [trackOpen, setTrackOpen] = useState(false);
   const [zoomOpen, setZoomOpen] = useState(false);
   const [timersOpen, setTimersOpen] = useState(false);
@@ -305,6 +559,24 @@ export default function CameraScreen() {
   const elapsedTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const energyAccRef = useRef<SectionEnergyAccumulator | null>(null);
   const zoomAtPinchStartRef = useRef(0);
+  // Latest zoom for the memoized pinch gesture below: the gesture
+  // object is created once, so onBegin reads the current zoom from
+  // this ref (updated in an effect) instead of a render closure.
+  const zoomRef = useRef(zoom);
+  useEffect(() => {
+    zoomRef.current = zoom;
+  }, [zoom]);
+
+  // Stable top-bar / sheet callbacks (perf audit 2026-12-24): inline
+  // arrows defeated TopGlyphButton/TrackSheet memoization on every
+  // 10Hz elapsed tick.
+  const openTrackSheet = useCallback(() => setTrackOpen(true), []);
+  const closeTrackSheet = useCallback(() => setTrackOpen(false), []);
+  const toggleTorch = useCallback(() => { hapticSelection(); setTorch((v) => !v); }, [setTorch]);
+  const flipCamera = useCallback(() => {
+    hapticSelection();
+    setFacing((f) => (f === 'back' ? 'front' : 'back'));
+  }, [setFacing]);
 
   // NATIVE CAPTURE availability: when the compositor module's
   // capture engine is linked, it owns the preview AND the recording
@@ -320,7 +592,7 @@ export default function CameraScreen() {
   // expo-camera path and in Expo Go.
   useEffect(() => {
     if (!isFocused || !useNativeCapture) return;
-    void prepareSong(track?.uri ?? null);
+    void prepareSong(track?.uri ?? null).catch(() => undefined);
   }, [isFocused, track?.uri, useNativeCapture]);
 
   // Capture quality (Settings): keep the module's session
@@ -328,7 +600,7 @@ export default function CameraScreen() {
   // prepareSong — a no-op in Expo Go / on the expo-camera path.
   useEffect(() => {
     if (!isFocused || !useNativeCapture) return;
-    void setCaptureQuality(captureQuality);
+    void setCaptureQuality(captureQuality).catch(() => undefined);
   }, [isFocused, captureQuality, useNativeCapture]);
 
   // Capture enhancements (Settings): stabilization (auto) and the
@@ -336,11 +608,11 @@ export default function CameraScreen() {
   // same best-effort pattern as the quality above.
   useEffect(() => {
     if (!isFocused || !useNativeCapture) return;
-    void setCaptureStabilization(stabilization);
+    void setCaptureStabilization(stabilization).catch(() => undefined);
   }, [isFocused, stabilization, useNativeCapture]);
   useEffect(() => {
     if (!isFocused || !useNativeCapture) return;
-    void setCaptureExposureLock(lockExposureWhileRecording);
+    void setCaptureExposureLock(lockExposureWhileRecording).catch(() => undefined);
   }, [isFocused, lockExposureWhileRecording, useNativeCapture]);
 
   // Keep the screen awake through the whole capture flow (Jaizon:
@@ -348,14 +620,15 @@ export default function CameraScreen() {
   // the take. Released the moment neither is active, and on unmount.
   useEffect(() => {
     if (recording || countingDown !== null) {
-      void activateKeepAwakeAsync('mvmt-record');
+      void activateKeepAwakeAsync('mvmt-record').catch(() => undefined);
     } else {
-      void deactivateKeepAwake('mvmt-record');
+      void deactivateKeepAwake('mvmt-record').catch(() => undefined);
     }
   }, [recording, countingDown]);
   useEffect(
     () => () => {
-      void deactivateKeepAwake('mvmt-record');
+      setRecordingActive(false);
+      void deactivateKeepAwake('mvmt-record').catch(() => undefined);
     },
     [],
   );
@@ -384,7 +657,20 @@ export default function CameraScreen() {
   // is mounted; on unmount the players release and normal
   // deactivation resumes. Do NOT remove this option.
   const player = useAudioPlayer(track?.uri ?? null, { keepAudioSessionActive: true });
-  const playerStatus = useAudioPlayerStatus(player);
+  // Duration ONLY (perf audit P0): useAudioPlayerStatus re-rendered
+  // this screen on every status update (currentTime included)
+  // while the song plays, though nothing here reads position.
+  // A listener that publishes only duration changes keeps the
+  // exact same values with none of the tick renders.
+  const [playerDuration, setPlayerDuration] = useState(0);
+  useEffect(() => {
+    const apply = (duration: number) => {
+      if (duration > 0) setPlayerDuration((current) => (current === duration ? current : duration));
+    };
+    apply(player.currentStatus.duration);
+    const sub = player.addListener('playbackStatusUpdate', (status) => apply(status.duration));
+    return () => sub.remove();
+  }, [player]);
 
   // Timer/count-in sounds (Jaizon asked for audible cues): a short beep
   // for each camera-timer second, a click for each count-in beat, and a
@@ -499,18 +785,15 @@ export default function CameraScreen() {
         // keep the player-sample estimate.
         return;
       }
-      if (result.status !== 'measured' || result.songPositionAtFirstFrameSeconds === null) return;
+      // The apply policy (precedence, confident-only, never touches the
+      // manual syncAdjustFrames) is pure and tested: src/lib/takeSync.ts.
+      // The stored offset is relative to the region start (positive =
+      // capture started late), on the acoustic timeline (see above).
+      const patch = measuredSyncPatch(candidate, result);
+      if (!patch) return;
       // Gone meanwhile (deleted, or the user switched projects)?
       if (!liveTakesRef.current.some((t) => t.id === candidate.id)) return;
-      studio.updateTake(candidate.id, {
-        // The correlated position is absolute in the track; the stored
-        // offset is relative to the take's region start — the same
-        // definition the player-sample path stores (positive = capture
-        // started late), on the acoustic timeline (see above).
-        syncOffsetSeconds: result.songPositionAtFirstFrameSeconds - candidate.trackOffsetSeconds,
-        syncSource: 'fileCorrelation',
-        ...(result.confidence !== null ? { syncConfidence: result.confidence } : {}),
-      });
+      studio.updateTake(candidate.id, patch);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [audioOffsetMs, track],
@@ -565,16 +848,11 @@ export default function CameraScreen() {
       } catch {
         return 'deferred';
       }
-      if (result.status !== 'measured' || result.songPositionAtFirstFrameSeconds === null) {
-        return 'unmeasured';
-      }
+      const patch = measuredSyncPatch(candidate, result);
+      if (!patch) return 'unmeasured';
       // Gone meanwhile (deleted mid-measurement)? Nothing to patch.
       if (!liveTakesRef.current.some((t) => t.id === candidate.id)) return 'unmeasured';
-      studio.updateTake(candidate.id, {
-        syncOffsetSeconds: result.songPositionAtFirstFrameSeconds - candidate.trackOffsetSeconds,
-        syncSource: 'fileCorrelation',
-        ...(result.confidence !== null ? { syncConfidence: result.confidence } : {}),
-      });
+      studio.updateTake(candidate.id, patch);
       return 'measured';
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -647,9 +925,9 @@ export default function CameraScreen() {
 
   // Learn the track duration once the player loads it.
   useEffect(() => {
-    if (playerStatus.duration > 0) studio.setTrackDuration(playerStatus.duration);
+    if (playerDuration > 0) studio.setTrackDuration(playerDuration);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [playerStatus.duration]);
+  }, [playerDuration]);
 
   // Sample the track's real energy (RMS) while it plays during a take, so
   // the section table the shuffle engine uses is cached, not recomputed.
@@ -677,9 +955,9 @@ export default function CameraScreen() {
   // pulsing at the assumed 120 BPM grid the sections are built on.
   useEffect(() => {
     if (!recording || !metronome) return;
-    const timer = setInterval(() => setBeatFlash((v) => !v), 500);
+    const timer = setInterval(() => beatStore.set(!beatStore.get()), 500);
     return () => clearInterval(timer);
-  }, [recording, metronome]);
+  }, [recording, metronome, beatStore]);
 
   const flashNotice = useCallback((message: string) => {
     setNotice(message);
@@ -692,11 +970,12 @@ export default function CameraScreen() {
   // exists: landing on the cut first is how you re-shuffle or edit it
   // (Jaizon, 2026-11-09). Gated on the first take.
   const goForward = useCallback(() => {
-    if (takes.length === 0) return flashNotice('Record a take first');
+    if (takes.length === 0) { hapticWarning(); return flashNotice('Record a take first'); }
     router.push('/project/editor');
   }, [flashNotice, takes.length]);
 
   const openRailPreview = useCallback((take: Take) => {
+    hapticSelection();
     setRailPreviewId(take.id);
     setRailPaused(false);
   }, []);
@@ -729,6 +1008,7 @@ export default function CameraScreen() {
             text: 'Delete',
             style: 'destructive',
             onPress: () => {
+              hapticImpact('medium');
               studio.removeTake(take.id);
               if (inCut) studio.setEdl(null);
               setRailPreviewId(null);
@@ -742,13 +1022,15 @@ export default function CameraScreen() {
   );
 
   const handlePickTrack = useCallback(async () => {
-    try {
-      const picked = await pickAudioTrack();
-      if (picked) {
-        studio.setTrack(picked);
-        flashNotice(`Track added — ${picked.name}`);
-      }
-    } catch {
+    // pickAudioTrack never rejects: cancelled stays silent, a real
+    // picker failure gets the explanation.
+    const picked = await pickAudioTrack();
+    if (picked.status === 'picked') {
+      hapticSuccess();
+      studio.setTrack(picked.track);
+      flashNotice(`Track added — ${picked.track.name}`);
+    } else if (picked.status === 'error') {
+      hapticError();
       Alert.alert('Could not add that file', 'Try an MP3, M4A or WAV from Files.');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -771,7 +1053,13 @@ export default function CameraScreen() {
       try {
         const pick = from === 'library' ? await pickVideoFromLibrary() : await pickVideoFromFiles();
         if (pick.status === 'cancelled') return;
+        if (pick.status === 'error') {
+          hapticError();
+          flashNotice(pick.message);
+          return;
+        }
         if (pick.status === 'denied') {
+          hapticError();
           Alert.alert(
             'Photo access needed',
             'Allow photo library access to add videos from Photos — or add the video from Files instead.',
@@ -780,6 +1068,7 @@ export default function CameraScreen() {
         }
         const probed = await importPickedVideo(pick.video);
         if (!probed.ok) {
+          hapticError();
           flashNotice(probed.message);
           return;
         }
@@ -810,6 +1099,7 @@ export default function CameraScreen() {
               : "Video added — aligned to the song's start; fine-tune it in the take's Sync controls",
         );
       } catch {
+        hapticError();
         flashNotice("That video couldn't be added — try another file");
       } finally {
         setImporting(false);
@@ -856,6 +1146,9 @@ export default function CameraScreen() {
     }) => {
       const { session } = args;
       const mine = recordSessionRef.current === session;
+      // Capture has ended on both paths by the time a take lands:
+      // release the no-haptics-during-recording gate, then the stop thud.
+      if (mine) { setRecordingActive(false); hapticRecordStop(); }
       if (mine && elapsedTimerRef.current) clearInterval(elapsedTimerRef.current);
       if (mine) setRecording(false);
       player.pause();
@@ -1011,6 +1304,7 @@ export default function CameraScreen() {
         }
         const ctx = recordContextRef.current;
         if (!result?.uri || !ctx || ctx.session !== session) {
+          if (recordSessionRef.current === session) { setRecordingActive(false); hapticError(); }
           if (recordSessionRef.current === session) {
             if (elapsedTimerRef.current) clearInterval(elapsedTimerRef.current);
             setRecording(false);
@@ -1040,10 +1334,14 @@ export default function CameraScreen() {
     if (recordSessionRef.current > 0 && recording) return;
     const session = recordSessionRef.current + 1;
     recordSessionRef.current = session;
+    // Start thud BEFORE capture begins (never during a take — mic
+    // bleed / camera shake); the gate below then suppresses all
+    // haptics until the take lands.
+    hapticRecordStart();
     await setAudioModeAsync({ playsInSilentMode: true, allowsRecording: true });
 
     // The selected region is the single source of truth for what plays.
-    const regionEff = effectiveRegion(studio.trackRegion, playerStatus.duration || track?.durationSeconds);
+    const regionEff = effectiveRegion(studio.trackRegion, playerDuration || track?.durationSeconds);
     // The region start this take is recorded against: stored on the
     // take as trackOffsetSeconds AND used as the reference for the
     // measured sync offset below — one value, so the EDL bridge's
@@ -1123,6 +1421,7 @@ export default function CameraScreen() {
         }
       }
     }, 100);
+    setRecordingActive(true);
     setRecording(true);
     setRailOpen(false);
 
@@ -1159,6 +1458,8 @@ export default function CameraScreen() {
         }
       } catch {
         if (recordSessionRef.current === session) {
+          setRecordingActive(false);
+          hapticError();
           if (elapsedTimerRef.current) clearInterval(elapsedTimerRef.current);
           setRecording(false);
         }
@@ -1217,12 +1518,14 @@ export default function CameraScreen() {
       })
       .catch(() => {
         if (recordSessionRef.current !== session) return;
+        setRecordingActive(false);
+        hapticError();
         if (elapsedTimerRef.current) clearInterval(elapsedTimerRef.current);
         if (recordContextRef.current?.session === session) recordContextRef.current = null;
         setRecording(false);
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [audioOffsetMs, facing, flashNotice, landRecordedTake, player, playerStatus.duration, playCue, recording, stopNativeTake, track, useNativeCapture]);
+  }, [audioOffsetMs, facing, flashNotice, landRecordedTake, player, playerDuration, playCue, recording, stopNativeTake, track, useNativeCapture]);
 
   // Count-in (Settings → Audio): musical beats clicked/flashed at
   // 120 BPM before the take starts — a SEPARATE, optional feature from
@@ -1313,6 +1616,7 @@ export default function CameraScreen() {
     if (countingDown !== null || countIn !== null) return cancelCountdown();
     if (!track) {
       // No track = nothing to sync to. Send them straight to the picker.
+      hapticWarning();
       void handlePickTrack();
       return;
     }
@@ -1323,17 +1627,57 @@ export default function CameraScreen() {
   // the zoom at pinch start. react-hooks/refs flags closures over refs in
   // the gesture definition, hence the scoped disable around this block.
   /* eslint-disable react-hooks/refs */
-  const pinch = Gesture.Pinch()
-    .runOnJS(true)
-    .onBegin(() => {
-      zoomAtPinchStartRef.current = zoom;
-    })
-    .onUpdate((event) => {
-      // CameraView zoom is 0..1 (fraction of the device's max zoom), so a
-      // pinch scales into that range gently rather than 1:1.
-      setZoom(Math.min(1, Math.max(0, zoomAtPinchStartRef.current + (event.scale - 1) * 0.3)));
-    });
+  // Memoized (perf audit 2026-12-24): a fresh Gesture.Pinch() was
+  // built on EVERY render — including the 10Hz elapsed ticks and,
+  // worse, the zoom updates the pinch itself causes mid-gesture,
+  // handing GestureDetector a new gesture object while it was
+  // tracking. One stable gesture; latest zoom via zoomRef.
+  const pinch = useMemo(
+    () =>
+      Gesture.Pinch()
+        .runOnJS(true)
+        .onBegin(() => {
+          zoomAtPinchStartRef.current = zoomRef.current;
+        })
+        .onUpdate((event) => {
+          // CameraView zoom is 0..1 (fraction of the device's max zoom), so a
+          // pinch scales into that range gently rather than 1:1.
+          setZoom(Math.min(1, Math.max(0, zoomAtPinchStartRef.current + (event.scale - 1) * 0.3)));
+        }),
+    [setZoom],
+  );
   /* eslint-enable react-hooks/refs */
+
+  // Rail calibration preview request, memoized (perf audit
+  // 2026-12-24): calibrationPreviewFor rebuilt the whole composite
+  // request object on every render while the preview card was open,
+  // defeating NativePreview memoization. Hooks live here, above the
+  // permissions early-return, so hook order is unconditional.
+  const railCalibration = useMemo(
+    () => (railPreviewTake && track ? calibrationPreviewFor(railPreviewTake, track.uri) : null),
+    [railPreviewTake, track],
+  );
+  const railFallbackRequest = useMemo<CompositeRequest | null>(
+    () =>
+      railPreviewTake?.durationSeconds
+        ? {
+            clips: [
+              {
+                uri: railPreviewTake.uri,
+                startSeconds: 0,
+                durationSeconds: railPreviewTake.durationSeconds,
+                muted: true,
+                volume: 1,
+              },
+            ],
+            audioUri: null,
+          }
+        : null,
+    [railPreviewTake],
+  );
+  const pickTrackFromSheet = useCallback(() => {
+    void handlePickTrack();
+  }, [handlePickTrack]);
 
   // ---- Permissions gate (still camera-first: this IS the first screen) ----
   if (!cameraPermission || !micPermission) {
@@ -1349,6 +1693,8 @@ export default function CameraScreen() {
         </Text>
         <Pressable
           style={styles.permissionButton}
+          accessibilityRole="button"
+          accessibilityLabel="Allow camera and microphone access"
           onPress={async () => {
             if (!cameraPermission.granted) await requestCameraPermission();
             if (!micPermission.granted) await requestMicPermission();
@@ -1359,24 +1705,34 @@ export default function CameraScreen() {
     );
   }
 
-  const currentZoomLabel =
-    ZOOM_PRESETS.reduce((best, p) => (Math.abs(zoom - p.value) < Math.abs(zoom - best.value) ? p : best), ZOOM_PRESETS[0])
-      .label;
+  // Truthful factor for the current zoom (pinch included), from the
+  // native mapping factor = 1 + zoom × 5 — not the nearest preset,
+  // which overstated pinch zoom between presets.
+  const currentZoomFactor = 1 + Math.max(0, Math.min(1, zoom)) * 5;
+  const currentZoomLabel = currentZoomFactor < 1.05 ? '1×' : `${currentZoomFactor.toFixed(1)}×`;
 
   const regionEffForLabel = effectiveRegion(studio.trackRegion, track?.durationSeconds);
+  // Song-part length for the record ring's fill + pill readout —
+  // the elapsed half of the pair now ticks inside the leaves.
+  const regionLengthSeconds = regionEffForLabel?.lengthSeconds ?? null;
 
   // Rail preview card: with a track loaded, the preview is
   // SONG-REFERENCED (calibrationPreviewFor — the take plays against
   // the master song exactly as the editor would cut it) so sync can
   // be judged and nudged; without a track it stays the plain muted
-  // take-only preview and there is no Sync row.
-  const railCalibration = railPreviewTake && track ? calibrationPreviewFor(railPreviewTake, track.uri) : null;
+  // take-only preview and there is no Sync row. (railCalibration /
+  // railFallbackRequest are memoized above the permissions gate.)
   const railAdjust = railPreviewTake?.syncAdjustFrames ?? 0;
   const nudgeRailSync = (delta: number) => {
     if (!railPreviewTake) return;
     const next = Math.max(-90, Math.min(90, railAdjust + delta));
     if (next !== railAdjust) studio.updateTake(railPreviewTake.id, { syncAdjustFrames: next });
   };
+
+  // Bottom-left exit shows the LAST take's thumbnail (QA-B4) — same
+  // cached frame the rail tiles use; the rail effect above loads it.
+  const lastTake = takes.length > 0 ? takes[takes.length - 1] : null;
+  const lastTakeThumb = lastTake ? getCachedThumbnail(lastTake.uri, railSampleSeconds(lastTake)) : null;
 
   return (
     <View style={styles.root}>
@@ -1432,30 +1788,38 @@ export default function CameraScreen() {
         </View>
       ) : null}
 
-      {/* Top bar — Settings gear left; song, flash and flip right.
-          No track display on the camera (Jaizon, 2026-11-09): the
-          song/part picker is the musical-notes button, and with no
-          track set the picker opens by itself on entry. */}
+      {/* Legibility scrims only — camera stays full-screen and clean,
+          no song display anywhere on it (dark v2 ref 04-record). */}
+      <LinearGradient colors={TOP_SCRIM_COLORS} style={styles.topScrim} pointerEvents="none" />
+      <LinearGradient colors={BOTTOM_SCRIM_COLORS} style={styles.bottomScrim} pointerEvents="none" />
+
+      {/* Top bar — bare glyphs only (QA-B3): song, flash and flip,
+          right-aligned. No Settings gear here — Settings already has
+          its tab and the home gear. No track display on the camera
+          (Jaizon, 2026-11-09): the song/part picker is the
+          musical-notes button, and with no track set the picker
+          opens by itself on entry. */}
       <View style={[styles.topBar, { top: insets.top + spacing.sm }]}>
-        <IconButton icon="settings-outline" accessibilityLabel="Settings" onPress={() => router.push('/settings')} />
+        {/* Reference spread (QA P1): flash alone on the left,
+            flip + song on the right — not all clustered right. */}
+        <TopGlyphButton
+          icon={torch ? 'flash' : 'flash-outline'}
+          accessibilityLabel="Toggle torch"
+          active={torch}
+          onPress={toggleTorch}
+        />
         <View style={styles.topRight}>
-          <IconButton
-            icon="musical-notes"
-            accessibilityLabel="Choose the song and which part to use"
-            active={!!track}
-            onPress={() => setTrackOpen(true)}
-          />
-          <IconButton
-            icon={torch ? 'flash' : 'flash-outline'}
-            accessibilityLabel="Toggle torch"
-            active={torch}
-            onPress={() => setTorch((v) => !v)}
-          />
-          <IconButton
+          <TopGlyphButton
             icon="camera-reverse-outline"
             accessibilityLabel="Flip camera"
             disabled={recording}
-            onPress={() => setFacing((f) => (f === 'back' ? 'front' : 'back'))}
+            onPress={flipCamera}
+          />
+          <TopGlyphButton
+            icon="musical-notes"
+            accessibilityLabel="Choose the song and which part to use"
+            active={!!track}
+            onPress={openTrackSheet}
           />
         </View>
       </View>
@@ -1463,24 +1827,37 @@ export default function CameraScreen() {
       {/* Countdown / recording status — centred, system style. */}
       {countingDown !== null ? (
         <View style={styles.centerOverlay} pointerEvents="none">
-          <Text style={styles.countdownNumber}>{countingDown}</Text>
+          <CountdownPop
+            key={countingDown}
+            value={countingDown}
+            textStyle={styles.countdownNumber}
+            reducedMotion={reducedMotion}
+          />
           <Text style={styles.countInLabel}>GET READY</Text>
         </View>
       ) : countIn !== null ? (
         <View style={styles.centerOverlay} pointerEvents="none">
-          <Text style={styles.countInNumber}>{countIn}</Text>
+          {/* Metronome ring (Motion-brainstorm): arc drains per beat,
+              empty on the downbeat that starts the take. */}
+          <CountInRing beat={countIn} totalBeats={countInBeats}>
+            <CountdownPop
+              key={countIn}
+              value={countIn}
+              textStyle={styles.countInNumber}
+              reducedMotion={reducedMotion}
+            />
+          </CountInRing>
           <Text style={styles.countInLabel}>COUNT-IN</Text>
         </View>
       ) : null}
       {recording ? (
-        <View style={[styles.recordingPill, { top: insets.top + 112 }]} pointerEvents="none">
-          <View style={styles.recordingDot} />
-          <Text style={styles.recordingText}>
-            {formatTime(elapsed)}
-            {regionEffForLabel ? ` / ${formatTime(regionEffForLabel.lengthSeconds)}` : ''}
-          </Text>
-          {metronome ? <View style={[styles.beatDot, beatFlash && styles.beatDotOn]} /> : null}
-        </View>
+        <RecordingPill
+          elapsedStore={elapsedStore}
+          beatStore={beatStore}
+          metronome={metronome}
+          regionLengthSeconds={regionLengthSeconds}
+          top={insets.top + 112}
+        />
       ) : null}
       {notice ? (
         <View style={[styles.noticePill, { top: insets.top + 154 }]} pointerEvents="none">
@@ -1492,24 +1869,51 @@ export default function CameraScreen() {
           button is the way OUT: this screen is pushed over the tabs
           and a cold launch lands here directly, so without it there
           was no route back to switch projects (Jaizon, 2026-11-09).
-          Next follows the flow and is gated on having a take. */}
+          With takes recorded it shows the last take's thumbnail with
+          a small chevron badge (QA-B4) — tap still exits to projects,
+          exactly as the bare chevron did; with zero takes the bare
+          chevron stands alone. Next follows the flow, is gated on
+          having a take, and sits dimmed until the first take lands
+          (tap still explains why via goForward's notice). */}
       <View style={[styles.bottomBar, { paddingBottom: Math.max(insets.bottom, spacing.md) }]}>
         <Pressable
           style={styles.sideButton}
           onPress={() => router.back()}
           accessibilityRole="button"
           accessibilityLabel="Back to projects">
-          <Ionicons name="chevron-back" size={26} color="#FFFFFF" />
-          <Text style={styles.sideButtonLabel}>Projects</Text>
+          {lastTake ? (
+            <Animated.View
+              key={lastTake.id}
+              entering={reducedMotion ? undefined : lastTakeEntering()}
+              style={styles.lastTakeWrap}>
+              {lastTakeThumb ? (
+                <Image source={lastTakeThumb} style={styles.lastTakeThumb} contentFit="cover" />
+              ) : (
+                <View style={[styles.lastTakeThumb, styles.lastTakeThumbPlaceholder]}>
+                  <Ionicons name="film-outline" size={16} color={colors.labelSecondary} />
+                </View>
+              )}
+              <View style={styles.lastTakeChevronBadge}>
+                <Ionicons name="chevron-back" size={11} color="#FFFFFF" />
+              </View>
+            </Animated.View>
+          ) : (
+            <Ionicons name="chevron-back" size={30} color="#FFFFFF" />
+          )}
         </Pressable>
-        <RecordButton recording={recording} onPress={handleRecordPress} />
+        <LiveRecordButton
+          elapsedStore={elapsedStore}
+          recording={recording}
+          regionLengthSeconds={regionLengthSeconds}
+          onPress={handleRecordPress}
+        />
         <Pressable
-          style={styles.sideButton}
+          style={[styles.sideButton, takes.length === 0 && styles.nextDimmed]}
           onPress={goForward}
           accessibilityRole="button"
-          accessibilityLabel="Next, open the editor">
-          <Ionicons name="arrow-forward-circle-outline" size={26} color="#FFFFFF" />
-          <Text style={styles.sideButtonLabel}>Next</Text>
+          accessibilityLabel="Next, open the editor"
+          accessibilityHint={takes.length === 0 ? 'Record a take first' : undefined}>
+          <Ionicons name="arrow-forward-circle-outline" size={30} color="#FFFFFF" />
         </Pressable>
       </View>
 
@@ -1540,16 +1944,19 @@ export default function CameraScreen() {
           style={[styles.takeRail, { top: insets.top + 64, bottom: insets.bottom + 208 }]}
           contentContainerStyle={styles.takeRailContent}
           showsVerticalScrollIndicator={false}>
-          <Pressable
+          <AnimatedPressable
+            layout={reducedMotion ? undefined : railCellLayout()}
             style={styles.railCollapse}
+            hitSlop={{ top: 9, bottom: 9 }}
             onPress={() => setRailOpen(false)}
             accessibilityRole="button"
             accessibilityLabel="Hide takes">
             <Ionicons name="chevron-back" size={15} color={colors.label} />
-          </Pressable>
+          </AnimatedPressable>
           {/* Import cell — always the rail's first cell: any video
               from Photos or Files becomes a take, synced by sound. */}
-          <Pressable
+          <AnimatedPressable
+            layout={reducedMotion ? undefined : railCellLayout()}
             style={styles.railTile}
             onPress={chooseImportSource}
             disabled={importing}
@@ -1559,13 +1966,16 @@ export default function CameraScreen() {
               <Ionicons name={importing ? 'hourglass-outline' : 'add'} size={22} color={colors.accent} />
             </View>
             <Text style={styles.railDuration}>{importing ? 'Adding…' : 'Add video'}</Text>
-          </Pressable>
+          </AnimatedPressable>
           {takes.map((take) => {
             const thumb = getCachedThumbnail(take.uri, railSampleSeconds(take));
             const inCut = edlTakeIds.has(take.id);
             return (
-              <Pressable
+              <AnimatedPressable
                 key={take.id}
+                entering={reducedMotion ? undefined : railTileEntering()}
+                exiting={reducedMotion ? undefined : railTileExiting()}
+                layout={reducedMotion ? undefined : railCellLayout()}
                 style={styles.railTile}
                 onPress={() => openRailPreview(take)}
                 accessibilityRole="button"
@@ -1582,7 +1992,7 @@ export default function CameraScreen() {
                 </View>
                 {inCut ? <View style={styles.railInCutDot} /> : null}
                 <Text style={styles.railDuration}>{take.durationSeconds ? formatTime(take.durationSeconds) : '…'}</Text>
-              </Pressable>
+              </AnimatedPressable>
             );
           })}
         </ScrollView>
@@ -1613,22 +2023,7 @@ export default function CameraScreen() {
           <View style={styles.railPreviewCard}>
             {railPreviewTake.durationSeconds ? (
               <NativePreview
-                request={
-                  railCalibration
-                    ? railCalibration.request
-                    : {
-                        clips: [
-                          {
-                            uri: railPreviewTake.uri,
-                            startSeconds: 0,
-                            durationSeconds: railPreviewTake.durationSeconds,
-                            muted: true,
-                            volume: 1,
-                          },
-                        ],
-                        audioUri: null,
-                      }
-                }
+                request={railCalibration ? railCalibration.request : railFallbackRequest!}
                 requestKey={railCalibration ? railCalibration.requestKey : railPreviewTake.id}
                 paused={railPaused}
                 style={styles.railPreviewVideo}
@@ -1675,7 +2070,7 @@ export default function CameraScreen() {
                   </Text>
                 </View>
                 <View style={styles.syncStepperRow}>
-                  {([-5, -1, 1, 5] as const).map((delta) => {
+                  {SYNC_NUDGE_DELTAS.map((delta) => {
                     const atLimit = delta < 0 ? railAdjust <= -90 : railAdjust >= 90;
                     return (
                       <Pressable
@@ -1763,6 +2158,7 @@ export default function CameraScreen() {
                     <Pressable
                       key={preset.label}
                       onPress={() => {
+                        if (!selected) hapticSelection();
                         setZoom(preset.value);
                         setZoomOpen(false);
                       }}
@@ -1785,7 +2181,7 @@ export default function CameraScreen() {
               accessibilityState={{ expanded: zoomOpen }}
               accessibilityLabel={zoomOpen ? 'Close zoom options' : `Zoom, currently ${currentZoomLabel}. Tap for zoom options.`}>
               <Text style={[styles.zoomText, zoomOpen && styles.zoomTextSelected]}>{currentZoomLabel}</Text>
-              <Ionicons name={zoomOpen ? 'chevron-up' : 'chevron-down'} size={11} color={zoomOpen ? '#14141F' : '#FFFFFF'} />
+              <Ionicons name={zoomOpen ? 'chevron-up' : 'chevron-down'} size={11} color={zoomOpen ? colors.accent : '#FFFFFF'} />
             </Pressable>
           </View>
 
@@ -1795,10 +2191,11 @@ export default function CameraScreen() {
                 <View style={styles.timerPanel}>
                   <Text style={styles.timerRowLabel}>Timer</Text>
                   <View style={styles.timerChipRow}>
-                    {([0, 3, 5, 10] as const).map((value) => (
+                    {TIMER_OPTIONS.map((value) => (
                       <Pressable
                         key={`timer-${value}`}
                         onPress={() => {
+                          if (value !== countdown) hapticSelection();
                           setCountdown(value);
                           flashNotice(value === 0 ? 'Timer off — record starts straight away' : `Timer ${value}s — beeps each second`);
                         }}
@@ -1814,10 +2211,11 @@ export default function CameraScreen() {
                   </View>
                   <Text style={styles.timerRowLabel}>Count-in</Text>
                   <View style={styles.timerChipRow}>
-                    {([0, 4, 8] as const).map((value) => (
+                    {COUNT_IN_OPTIONS.map((value) => (
                       <Pressable
                         key={`countin-${value}`}
                         onPress={() => {
+                          if (value !== countInBeats) hapticSelection();
                           setCountInBeats(value);
                           flashNotice(value === 0 ? 'Count-in off' : `Count-in ${value} beats — clicks each beat`);
                         }}
@@ -1846,7 +2244,12 @@ export default function CameraScreen() {
                     ? 'Close timer options'
                     : `Timers, timer ${countdown === 0 ? 'off' : `${countdown} seconds`}, count-in ${countInBeats === 0 ? 'off' : `${countInBeats} beats`}. Tap for timer options.`
                 }>
-                <Ionicons name="timer-outline" size={17} color={timersOpen ? '#14141F' : '#FFFFFF'} />
+                <Ionicons name="timer-outline" size={17} color={timersOpen ? colors.accent : '#FFFFFF'} />
+                {countdown !== 0 || countInBeats !== 0 ? (
+                  <Text style={[styles.timerChipText, timersOpen && styles.zoomTextSelected]}>
+                    {countdown !== 0 ? `${countdown}s` : `${countInBeats} beats`}
+                  </Text>
+                ) : null}
               </Pressable>
             </View>
           ) : null}
@@ -1854,11 +2257,7 @@ export default function CameraScreen() {
       ) : null}
 
       {/* ---- Track sheet (audio-part picker) ---- */}
-      <TrackSheet
-        visible={trackOpen}
-        onClose={() => setTrackOpen(false)}
-        onPickTrack={() => void handlePickTrack()}
-      />
+      <TrackSheet visible={trackOpen} onClose={closeTrackSheet} onPickTrack={pickTrackFromSheet} />
 
     </View>
   );
@@ -1866,6 +2265,8 @@ export default function CameraScreen() {
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: '#000' },
+  topScrim: { position: 'absolute', top: 0, left: 0, right: 0, height: 150 },
+  bottomScrim: { position: 'absolute', bottom: 0, left: 0, right: 0, height: 190 },
   topBar: {
     position: 'absolute',
     left: spacing.lg,
@@ -1875,7 +2276,12 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: spacing.sm,
   },
-  topRight: { gap: spacing.sm },
+  topRight: { flexDirection: 'row', gap: spacing.sm },
+  // Bare top glyphs (QA-B3): 44pt hit area, no disc behind the glyph.
+  topGlyphButton: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
+  topGlyph: { textShadowColor: 'rgba(0,0,0,0.55)', textShadowRadius: 6, textShadowOffset: { width: 0, height: 1 } },
+  topGlyphPressed: { opacity: 0.6 },
+  topGlyphDisabled: { opacity: 0.35 },
   centerOverlay: {
     position: 'absolute',
     top: 0,
@@ -1936,7 +2342,7 @@ const styles = StyleSheet.create({
     left: '18%',
     right: '18%',
     height: StyleSheet.hairlineWidth,
-    backgroundColor: 'rgba(185,167,255,0.65)',
+    backgroundColor: 'rgba(255,255,255,0.45)',
   },
   levelDot: {
     position: 'absolute',
@@ -1947,7 +2353,7 @@ const styles = StyleSheet.create({
     borderRadius: 4,
     marginLeft: -3.5,
     marginTop: -3.5,
-    backgroundColor: 'rgba(185,167,255,0.8)',
+    backgroundColor: colors.accent,
   },
   beatDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: 'rgba(255,255,255,0.25)' },
   beatDotOn: { backgroundColor: colors.accent },
@@ -1957,7 +2363,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 7,
-    backgroundColor: colors.material,
+    backgroundColor: 'rgba(16,16,18,0.52)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.18)',
     borderRadius: radius.pill,
     paddingHorizontal: 12,
     paddingVertical: 6,
@@ -1967,7 +2375,9 @@ const styles = StyleSheet.create({
   noticePill: {
     position: 'absolute',
     alignSelf: 'center',
-    backgroundColor: colors.material,
+    backgroundColor: 'rgba(16,16,18,0.52)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.18)',
     borderRadius: radius.pill,
     paddingHorizontal: 14,
     paddingVertical: 8,
@@ -1982,17 +2392,21 @@ const styles = StyleSheet.create({
     alignItems: 'flex-end',
     justifyContent: 'space-between',
     paddingHorizontal: spacing.xxl,
+    paddingTop: spacing.sm,
   },
   timerChip: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    backgroundColor: colors.material,
-    borderColor: colors.materialBorder,
-    borderWidth: 1,
+    backgroundColor: 'rgba(16,16,18,0.52)',
+    borderColor: 'rgba(255,255,255,0.18)',
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: radius.pill,
-    paddingHorizontal: 13,
-    paddingVertical: 8,
+    minWidth: 44,
+    height: 44,
+    justifyContent: 'center',
+    paddingHorizontal: 10,
+    paddingVertical: 0,
   },
   timerChipText: { color: colors.label, fontSize: 13, fontWeight: '700' },
 
@@ -2001,18 +2415,20 @@ const styles = StyleSheet.create({
   // Collapsed takes rail: a slim pull-tab hugging the left edge —
   // film icon + take count + chevron. Translucent graphite so it
   // reads as a control, not content.
+  // Inset from the edge (QA P1: the old left:0 tab read as clipped
+  // by the screen edge) — a full pill, clear of the safe area.
   railTab: {
     position: 'absolute',
-    left: 0,
+    left: spacing.md,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 3,
-    backgroundColor: 'rgba(16,17,20,0.55)',
+    backgroundColor: 'rgba(16,16,18,0.52)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.18)',
     paddingVertical: 9,
-    paddingLeft: 7,
-    paddingRight: 8,
-    borderTopRightRadius: radius.md,
-    borderBottomRightRadius: radius.md,
+    paddingHorizontal: 10,
+    borderRadius: radius.pill,
   },
   railTabCount: { color: colors.label, fontSize: 12, fontWeight: '700', fontVariant: ['tabular-nums'] },
   railCollapse: {
@@ -2021,11 +2437,13 @@ const styles = StyleSheet.create({
     borderRadius: radius.pill,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(16,17,20,0.55)',
+    backgroundColor: 'rgba(16,16,18,0.52)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.18)',
   },
   railTile: { width: 60, alignItems: 'center' },
-  railThumb: { width: 56, height: 74, borderRadius: radius.sm, backgroundColor: colors.card },
-  railThumbPlaceholder: { alignItems: 'center', justifyContent: 'center', backgroundColor: colors.elevated },
+  railThumb: { width: 56, height: 74, borderRadius: 10, backgroundColor: '#1C1C1E', borderWidth: StyleSheet.hairlineWidth, borderColor: 'rgba(255,255,255,0.22)' },
+  railThumbPlaceholder: { alignItems: 'center', justifyContent: 'center', backgroundColor: '#2C2C2E' },
   railBadge: {
     position: 'absolute',
     top: 4,
@@ -2033,7 +2451,7 @@ const styles = StyleSheet.create({
     minWidth: 18,
     height: 18,
     borderRadius: 9,
-    backgroundColor: colors.material,
+    backgroundColor: 'rgba(16,16,18,0.52)',
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 4,
@@ -2047,8 +2465,10 @@ const styles = StyleSheet.create({
     height: 9,
     borderRadius: 5,
     backgroundColor: colors.accent,
+    borderWidth: 1.5,
+    borderColor: '#FFFFFF',
   },
-  railDuration: { ...typeScale.caption, color: colors.label, marginTop: 3, fontVariant: ['tabular-nums'] },
+  railDuration: { ...typeScale.caption, color: '#FFFFFF', marginTop: 3, fontVariant: ['tabular-nums'], textShadowColor: 'rgba(0,0,0,0.6)', textShadowRadius: 4 },
   railPreviewBackdrop: {
     position: 'absolute',
     top: 0,
@@ -2064,14 +2484,16 @@ const styles = StyleSheet.create({
   railPreviewCard: {
     width: '100%',
     maxWidth: 340,
-    backgroundColor: colors.card,
-    borderRadius: radius.lg,
+    backgroundColor: '#1C1C1E',
+    borderRadius: 20,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.12)',
     padding: spacing.md,
     gap: spacing.md,
   },
   railPreviewVideo: { width: '100%', aspectRatio: 9 / 16, maxHeight: 360, borderRadius: radius.md },
   railPreviewUnavailable: {
-    backgroundColor: colors.elevated,
+    backgroundColor: '#2C2C2E',
     alignItems: 'center',
     justifyContent: 'center',
     padding: spacing.lg,
@@ -2086,7 +2508,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 5,
-    backgroundColor: colors.elevated,
+    backgroundColor: '#2C2C2E',
     borderRadius: radius.pill,
     paddingHorizontal: spacing.md,
     height: 38,
@@ -2101,7 +2523,7 @@ const styles = StyleSheet.create({
     flex: 1,
     height: 38,
     borderRadius: radius.pill,
-    backgroundColor: colors.elevated,
+    backgroundColor: '#2C2C2E',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -2111,15 +2533,38 @@ const styles = StyleSheet.create({
   syncResetText: { ...typeScale.subhead, color: colors.accent, fontWeight: '600' },
   sideButton: {
     alignItems: 'center',
-    gap: 3,
-    width: 64,
-    paddingBottom: 8,
-    paddingTop: 8,
-    borderRadius: radius.lg,
-    backgroundColor: colors.material,
-    borderWidth: 1,
-    borderColor: colors.materialBorder,
+    justifyContent: 'center',
+    width: 56,
+    height: 76,
   },
+  // Last-take thumbnail exit (QA-B4): portrait frame, chevron badge
+  // overlapping its bottom-left corner to say "back to projects".
+  lastTakeWrap: { width: 44, height: 58 },
+  lastTakeThumb: {
+    width: 44,
+    height: 58,
+    borderRadius: 9,
+    backgroundColor: '#1C1C1E',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.45)',
+  },
+  lastTakeThumbPlaceholder: { alignItems: 'center', justifyContent: 'center', backgroundColor: '#2C2C2E' },
+  lastTakeChevronBadge: {
+    position: 'absolute',
+    left: -5,
+    bottom: -5,
+    width: 19,
+    height: 19,
+    borderRadius: 10,
+    backgroundColor: 'rgba(16,16,18,0.78)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.35)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  // Next with zero takes: visibly unavailable, still tappable for
+  // goForward's "Record a take first" notice.
+  nextDimmed: { opacity: 0.35 },
   sideButtonLabel: {
     color: colors.label,
     fontSize: 11,
@@ -2136,10 +2581,10 @@ const styles = StyleSheet.create({
   },
   sideGroup: { alignItems: 'center', gap: 6 },
   timerPanel: {
-    backgroundColor: colors.material,
-    borderColor: colors.materialBorder,
-    borderWidth: 1,
-    borderRadius: radius.lg,
+    backgroundColor: 'rgba(28,28,30,0.94)',
+    borderColor: 'rgba(255,255,255,0.14)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 16,
     padding: spacing.md,
     gap: 6,
     width: 178,
@@ -2154,36 +2599,38 @@ const styles = StyleSheet.create({
     minWidth: 34,
     alignItems: 'center',
   },
-  miniChipSelected: { backgroundColor: 'rgba(255,255,255,0.92)' },
+  miniChipSelected: { backgroundColor: colors.accent },
   miniChipText: { color: colors.label, fontSize: 12, fontWeight: '700' },
-  miniChipTextSelected: { color: '#14141F' },
+  miniChipTextSelected: { color: colors.onAccent },
   sideZoomMain: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 3,
-    backgroundColor: colors.material,
-    borderColor: colors.materialBorder,
-    borderWidth: 1,
+    backgroundColor: 'rgba(16,16,18,0.52)',
+    borderColor: 'rgba(255,255,255,0.18)',
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: radius.pill,
     paddingHorizontal: 11,
     paddingVertical: 8,
+    minWidth: 46,
+    justifyContent: 'center',
   },
   sideZoomOption: {
-    backgroundColor: colors.material,
-    borderColor: colors.materialBorder,
-    borderWidth: 1,
+    backgroundColor: 'rgba(16,16,18,0.52)',
+    borderColor: 'rgba(255,255,255,0.18)',
+    borderWidth: StyleSheet.hairlineWidth,
     borderRadius: radius.pill,
     paddingHorizontal: 11,
     paddingVertical: 8,
     minWidth: 46,
     alignItems: 'center',
   },
-  zoomPillSelected: { backgroundColor: 'rgba(255,255,255,0.92)' },
+  zoomPillSelected: { backgroundColor: colors.accentDim, borderColor: colors.accent },
   zoomText: { color: colors.label, fontSize: 12, fontWeight: '600' },
-  zoomTextSelected: { color: '#14141F' },
+  zoomTextSelected: { color: colors.accent, fontWeight: '700' },
   permissionWrap: {
     flex: 1,
-    backgroundColor: colors.base,
+    backgroundColor: '#000000',
     alignItems: 'center',
     justifyContent: 'center',
     padding: spacing.xxl,
@@ -2193,12 +2640,12 @@ const styles = StyleSheet.create({
   permissionBody: { ...typeScale.subhead, color: colors.labelSecondary, textAlign: 'center', lineHeight: 21 },
   permissionButton: {
     marginTop: spacing.md,
-    backgroundColor: '#FFFFFF',
-    borderRadius: radius.pill,
-    paddingHorizontal: 22,
-    paddingVertical: 12,
+    backgroundColor: colors.accent,
+    borderRadius: 14,
+    paddingHorizontal: 28,
+    paddingVertical: 14,
   },
-  permissionButtonText: { color: '#14141F', fontSize: 16, fontWeight: '600' },
+  permissionButtonText: { color: colors.onAccent, fontSize: 16, fontWeight: '600' },
   emptyText: { ...typeScale.subhead, color: colors.labelSecondary, lineHeight: 21, paddingVertical: spacing.md },
   takeRow: {
     flexDirection: 'row',

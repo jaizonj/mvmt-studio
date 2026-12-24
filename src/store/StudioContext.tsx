@@ -1,11 +1,18 @@
 import type { CameraType, VideoQuality } from 'expo-camera';
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { AppState } from 'react-native';
 
+import { announce } from '../lib/announce';
+import { setHapticsEnabled as setHapticsEnabledFlag } from '../lib/haptics';
+import {
+  setPreviewQualityMode as setPreviewQualityModeStore,
+  type PreviewQualityMode,
+} from '../lib/previewQuality';
+import { MIN_REGION_SECONDS, quantizeRegionSeconds } from '../lib/audioRegion';
 import { warmUpEqSong } from '../lib/autoEq';
 import type { Edl } from '../lib/edl';
-import { migrateV1Template, validateExtraStyleState } from '../lib/extra-styles/persistence';
-import { getCachedExtraStyleCatalog } from '../lib/extra-styles/prepare';
-import type { ExtraStyleParamValue, ExtraStyleState } from '../lib/extra-styles/types';
+import { effectiveFraming, sanitizeFraming } from '../lib/framing';
+import { sanitizeKeyframeTracks, type KeyframeTracks } from '../lib/keyframes';
 import { effectiveLook } from '../lib/looks';
 import { cleanDetectedLyrics, lyricLinesHaveRealWords, respellLyricProfanity, retimeLineWordsForText, shiftLyricLines, sortLyricLines } from '../lib/lyrics';
 import { resolveMixMasterStageSettings, type MixMasterStageSettings } from '../lib/mixMasterCurve';
@@ -13,7 +20,17 @@ import {
   mixMasterRestoreOriginalPatch,
   mixMasterUseInProjectPatch,
 } from '../lib/mixMasterExport';
-import { loadProjects, saveProjects } from '../lib/persistence';
+import { deleteOwnedMediaFile } from '../lib/media';
+import { loadProjects, saveProjects, type PersistedProjects } from '../lib/persistence';
+import { evictThumbnailsForUri } from '../lib/thumbnails';
+import { evictTrackPeaks } from '../lib/waveform';
+import { applyEffectsToTakes, resolveTakeEffects, takeNeedsPersonMask } from '../lib/backgrounds';
+import { patchTakeInList } from '../lib/takeSync';
+import {
+  onBackgroundEnabledForMasks,
+  onTakeAddedForMasks,
+  onTakeRemovedForMasks,
+} from '../lib/personMasks';
 import { findSongLibraryEntry, removeSongLibraryEntry, upsertSongLibraryEntry } from '../lib/songLibrary';
 import type {
   AudioRegion,
@@ -26,11 +43,14 @@ import type {
   LyricStyle,
   MusicalSection,
   Project,
+  ProjectFraming,
   ProjectLook,
   ProjectLyrics,
   ShuffleFrequency,
   SongLibraryEntry,
   Take,
+  TakeBackground,
+  TakeEffectsPatch,
 } from '../types';
 
 /**
@@ -74,6 +94,25 @@ function cleanStoredLyrics(projects: Project[]): Project[] {
   });
 }
 
+/**
+ * Extra Styles removed (Jaizon, 2026-12-24): strip the feature's
+ * stored fields from projects/lyrics saved by older builds so they
+ * neither crash hydration nor get re-saved. Regular lyrics (lines,
+ * style, favorites, offset) are untouched; unknown legacy keys are
+ * simply dropped. This is the ONLY place the legacy field names
+ * remain in src.
+ */
+function stripLegacyStyleFields<T extends { lyrics?: ProjectLyrics }>(item: T): T {
+  const { extraStyle: _legacyStyle, ...rest } = item as T & { extraStyle?: unknown };
+  if (!rest.lyrics) return rest as T;
+  const {
+    templateId: _legacyTemplate,
+    favoriteTemplateIds: _legacyFavorites,
+    ...lyrics
+  } = rest.lyrics as ProjectLyrics & { templateId?: unknown; favoriteTemplateIds?: unknown };
+  return { ...rest, lyrics } as T;
+}
+
 /** The same load-time cleanup for song-library entries, plus a
  * shape guard — a malformed entry is dropped, never trusted. */
 function cleanStoredLibrary(entries: SongLibraryEntry[] | undefined): SongLibraryEntry[] {
@@ -82,9 +121,41 @@ function cleanStoredLibrary(entries: SongLibraryEntry[] | undefined): SongLibrar
   for (const entry of entries) {
     if (!entry || typeof entry.key !== 'string' || typeof entry.uri !== 'string') continue;
     if (!entry.lyrics || !Array.isArray(entry.lyrics.lines)) continue;
-    out.push({ ...entry, lyrics: { ...entry.lyrics, lines: cleanDetectedLyrics(entry.lyrics.lines) } });
+    out.push(stripLegacyStyleFields({ ...entry, lyrics: { ...entry.lyrics, lines: cleanDetectedLyrics(entry.lyrics.lines) } }));
   }
   return out;
+}
+
+/**
+ * Delete media files that a delete action just orphaned. A candidate
+ * URI is removed only when NOTHING remaining references it — another
+ * project, or the song library (whose whole point is outliving a
+ * project) — and deleteOwnedMediaFile additionally guards to the
+ * app-owned Documents/takes|tracks folders. Cached thumbnails/peaks
+ * for the file go with it. Without this, every deleted project/take
+ * leaked its full-size video/audio files for the life of the install.
+ */
+function cleanupOrphanedMedia(
+  candidates: (string | null | undefined)[],
+  remainingProjects: Project[],
+  remainingLibrary: SongLibraryEntry[],
+): void {
+  const referenced = new Set<string>();
+  for (const project of remainingProjects) {
+    if (project.track) referenced.add(project.track.uri);
+    if (project.mixMasterSource) referenced.add(project.mixMasterSource.uri);
+    for (const take of project.takes) {
+      referenced.add(take.uri);
+      if (take.background?.uri) referenced.add(take.background.uri);
+    }
+  }
+  for (const entry of remainingLibrary) referenced.add(entry.uri);
+  for (const uri of candidates) {
+    if (!uri || referenced.has(uri)) continue;
+    evictThumbnailsForUri(uri);
+    evictTrackPeaks(uri);
+    deleteOwnedMediaFile(uri);
+  }
 }
 
 export function createEmptyProject(name: string): Project {
@@ -113,6 +184,41 @@ export function createEmptyProject(name: string): Project {
  */
 export type CaptureQuality = '1080p30' | '1080p60' | '4k60';
 
+/**
+ * Capture-quality merge (Settings simplify, 2026-12-24): ONE preset
+ * is the single source of truth. The old trio — Video quality
+ * (`resolution`, expo-camera fallback only), Frame rate
+ * (`frameRate`, read by nothing) and Capture quality (the native
+ * recorder) — answered one question three ways. `resolution` and
+ * `frameRate` are now DERIVED from the preset (record.tsx still
+ * feeds `resolution` to the fallback CameraView), and their legacy
+ * setters map back into the preset, so no caller can re-split them.
+ * These prefs are session-only (only haptics persists), so there is
+ * no on-disk value to migrate; the mapping below is the migration
+ * for any in-memory/legacy pair:
+ *   2160p (any fps) → '4k60'    (the only 4K preset)
+ *   1080p + 60      → '1080p60'
+ *   1080p + 30      → '1080p30'
+ *   720p / 480p     → '1080p30' (nearest preset; those resolutions
+ *                     only ever steered the fallback recorder and
+ *                     never the native one, so they are retired)
+ *   frameRate 30 from '4k60' → '1080p30' (no 4K30 preset exists)
+ */
+export function captureQualityFromLegacy(resolution: VideoQuality, frameRate: FrameRatePref): CaptureQuality {
+  if (resolution === '2160p') return '4k60';
+  if (resolution === '1080p' && frameRate === 60) return '1080p60';
+  return '1080p30';
+}
+
+export function legacyFromCaptureQuality(quality: CaptureQuality): {
+  resolution: VideoQuality;
+  frameRate: FrameRatePref;
+} {
+  if (quality === '4k60') return { resolution: '2160p', frameRate: 60 };
+  if (quality === '1080p60') return { resolution: '1080p', frameRate: 60 };
+  return { resolution: '1080p', frameRate: 30 };
+}
+
 interface StudioState {
   // ---- Projects ----
   projects: Project[];
@@ -120,6 +226,9 @@ interface StudioState {
   activeProjectId: string | null;
   /** False until the persisted state has been loaded from disk. */
   hydrated: boolean;
+  /** True after repeated save failures (e.g. disk full) — edits are
+   * only in memory until a save succeeds again. */
+  saveFailed: boolean;
   createProject: (name?: string) => string;
   openProject: (id: string) => void;
   deleteProject: (id: string) => void;
@@ -147,6 +256,32 @@ interface StudioState {
   removeTake: (takeId: string) => void;
   /** Patch a take in place (rename, measured sync/duration updates…). */
   updateTake: (takeId: string, patch: Partial<Take>) => void;
+  /** Set/clear (null = None) the person-masking background on the
+   *  given takes, or every take with 'all' — one project patch.
+   *  Value form is a plate TEMPLATE: each target take keeps its
+   *  own mask/person effect/look (the template's embedded edge/
+   *  render never overwrite them), and clearing to None keeps
+   *  the stack for when a plate returns. Function form is an
+   *  authoritative per-take edit (BackgroundPanel sliders): the
+   *  returned plate's embedded edge/render become that take's
+   *  mask/person effect. Prefer applyTakeEffects for new code. */
+  applyTakeBackground: (
+    takeIds: string[] | 'all',
+    background: TakeBackground | null | ((take: Take) => TakeBackground | null),
+  ) => void;
+  /**
+   * Apply one effects-stack patch (background / mask / person
+   * effect / look — src/types.ts TakeEffectsPatch) to the given
+   * takes or every take with 'all', in one project patch. Absent
+   * patch fields keep each take's own layer; explicit null
+   * clears that layer (look null = inherit the project look
+   * again). This is the apply-to-selected / apply-to-all write
+   * path for the whole stack; layers are deep-cloned per take.
+   */
+  applyTakeEffects: (
+    takeIds: string[] | 'all',
+    patch: TakeEffectsPatch | ((take: Take) => TakeEffectsPatch),
+  ) => void;
 
   /** Cached phrase/energy analysis of the current track (see analysis.ts). */
   trackSections: MusicalSection[];
@@ -159,6 +294,18 @@ interface StudioState {
    *  win; projects saved before the flag existed read as ON. */
   watermarkEnabled: boolean;
   setWatermarkEnabled: (enabled: boolean) => void;
+
+  /** Effective framing for the active project (aspect / person
+   *  placement / background fit); unset reads as 9:16 defaults. */
+  framing: ProjectFraming;
+  /** Patch framing fields (clamped/sanitised) on the active project. */
+  setFraming: (patch: Partial<ProjectFraming>) => void;
+
+  /** Keyframe automation tracks for the active project (sparse;
+   *  undefined = every param static). */
+  keyframes: KeyframeTracks | undefined;
+  /** Replace the tracks (sanitised; empty = back to static). */
+  setKeyframes: (tracks: KeyframeTracks | undefined) => void;
 
   /** Effective Auto EQ flag for the active project — stored values
    *  win; projects saved before the flag existed read as ON. When
@@ -248,31 +395,10 @@ interface StudioState {
    * resolveLookParams (src/lib/looks.ts) wherever a request is built.
    */
   look: ProjectLook;
-  /** Store a look on the active project (preset pick, intensity, slider overrides). */
+  /** Store a look on the active project (preset pick, intensity,
+   *  slider overrides) — the grade takes INHERIT when they carry
+   *  no look of their own (Take.look via applyTakeEffects). */
   setProjectLook: (look: ProjectLook) => void;
-
-  /**
-   * The active project's Extra Style 2.0 state — null when the
-   * project has none (classic lyrics render). A state with an
-   * empty `styleId` is the favorites-only shell: the project has
-   * hearted styles but none selected (see
-   * toggleFavoriteExtraStyle). A creative choice, so a track
-   * change does NOT clear it.
-   */
-  extraStyle: ExtraStyleState | null;
-  /** Select a style (with its parameters), or clear it — clearing
-   *  keeps the project's favorites (collapses to the shell). */
-  setExtraStyle: (state: ExtraStyleState | null) => void;
-  /** Patch the selected style's parameter values. No-op when none selected. */
-  updateExtraStyleParams: (patch: Partial<Record<string, ExtraStyleParamValue>>) => void;
-  /** Heart/unheart a 2.0 style (per-project favorite, on the state's favoriteStyleIds). */
-  toggleFavoriteExtraStyle: (styleId: string) => void;
-  /** Notices from load-time v1 retirement migration / 2.0 state validation. */
-  extraStyleNotices: string[];
-  clearExtraStyleNotices: () => void;
-  /** Recently used 2.0 styles, per device, most recent first (max 5). */
-  recentExtraStyleIds: string[];
-  recordRecentExtraStyle: (styleId: string) => void;
 
   // ---- Global camera + settings preferences ----
   facing: CameraType;
@@ -285,10 +411,16 @@ interface StudioState {
   setZoom: (v: number | ((current: number) => number)) => void;
   countdown: CountdownSeconds;
   setCountdown: (v: CountdownSeconds) => void;
+  /** Derived from captureQuality (fallback CameraView quality). */
   resolution: VideoQuality;
+  /** Legacy setter: maps into the capture-quality preset. */
   setResolution: (v: VideoQuality) => void;
+  /** Derived from captureQuality. */
   frameRate: FrameRatePref;
+  /** Legacy setter: maps into the capture-quality preset. */
   setFrameRate: (v: FrameRatePref) => void;
+  /** The one capture preset (resolution + fps). Settings' only
+   *  quality control; exportQuality stays distinct (export tier). */
   captureQuality: CaptureQuality;
   setCaptureQuality: (v: CaptureQuality) => void;
   /** Native recorder stabilization: ON = the connection's .auto mode. */
@@ -307,6 +439,17 @@ interface StudioState {
   setCountInBeats: (v: CountInBeats) => void;
   metronome: boolean;
   setMetronome: (v: boolean | ((current: boolean) => boolean)) => void;
+  /** Haptic feedback (Settings > Feedback). Default ON, persisted
+   * in PersistedProjects prefs.haptics; mirrored into the
+   * src/lib/haptics.ts module flag. */
+  hapticsEnabled: boolean;
+  setHapticsEnabled: (v: boolean) => void;
+  /** Preview quality mode (Settings → Preview quality). Preview
+   *  only — exports always render full quality. Persisted in
+   *  prefs.previewQuality; mirrored into src/lib/previewQuality.ts
+   *  + the native adaptive controller. */
+  previewQualityMode: PreviewQualityMode;
+  setPreviewQualityMode: (v: PreviewQualityMode) => void;
   autosave: boolean;
   setAutosave: (v: boolean | ((current: boolean) => boolean)) => void;
   exportQuality: ExportQualityPref;
@@ -328,6 +471,26 @@ interface StudioState {
 
 const StudioContext = createContext<StudioState | null>(null);
 
+/**
+ * Context split (perf audit 2026-12-24, P1): the mega-context value
+ * changes identity on ANY state change, re-rendering every consumer.
+ * Two narrower contexts ride alongside it (same provider, same
+ * values — useStudio() is unchanged for existing screens):
+ *  - Actions: every callback is identity-stable, so this value
+ *    NEVER changes after mount; dispatch-only components using
+ *    useStudioActions() never re-render for state changes.
+ *  - Settings: global camera/export prefs only; useStudioSettings()
+ *    consumers (the Settings tab) re-render only when a pref flips,
+ *    not on every project patch / lyric slider tick.
+ */
+export type StudioActions = Pick<StudioState, 'createProject' | 'openProject' | 'deleteProject' | 'renameProject' | 'markProjectExported' | 'setEdl' | 'applyEdl' | 'setTrack' | 'setTrackDuration' | 'setTrackRegion' | 'addTake' | 'removeTake' | 'updateTake' | 'applyTakeBackground' | 'applyTakeEffects' | 'setTrackSections' | 'setShuffleFrequency' | 'setWatermarkEnabled' | 'setAutoEqEnabled' | 'setMixMasterEnabled' | 'setMixMasterStages' | 'applyMixMasterTrack' | 'restoreMixMasterSource' | 'setLyricsEnabled' | 'setLyrics' | 'updateLyricLine' | 'addLyricLine' | 'deleteLyricLine' | 'setLyricStyle' | 'toggleFavoriteLyricFont' | 'toggleFavoriteLyricAnimation' | 'shiftAllLyrics' | 'setLyricsOffset' | 'applyLibrarySong' | 'deleteSongLibraryEntry' | 'setProjectLook' | 'setFacing' | 'setTorch' | 'setMirror' | 'setZoom' | 'setCountdown' | 'setResolution' | 'setFrameRate' | 'setCaptureQuality' | 'setStabilization' | 'setLockExposureWhileRecording' | 'setGridOverlay' | 'setLevelGuide' | 'setAudioOffsetMs' | 'setCountInBeats' | 'setMetronome' | 'setHapticsEnabled' | 'setPreviewQualityMode' | 'setAutosave' | 'setExportQuality' | 'setExportTargetSizeMB' | 'setAutoVolume'>;
+export type StudioSettings = Pick<StudioState, 'facing' | 'setFacing' | 'torch' | 'setTorch' | 'mirror' | 'setMirror' | 'zoom' | 'setZoom' | 'countdown' | 'setCountdown' | 'resolution' | 'setResolution' | 'frameRate' | 'setFrameRate' | 'captureQuality' | 'setCaptureQuality' | 'stabilization' | 'setStabilization' | 'lockExposureWhileRecording' | 'setLockExposureWhileRecording' | 'gridOverlay' | 'setGridOverlay' | 'levelGuide' | 'setLevelGuide' | 'audioOffsetMs' | 'setAudioOffsetMs' | 'countInBeats' | 'setCountInBeats' | 'metronome' | 'setMetronome' | 'hapticsEnabled' | 'setHapticsEnabled' | 'previewQualityMode' | 'setPreviewQualityMode' | 'autosave' | 'setAutosave' | 'exportQuality' | 'setExportQuality' | 'exportTargetSizeMB' | 'setExportTargetSizeMB' | 'autoVolume' | 'setAutoVolume'>;
+const StudioActionsContext = createContext<StudioActions | null>(null);
+const StudioSettingsContext = createContext<StudioSettings | null>(null);
+
+const EMPTY_TAKES: Take[] = [];
+const EMPTY_TRACK_REGION: AudioRegion = { startSeconds: 0, durationSeconds: null };
+
 export function StudioProvider({ children }: { children: ReactNode }) {
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
@@ -344,9 +507,17 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const [zoom, setZoom] = useState(0);
   // Timer defaults OFF (Jaizon, device test 2026-11-08).
   const [countdown, setCountdown] = useState<CountdownSeconds>(0);
-  const [resolution, setResolution] = useState<VideoQuality>('1080p');
-  const [frameRate, setFrameRate] = useState<FrameRatePref>(30);
+  // One capture preset; resolution/frameRate derive from it (see
+  // captureQualityFromLegacy). Default unchanged: 1080p · 30fps.
   const [captureQuality, setCaptureQuality] = useState<CaptureQuality>('1080p30');
+  const { resolution, frameRate } = legacyFromCaptureQuality(captureQuality);
+  const setResolution = useCallback((v: VideoQuality) => {
+    setCaptureQuality((current) => captureQualityFromLegacy(v, legacyFromCaptureQuality(current).frameRate));
+  }, []);
+  const setFrameRate = useCallback((v: FrameRatePref) => {
+    // No 4K30 preset: 30fps lands on 1080p30; 60fps keeps 4K if set.
+    setCaptureQuality((current) => (v === 30 ? '1080p30' : current === '4k60' ? '4k60' : '1080p60'));
+  }, []);
   // Capture enhancements (Balanced quality update): stabilization
   // auto-on, exposure locked while a take records — both default ON
   // and auto-applied; Settings turns them off.
@@ -358,14 +529,33 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   // Count-in defaults OFF too (device test 2026-11-08).
   const [countInBeats, setCountInBeats] = useState<CountInBeats>(0);
   const [metronome, setMetronome] = useState(false);
+  // Haptic feedback: default ON (iOS-native expectation; the
+  // Settings toggle is the escape hatch). Unlike the neighbouring
+  // session-only prefs this one persists (prefs.haptics) — a
+  // toggle that resets every launch is a broken promise.
+  const [hapticsEnabled, setHapticsEnabledState] = useState(true);
+  const setHapticsEnabled = useCallback((v: boolean) => {
+    setHapticsEnabledState(v);
+    // Synchronous module-flag sync so flipping the toggle ON can
+    // fire its proof tap immediately (settings.tsx).
+    setHapticsEnabledFlag(v);
+  }, []);
+  useEffect(() => {
+    setHapticsEnabledFlag(hapticsEnabled);
+  }, [hapticsEnabled]);
+  // Preview quality: default Auto, persisted like haptics (a
+  // Performance choice that resets every launch would cook the
+  // phone it was meant to protect).
+  const [previewQualityMode, setPreviewQualityModeState] =
+    useState<PreviewQualityMode>('auto');
+  const setPreviewQualityMode = useCallback((v: PreviewQualityMode) => {
+    setPreviewQualityModeState(v);
+    setPreviewQualityModeStore(v);
+  }, []);
   const [autosave, setAutosave] = useState(true);
   const [exportQuality, setExportQuality] = useState<ExportQualityPref>('balanced');
   const [exportTargetSizeMB, setExportTargetSizeMB] = useState(0);
   const [autoVolume, setAutoVolume] = useState(true);
-  // Extra Styles 2.0: load-time migration/validation notices, and
-  // the device's recently used styles (persisted with the project list).
-  const [extraStyleNotices, setExtraStyleNotices] = useState<string[]>([]);
-  const [recentExtraStyleIds, setRecentExtraStyleIds] = useState<string[]>([]);
 
   const activeProject = useMemo(
     () => projects.find((p) => p.id === activeProjectId) ?? null,
@@ -377,55 +567,48 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     activeProjectRef.current = activeProject;
   }, [activeProject]);
+  // Same pattern for the project list / library: openProject and
+  // deleteProject read them at tap time through refs so the
+  // callbacks themselves stay identity-stable (actions context).
+  const projectsRef = useRef<Project[]>([]);
+  useEffect(() => {
+    projectsRef.current = projects;
+  }, [projects]);
+  const songLibraryRef = useRef<SongLibraryEntry[]>([]);
+  useEffect(() => {
+    songLibraryRef.current = songLibrary;
+  }, [songLibrary]);
 
   // ---- Hydrate from disk once; guarantee at least one project exists
   // so the studio always opens onto something real. ----
   useEffect(() => {
     let alive = true;
     void (async () => {
-      const loaded = await loadProjects();
+      // Belt-and-braces over the sanitised load (persistence.ts): if
+      // anything in hydration throws anyway, fall through to a fresh
+      // project and ALWAYS mark hydrated — previously a throw here
+      // was an unhandled rejection that left `hydrated` false (and
+      // persistence disabled) for the whole session.
+      let loaded: Awaited<ReturnType<typeof loadProjects>> = null;
+      try {
+        loaded = await loadProjects();
+      } catch {
+        loaded = null;
+      }
       if (!alive) return;
+      try {
+      // Persisted haptics pref reaches the module flag on start,
+      // whether or not any projects survived hydration.
+      if (typeof loaded?.prefs?.haptics === 'boolean') {
+        setHapticsEnabled(loaded.prefs.haptics);
+      }
+      if (loaded?.prefs?.previewQuality) {
+        setPreviewQualityMode(loaded.prefs.previewQuality);
+      }
       if (loaded && loaded.projects.length > 0) {
-        const cleaned = cleanStoredLyrics(loaded.projects);
-        // Extra Styles 2.0 load pass (catalog available only on a
-        // native build — in Expo Go the catalog is null and stored
-        // v1 templates / 2.0 state are left exactly as they are, so
-        // nothing migrates until a build that can verify it):
-        //  - a stored v1 templateId retires one-shot into its 2.0
-        //    successor (or classic lyrics), with a notice;
-        //  - stored 2.0 state is validated against the registry
-        //    (unknown / newer-version styles drop with a notice).
-        // The templateId is cleared either way so the migration
-        // never re-runs; lyrics are untouched by both.
-        let migrated = cleaned;
-        const catalog = await getCachedExtraStyleCatalog();
-        if (catalog) {
-          const notices: string[] = [];
-          migrated = cleaned.map((p) => {
-            let next = p;
-            const templateId = p.lyrics?.templateId;
-            if (templateId && p.lyrics) {
-              const lyrics = p.lyrics;
-              const result = migrateV1Template(templateId, catalog);
-              if (result.notice) notices.push(result.notice);
-              next = {
-                ...next,
-                lyrics: { ...lyrics, templateId: undefined },
-                ...(result.state ? { extraStyle: result.state } : {}),
-              };
-            }
-            if (next.extraStyle) {
-              const validated = validateExtraStyleState(next.extraStyle, catalog);
-              if (validated.notice) notices.push(validated.notice);
-              next = { ...next, extraStyle: validated.state ?? undefined };
-            }
-            return next;
-          });
-          if (notices.length > 0) setExtraStyleNotices(notices);
-        }
-        setProjects(migrated);
+        const cleaned = cleanStoredLyrics(loaded.projects).map(stripLegacyStyleFields);
+        setProjects(cleaned);
         setSongLibrary(cleanStoredLibrary(loaded.songLibrary));
-        setRecentExtraStyleIds(loaded.recentExtraStyleIds ?? []);
         setActiveProjectId(
           loaded.activeProjectId && loaded.projects.some((p) => p.id === loaded.activeProjectId)
             ? loaded.activeProjectId
@@ -436,25 +619,68 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         setProjects([first]);
         setActiveProjectId(first.id);
       }
-      setHydrated(true);
+      } catch {
+        if (!alive) return;
+        const first = createEmptyProject('My first project');
+        setProjects([first]);
+        setActiveProjectId(first.id);
+      }
+      if (alive) setHydrated(true);
     })();
     return () => {
       alive = false;
     };
-  }, []);
+  }, [setHapticsEnabled, setPreviewQualityMode]);
 
   // ---- Persist (debounced) whenever projects change after hydration. ----
+  // Save failures are tracked, not swallowed: after 2 consecutive
+  // failures `saveFailed` flips (screens can warn; VoiceOver hears
+  // it once) and every later change retries the save. A success
+  // clears the streak. Backgrounding flushes immediately so the
+  // last 400ms of edits are not lost to a kill.
+  const [saveFailed, setSaveFailed] = useState(false);
+  const saveFailStreak = useRef(0);
+  const latestPersisted = useRef<PersistedProjects | null>(null);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flushSave = useCallback(() => {
+    const snapshot = latestPersisted.current;
+    if (!snapshot) return;
+    void saveProjects(snapshot)
+      .then((ok) => {
+        if (ok) {
+          saveFailStreak.current = 0;
+          setSaveFailed(false);
+        } else {
+          saveFailStreak.current += 1;
+          if (saveFailStreak.current === 2) {
+            setSaveFailed(true);
+            announce('Your projects could not be saved. Check available storage.');
+          }
+        }
+      })
+      .catch(() => {});
+  }, []);
   useEffect(() => {
     if (!hydrated) return;
+    latestPersisted.current = {
+      version: 1,
+      projects,
+      activeProjectId,
+      songLibrary,
+      prefs: { haptics: hapticsEnabled, previewQuality: previewQualityMode },
+    };
     if (saveTimer.current) clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(() => {
-      void saveProjects({ version: 1, projects, activeProjectId, songLibrary, recentExtraStyleIds });
-    }, 400);
+    saveTimer.current = setTimeout(flushSave, 400);
     return () => {
       if (saveTimer.current) clearTimeout(saveTimer.current);
     };
-  }, [projects, activeProjectId, songLibrary, recentExtraStyleIds, hydrated]);
+  }, [projects, activeProjectId, songLibrary, hapticsEnabled, previewQualityMode, hydrated, flushSave]);
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (next) => {
+      if (next === 'background' || next === 'inactive') flushSave();
+    });
+    return () => sub.remove();
+  }, [flushSave]);
 
   /** Patch the active project immutably + stamp updatedAt. */
   const patchActiveProject = useCallback((patch: Partial<Project>) => {
@@ -462,6 +688,22 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const id = activeProjectRef.current?.id;
       if (!id) return current;
       return current.map((p) => (p.id === id ? { ...p, ...patch, updatedAt: Date.now() } : p));
+    });
+  }, []);
+
+  /**
+   * Functional variant: the patch is computed from the LATEST project
+   * inside the state updater, not from activeProjectRef (synced in an
+   * effect, so it lags one commit). Take writes use this — a manual
+   * syncAdjustFrames nudge and an automatic sync measurement landing in
+   * the same commit window must merge, never clobber each other
+   * (docs/audits/sync-robustness.md).
+   */
+  const patchActiveProjectFn = useCallback((fn: (project: Project) => Partial<Project>) => {
+    setProjects((current) => {
+      const id = activeProjectRef.current?.id;
+      if (!id) return current;
+      return current.map((p) => (p.id === id ? { ...p, ...fn(p), updatedAt: Date.now() } : p));
     });
   }, []);
 
@@ -474,27 +716,33 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     return project.id;
   }, []);
 
-  const openProject = useCallback(
-    (id: string) => {
-      if (!projects.some((p) => p.id === id)) return;
-      setActiveProjectId(id);
-            setTrackSections([]);
-      },
-    [projects],
-  );
+  const openProject = useCallback((id: string) => {
+    if (!projectsRef.current.some((p) => p.id === id)) return;
+    setActiveProjectId(id);
+    setTrackSections([]);
+  }, []);
 
-  const deleteProject = useCallback(
-    (id: string) => {
-      setProjects((current) => {
-        const next = current.filter((p) => p.id !== id);
-        if (activeProjectId === id) {
-          setActiveProjectId(next[0]?.id ?? null);
-                          }
-        return next;
-      });
-    },
-    [activeProjectId],
-  );
+  const deleteProject = useCallback((id: string) => {
+    const current = projectsRef.current;
+    const deleted = current.find((p) => p.id === id);
+    const next = current.filter((p) => p.id !== id);
+    setProjects(next);
+    if (activeProjectRef.current?.id === id) {
+      setActiveProjectId(next[0]?.id ?? null);
+      setTrackSections([]);
+    }
+    if (deleted) {
+      cleanupOrphanedMedia(
+        [
+          deleted.track?.uri,
+          deleted.mixMasterSource?.uri,
+          ...deleted.takes.flatMap((t) => [t.uri, t.background?.uri]),
+        ],
+        next,
+        songLibraryRef.current,
+      );
+    }
+  }, []);
 
   const renameProject = useCallback((id: string, name: string) => {
     const trimmed = name.trim();
@@ -508,10 +756,15 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
   // ---- Active-project creative state (legacy-compatible accessors) ----
   const track = activeProject?.track ?? null;
-  const takes = useMemo(() => activeProject?.takes ?? [], [activeProject]);
+  // Narrow deps (perf audit P1): keying these on the whole
+  // activeProject object recomputed them on every patch; the
+  // stored sub-objects keep identity across unrelated patches.
+  const storedTakes = activeProject?.takes;
+  const takes = useMemo(() => storedTakes ?? EMPTY_TAKES, [storedTakes]);
+  const storedTrackRegion = activeProject?.trackRegion;
   const trackRegion = useMemo(
-    () => activeProject?.trackRegion ?? { startSeconds: 0, durationSeconds: null },
-    [activeProject],
+    () => storedTrackRegion ?? EMPTY_TRACK_REGION,
+    [storedTrackRegion],
   );
   const edl = activeProject?.edl ?? null;
   const shuffleFrequency = activeProject?.shuffleFrequency ?? 'normal';
@@ -563,10 +816,20 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
   const setTrackRegion = useCallback(
     (region: AudioRegion) => {
+      // Single write choke point for the chop: quantize to the 0.1s
+      // grid here (src/lib/audioRegion.ts) so every writer — drag,
+      // steppers, tap-centre — stores clean tenths. durationSeconds
+      // null ("to the end of the track") stays null, which is also
+      // how a non-tenth true track end stays exact. Loaded old
+      // projects are NOT requantized (persistence keeps raw floats);
+      // they snap to the grid on their next region write.
       patchActiveProject({
         trackRegion: {
-          startSeconds: Math.max(0, region.startSeconds),
-          durationSeconds: region.durationSeconds === null ? null : Math.max(1, region.durationSeconds),
+          startSeconds: Math.max(0, quantizeRegionSeconds(region.startSeconds)),
+          durationSeconds:
+            region.durationSeconds === null
+              ? null
+              : Math.max(MIN_REGION_SECONDS, quantizeRegionSeconds(region.durationSeconds)),
         },
       });
       // Region changed — any sampled section table belongs to the old region.
@@ -586,6 +849,25 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
   const setWatermarkEnabled = useCallback(
     (enabled: boolean) => patchActiveProject({ watermarkEnabled: enabled }),
+    [patchActiveProject],
+  );
+
+  const framing = useMemo(() => effectiveFraming(activeProject), [activeProject]);
+  const setFraming = useCallback(
+    (patch: Partial<ProjectFraming>) =>
+      patchActiveProjectFn((current) => ({
+        framing: sanitizeFraming({ ...effectiveFraming(current), ...patch }),
+      })),
+    [patchActiveProjectFn],
+  );
+
+  const keyframes = useMemo(
+    () => sanitizeKeyframeTracks(activeProject?.keyframes),
+    [activeProject],
+  );
+  const setKeyframes = useCallback(
+    (tracks: KeyframeTracks | undefined) =>
+      patchActiveProject({ keyframes: sanitizeKeyframeTracks(tracks) }),
     [patchActiveProject],
   );
 
@@ -612,7 +894,14 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   // defaults (both stages ON at 100%). The setter patches the
   // stored object, so a toggle/intensity change re-renders the
   // processed song (the native cache key includes the settings).
-  const mixMasterStages = resolveMixMasterStageSettings(activeProject?.mixMasterStages);
+  // Memoized on the stored settings: resolving inline minted a new
+  // object every provider render, which alone invalidated the
+  // context value (and every downstream memo keyed on it).
+  const storedMixMasterStages = activeProject?.mixMasterStages;
+  const mixMasterStages = useMemo(
+    () => resolveMixMasterStageSettings(storedMixMasterStages),
+    [storedMixMasterStages],
+  );
 
   const setMixMasterStages = useCallback(
     (patch: Partial<MixMasterStageSettings>) => {
@@ -838,9 +1127,15 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     [patchActiveProject, setTrack],
   );
 
-  const deleteSongLibraryEntry = useCallback((key: string) => {
-    setSongLibrary((current) => removeSongLibraryEntry(current, key));
-  }, []);
+  const deleteSongLibraryEntry = useCallback(
+    (key: string) => {
+      const deleted = songLibrary.find((e) => e.key === key);
+      const next = removeSongLibraryEntry(songLibrary, key);
+      setSongLibrary(next);
+      if (deleted) cleanupOrphanedMedia([deleted.uri], projects, next);
+    },
+    [projects, songLibrary],
+  );
 
   // A known song brings its lyrics back: when the active project's
   // track matches a library entry and the project has no lyrics of
@@ -868,115 +1163,124 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   // Original — no grade) so the Editor and Export always agree;
   // writes go through patchActiveProject like every creative field,
   // and — unlike lyrics — a track change does NOT clear it.
-  const look = useMemo(() => effectiveLook(activeProject), [activeProject]);
+  // Same identity fix as mixMasterStages: effectiveLook mints a new
+  // object per call, so key it on the stored look only — an
+  // unrelated patch (lyric tick, rename) must not rebuild the
+  // editor's resolved look / preview request.
+  const storedLook = activeProject?.look;
+  const look = useMemo(
+    () => effectiveLook(storedLook ? { look: storedLook } : null),
+    [storedLook],
+  );
 
   const setProjectLook = useCallback(
     (next: ProjectLook) => patchActiveProject({ look: next }),
     [patchActiveProject],
   );
 
-  // ---- Extra Styles 2.0 (Phase 3) ----
-  const extraStyle = activeProject?.extraStyle ?? null;
-
-  const setExtraStyle = useCallback(
-    (next: ExtraStyleState | null) => {
-      const current = activeProjectRef.current?.extraStyle;
-      if (!next) {
-        // Clearing keeps favorites: collapse to the shell when the
-        // project has hearted styles, otherwise drop the field.
-        const favs = current?.favoriteStyleIds;
-        if (favs && favs.length > 0) {
-          patchActiveProject({
-            extraStyle: { styleId: '', styleVersion: 1, params: {}, favoriteStyleIds: favs },
-          });
-        } else {
-          patchActiveProject({ extraStyle: undefined });
-        }
-        return;
-      }
-      // A new selection keeps the project's existing favorites
-      // unless it brings its own.
-      const favs = next.favoriteStyleIds ?? current?.favoriteStyleIds;
-      patchActiveProject({ extraStyle: favs ? { ...next, favoriteStyleIds: favs } : next });
-    },
-    [patchActiveProject],
-  );
-
-  const updateExtraStyleParams = useCallback(
-    (patch: Partial<Record<string, ExtraStyleParamValue>>) => {
-      const current = activeProjectRef.current?.extraStyle;
-      if (!current?.styleId) return;
-      // Strip undefined entries: the params record carries no
-      // undefined values, and a param edit never deletes a key.
-      const params: Record<string, ExtraStyleParamValue> = { ...current.params };
-      for (const [key, value] of Object.entries(patch)) {
-        if (value === undefined) delete params[key];
-        else params[key] = value;
-      }
-      patchActiveProject({ extraStyle: { ...current, params } });
-    },
-    [patchActiveProject],
-  );
-
-  const toggleFavoriteExtraStyle = useCallback(
-    (styleId: string) => {
-      const current = activeProjectRef.current?.extraStyle;
-      const favs = current?.favoriteStyleIds ?? [];
-      const nextFavs = favs.includes(styleId)
-        ? favs.filter((id) => id !== styleId)
-        : [...favs, styleId];
-      if (current) {
-        patchActiveProject({ extraStyle: { ...current, favoriteStyleIds: nextFavs } });
-      } else {
-        patchActiveProject({
-          extraStyle: { styleId: '', styleVersion: 1, params: {}, favoriteStyleIds: nextFavs },
-        });
-      }
-    },
-    [patchActiveProject],
-  );
-
-  const clearExtraStyleNotices = useCallback(() => {
-    setExtraStyleNotices([]);
-  }, []);
-
-  const recordRecentExtraStyle = useCallback((styleId: string) => {
-    setRecentExtraStyleIds((current) =>
-      [styleId, ...current.filter((id) => id !== styleId)].slice(0, 5),
-    );
-  }, []);
-
   const addTake = useCallback(
     (take: Take) => {
-      const current = activeProjectRef.current;
-      if (!current) return;
-      // Stable "Take N" numbering: assign the next sequence number so
-      // deleting a take never renumbers the survivors.
-      const withSeq: Take =
-        take.seq !== undefined
-          ? take
-          : { ...take, seq: current.takes.reduce((max, t) => Math.max(max, t.seq ?? 0), 0) + 1 };
-      patchActiveProject({ takes: [withSeq, ...current.takes] });
+      patchActiveProjectFn((current) => {
+        // Stable "Take N" numbering: assign the next sequence number so
+        // deleting a take never renumbers the survivors.
+        const withSeq: Take =
+          take.seq !== undefined
+            ? take
+            : { ...take, seq: current.takes.reduce((max, t) => Math.max(max, t.seq ?? 0), 0) + 1 };
+        return { takes: [withSeq, ...current.takes] };
+      });
+      // Mask precompute trigger: only when the take arrives with
+      // a background already enabled (see src/lib/personMasks.ts).
+      onTakeAddedForMasks(take);
     },
-    [patchActiveProject],
+    [patchActiveProjectFn],
   );
 
   const updateTake = useCallback(
     (takeId: string, patch: Partial<Take>) => {
-      const current = activeProjectRef.current;
-      if (!current) return;
-      patchActiveProject({ takes: current.takes.map((t) => (t.id === takeId ? { ...t, ...patch } : t)) });
+      patchActiveProjectFn((current) => ({ takes: patchTakeInList(current.takes, takeId, patch) }));
     },
-    [patchActiveProject],
+    [patchActiveProjectFn],
+  );
+
+  // One write path for the whole per-take effects stack
+  // (background / mask / person effect / look). The patch is
+  // applied inside the state updater from the LATEST takes, so
+  // a sync measurement landing in the same commit window merges
+  // instead of clobbering (patchActiveProjectFn's contract);
+  // patch functions must therefore be pure (they may run twice:
+  // once here for the mask trigger, once in the updater).
+  const applyEffects = useCallback(
+    (
+      takeIds: string[] | 'all',
+      patch: TakeEffectsPatch | ((take: Take) => TakeEffectsPatch),
+      backgroundAuthoritative = false,
+    ) => {
+      // Mask precompute trigger: takes that newly need a mask
+      // (gained a plate) or newly gained a person effect over an
+      // existing plate. Slider patches on an already-masked take
+      // do not retrigger — masks are per take, not per choice,
+      // and ensurePersonMasks dedupes/cache-hits cheaply anyway.
+      const before = activeProjectRef.current?.takes ?? [];
+      const after = applyEffectsToTakes(before, takeIds, patch, { backgroundAuthoritative });
+      const newlyMasked = after.filter((next, i) => {
+        if (next === before[i]) return false;
+        if (takeNeedsPersonMask(next) && !takeNeedsPersonMask(before[i])) return true;
+        return (
+          !!resolveTakeEffects(next).personEffect &&
+          !resolveTakeEffects(before[i]).personEffect &&
+          takeNeedsPersonMask(next)
+        );
+      });
+      patchActiveProjectFn((current) => ({
+        takes: applyEffectsToTakes(current.takes, takeIds, patch, { backgroundAuthoritative }),
+      }));
+      if (newlyMasked.length > 0) onBackgroundEnabledForMasks(newlyMasked);
+    },
+    [patchActiveProjectFn],
+  );
+
+  const applyTakeEffects = useCallback(
+    (
+      takeIds: string[] | 'all',
+      patch: TakeEffectsPatch | ((take: Take) => TakeEffectsPatch),
+    ) => applyEffects(takeIds, patch),
+    [applyEffects],
+  );
+
+  const applyTakeBackground = useCallback(
+    (
+      takeIds: string[] | 'all',
+      background: TakeBackground | null | ((take: Take) => TakeBackground | null),
+    ) => {
+      // Value = plate template (each take keeps its own mask /
+      // person effect / look; None keeps the stack). Function =
+      // authoritative per-take edit (panel sliders), so the
+      // returned plate's embedded edge/render sync the stack.
+      if (typeof background === 'function') {
+        applyEffects(takeIds, (take) => ({ background: background(take) }), true);
+      } else {
+        applyEffects(takeIds, { background });
+      }
+    },
+    [applyEffects],
   );
 
   const removeTake = useCallback(
     (takeId: string) => {
-      const current = activeProjectRef.current;
-      if (!current) return;
-      patchActiveProject({ takes: current.takes.filter((t) => t.id !== takeId) });
+      const active = activeProjectRef.current;
+      const deleted = active?.takes.find((t) => t.id === takeId);
+      patchActiveProjectFn((current) => ({ takes: current.takes.filter((t) => t.id !== takeId) }));
+      // Cancel + delete the take's cached person masks.
+      onTakeRemovedForMasks(takeId);
+      if (active && deleted) {
+        const remaining = projects.map((p) =>
+          p.id === active.id ? { ...p, takes: p.takes.filter((t) => t.id !== takeId) } : p,
+        );
+        cleanupOrphanedMedia([deleted.uri, deleted.background?.uri], remaining, songLibrary);
+      }
     },
-    [patchActiveProject],
+    [patchActiveProjectFn, projects, songLibrary],
   );
 
 
@@ -990,6 +1294,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       activeProject,
       activeProjectId,
       hydrated,
+      saveFailed,
       createProject,
       openProject,
       deleteProject,
@@ -1007,12 +1312,18 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       addTake,
       removeTake,
       updateTake,
+      applyTakeBackground,
+      applyTakeEffects,
       trackSections,
       setTrackSections,
       shuffleFrequency,
       setShuffleFrequency,
       watermarkEnabled,
       setWatermarkEnabled,
+      framing,
+      setFraming,
+      keyframes,
+      setKeyframes,
       autoEqEnabled,
       setAutoEqEnabled,
       mixMasterEnabled,
@@ -1040,14 +1351,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       deleteSongLibraryEntry,
       look,
       setProjectLook,
-      extraStyle,
-      setExtraStyle,
-      updateExtraStyleParams,
-      toggleFavoriteExtraStyle,
-      extraStyleNotices,
-      clearExtraStyleNotices,
-      recentExtraStyleIds,
-      recordRecentExtraStyle,
       resolution,
       setResolution,
       frameRate,
@@ -1068,6 +1371,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setCountInBeats,
       metronome,
       setMetronome,
+      hapticsEnabled,
+      setHapticsEnabled,
+      previewQualityMode,
+      setPreviewQualityMode,
       autosave,
       setAutosave,
       exportQuality,
@@ -1092,6 +1399,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       activeProject,
       activeProjectId,
       hydrated,
+      saveFailed,
       createProject,
       openProject,
       deleteProject,
@@ -1109,11 +1417,17 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       addTake,
       removeTake,
       updateTake,
+      applyTakeBackground,
+      applyTakeEffects,
       trackSections,
       shuffleFrequency,
       setShuffleFrequency,
       watermarkEnabled,
       setWatermarkEnabled,
+      framing,
+      setFraming,
+      keyframes,
+      setKeyframes,
       autoEqEnabled,
       setAutoEqEnabled,
       mixMasterEnabled,
@@ -1141,14 +1455,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       deleteSongLibraryEntry,
       look,
       setProjectLook,
-      extraStyle,
-      setExtraStyle,
-      updateExtraStyleParams,
-      toggleFavoriteExtraStyle,
-      extraStyleNotices,
-      clearExtraStyleNotices,
-      recentExtraStyleIds,
-      recordRecentExtraStyle,
       resolution,
       frameRate,
       captureQuality,
@@ -1160,6 +1466,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setAudioOffsetMs,
       countInBeats,
       metronome,
+      hapticsEnabled,
+      setHapticsEnabled,
+      previewQualityMode,
+      setPreviewQualityMode,
       autosave,
       exportQuality,
       exportTargetSizeMB,
@@ -1172,11 +1482,245 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     ],
   );
 
-  return <StudioContext.Provider value={value}>{children}</StudioContext.Provider>;
+  // Split-context values (see StudioActions above). Actions are
+  // all identity-stable callbacks, so this memo never recomputes;
+  // settings recomputes only when a pref actually changes.
+  const actions = useMemo<StudioActions>(
+    () => ({
+      createProject,
+      openProject,
+      deleteProject,
+      renameProject,
+      markProjectExported,
+      setEdl,
+      applyEdl,
+      setTrack,
+      setTrackDuration,
+      setTrackRegion,
+      addTake,
+      removeTake,
+      updateTake,
+      applyTakeBackground,
+      applyTakeEffects,
+      setTrackSections,
+      setShuffleFrequency,
+      setWatermarkEnabled,
+      setAutoEqEnabled,
+      setMixMasterEnabled,
+      setMixMasterStages,
+      applyMixMasterTrack,
+      restoreMixMasterSource,
+      setLyricsEnabled,
+      setLyrics,
+      updateLyricLine,
+      addLyricLine,
+      deleteLyricLine,
+      setLyricStyle,
+      toggleFavoriteLyricFont,
+      toggleFavoriteLyricAnimation,
+      shiftAllLyrics,
+      setLyricsOffset,
+      applyLibrarySong,
+      deleteSongLibraryEntry,
+      setProjectLook,
+      setFacing,
+      setTorch,
+      setMirror,
+      setZoom,
+      setCountdown,
+      setResolution,
+      setFrameRate,
+      setCaptureQuality,
+      setStabilization,
+      setLockExposureWhileRecording,
+      setGridOverlay,
+      setLevelGuide,
+      setAudioOffsetMs,
+      setCountInBeats,
+      setMetronome,
+      setHapticsEnabled,
+      setPreviewQualityMode,
+      setAutosave,
+      setExportQuality,
+      setExportTargetSizeMB,
+      setAutoVolume,
+    }),
+    [
+      createProject,
+      openProject,
+      deleteProject,
+      renameProject,
+      markProjectExported,
+      setEdl,
+      applyEdl,
+      setTrack,
+      setTrackDuration,
+      setTrackRegion,
+      addTake,
+      removeTake,
+      updateTake,
+      applyTakeBackground,
+      applyTakeEffects,
+      setTrackSections,
+      setShuffleFrequency,
+      setWatermarkEnabled,
+      setAutoEqEnabled,
+      setMixMasterEnabled,
+      setMixMasterStages,
+      applyMixMasterTrack,
+      restoreMixMasterSource,
+      setLyricsEnabled,
+      setLyrics,
+      updateLyricLine,
+      addLyricLine,
+      deleteLyricLine,
+      setLyricStyle,
+      toggleFavoriteLyricFont,
+      toggleFavoriteLyricAnimation,
+      shiftAllLyrics,
+      setLyricsOffset,
+      applyLibrarySong,
+      deleteSongLibraryEntry,
+      setProjectLook,
+      setFacing,
+      setTorch,
+      setMirror,
+      setZoom,
+      setCountdown,
+      setResolution,
+      setFrameRate,
+      setCaptureQuality,
+      setStabilization,
+      setLockExposureWhileRecording,
+      setGridOverlay,
+      setLevelGuide,
+      setAudioOffsetMs,
+      setCountInBeats,
+      setMetronome,
+      setHapticsEnabled,
+      setPreviewQualityMode,
+      setAutosave,
+      setExportQuality,
+      setExportTargetSizeMB,
+      setAutoVolume,
+    ],
+  );
+  const settings = useMemo<StudioSettings>(
+    () => ({
+      facing,
+      setFacing,
+      torch,
+      setTorch,
+      mirror,
+      setMirror,
+      zoom,
+      setZoom,
+      countdown,
+      setCountdown,
+      resolution,
+      setResolution,
+      frameRate,
+      setFrameRate,
+      captureQuality,
+      setCaptureQuality,
+      stabilization,
+      setStabilization,
+      lockExposureWhileRecording,
+      setLockExposureWhileRecording,
+      gridOverlay,
+      setGridOverlay,
+      levelGuide,
+      setLevelGuide,
+      audioOffsetMs,
+      setAudioOffsetMs,
+      countInBeats,
+      setCountInBeats,
+      metronome,
+      setMetronome,
+      hapticsEnabled,
+      setHapticsEnabled,
+      previewQualityMode,
+      setPreviewQualityMode,
+      autosave,
+      setAutosave,
+      exportQuality,
+      setExportQuality,
+      exportTargetSizeMB,
+      setExportTargetSizeMB,
+      autoVolume,
+      setAutoVolume,
+    }),
+    [
+      facing,
+      setFacing,
+      torch,
+      setTorch,
+      mirror,
+      setMirror,
+      zoom,
+      setZoom,
+      countdown,
+      setCountdown,
+      resolution,
+      setResolution,
+      frameRate,
+      setFrameRate,
+      captureQuality,
+      setCaptureQuality,
+      stabilization,
+      setStabilization,
+      lockExposureWhileRecording,
+      setLockExposureWhileRecording,
+      gridOverlay,
+      setGridOverlay,
+      levelGuide,
+      setLevelGuide,
+      audioOffsetMs,
+      setAudioOffsetMs,
+      countInBeats,
+      setCountInBeats,
+      metronome,
+      setMetronome,
+      hapticsEnabled,
+      setHapticsEnabled,
+      previewQualityMode,
+      setPreviewQualityMode,
+      autosave,
+      setAutosave,
+      exportQuality,
+      setExportQuality,
+      exportTargetSizeMB,
+      setExportTargetSizeMB,
+      autoVolume,
+      setAutoVolume,
+    ],
+  );
+
+  return (
+    <StudioActionsContext.Provider value={actions}>
+      <StudioSettingsContext.Provider value={settings}>
+        <StudioContext.Provider value={value}>{children}</StudioContext.Provider>
+      </StudioSettingsContext.Provider>
+    </StudioActionsContext.Provider>
+  );
 }
 
 export function useStudio(): StudioState {
   const ctx = useContext(StudioContext);
   if (!ctx) throw new Error('useStudio must be used inside <StudioProvider>');
+  return ctx;
+}
+
+/** Dispatch-only access: never re-renders for state changes. */
+export function useStudioActions(): StudioActions {
+  const ctx = useContext(StudioActionsContext);
+  if (!ctx) throw new Error('useStudioActions must be used inside <StudioProvider>');
+  return ctx;
+}
+
+/** Global prefs only: re-renders only when a pref changes. */
+export function useStudioSettings(): StudioSettings {
+  const ctx = useContext(StudioSettingsContext);
+  if (!ctx) throw new Error('useStudioSettings must be used inside <StudioProvider>');
   return ctx;
 }

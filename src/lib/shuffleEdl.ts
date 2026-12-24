@@ -1,4 +1,4 @@
-import type { MusicalSection, ShuffleFrequency } from '../types';
+import type { AspectRatioId, MusicalSection, ShuffleFrequency } from '../types';
 import { SHUFFLE_FREQUENCY_LENGTHS } from '../types';
 import { buildSections, subdivideSections } from './analysis';
 import {
@@ -13,6 +13,7 @@ import {
   type Edl,
   type EdlValidation,
 } from './edl';
+import { renderCanvasForAspect } from './framing';
 import { generateShuffle, seededRandom } from './shuffle';
 
 /**
@@ -88,6 +89,10 @@ export interface BuildEdlFromShuffleInput {
   audioUri: string | null;
   /** Project output canvas. Defaults to the EDL default (1080×1920). */
   canvas?: { width: number; height: number };
+  /** Output aspect mode (Editor → Frame); absent = '9:16'. A
+   *  non-default mode pins the built EDL's canvas to the mode's
+   *  exact export resolution, whatever `canvas` says. */
+  aspect?: AspectRatioId;
 }
 
 export interface ShuffleEdlInfo {
@@ -106,7 +111,7 @@ export interface BuildEdlFromShuffleResult {
 }
 
 export function buildEdlFromShuffle(input: BuildEdlFromShuffleInput): BuildEdlFromShuffleResult {
-  const { sections, takes, frequency, seed, previousSequence, regionStartSeconds, audioUri, canvas } = input;
+  const { sections, takes, frequency, seed, previousSequence, regionStartSeconds, audioUri, canvas, aspect } = input;
   const fps = DEFAULT_FPS;
   const targetLength = SHUFFLE_FREQUENCY_LENGTHS[frequency];
 
@@ -141,6 +146,11 @@ export function buildEdlFromShuffle(input: BuildEdlFromShuffleInput): BuildEdlFr
   const base: Edl = {
     ...emptyEdl(fps),
     ...(canvas ? { canvas: { width: canvas.width, height: canvas.height } } : {}),
+    ...(aspect && aspect !== '9:16'
+      ? { aspect, canvas: renderCanvasForAspect(aspect) }
+      : aspect
+        ? { aspect }
+        : {}),
     audio: { uri: audioUri, regionStartFrame: secondsToFrames(regionStartSeconds, fps), volume: 1 },
   };
 
@@ -208,15 +218,24 @@ export interface BuildEdlFromSingleTakeInput {
   audioUri: string | null;
   /** Project output canvas. Defaults to the EDL default (1080×1920). */
   canvas?: { width: number; height: number };
+  /** Output aspect mode (Editor → Frame); absent = '9:16'. A
+   *  non-default mode pins the built EDL's canvas to the mode's
+   *  exact export resolution, whatever `canvas` says. */
+  aspect?: AspectRatioId;
 }
 
 export function buildEdlFromSingleTake(input: BuildEdlFromSingleTakeInput): Edl {
-  const { take, regionStartSeconds, regionLengthSeconds, audioUri, canvas } = input;
+  const { take, regionStartSeconds, regionLengthSeconds, audioUri, canvas, aspect } = input;
   const fps = DEFAULT_FPS;
   const regionFrames = Math.max(0, secondsToFrames(regionLengthSeconds, fps));
   const base: Edl = {
     ...emptyEdl(fps),
     ...(canvas ? { canvas: { width: canvas.width, height: canvas.height } } : {}),
+    ...(aspect && aspect !== '9:16'
+      ? { aspect, canvas: renderCanvasForAspect(aspect) }
+      : aspect
+        ? { aspect }
+        : {}),
     audio: { uri: audioUri, regionStartFrame: secondsToFrames(regionStartSeconds, fps), volume: 1 },
   };
   const takeFrames = secondsToFrames(take.durationSeconds ?? 0, fps);

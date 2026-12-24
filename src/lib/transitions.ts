@@ -1,0 +1,1048 @@
+/**
+ * Professional Cinematic Transition Engine — catalog + pure resolution logic.
+ *
+ * Spec: docs/TRANSITION-ENGINE.md. This module is deliberately dependency-free
+ * (no React, no EDL, no native bridge) so the catalog, sanitisation,
+ * progress maths, handle clamping and background-mode resolution can be
+ * unit-tested in plain Node and shared by the editor UI, `edl.ts` and the
+ * composition-request builder without import cycles.
+ *
+ * STATUS (audited 2026-12-24 against the Swift sources): all 32 ids
+ * have a native kernel AND a builder route — core 15 + occlusion /
+ * location jump-cut in Transitions.swift, creative 15 in
+ * TransitionCreative.swift, all reached via `transitionInStyleKind`
+ * → `MvmtTransitionKind.gpuKind` → `MvmtTransitionRenderer.blend`.
+ * Plain dip / cross-dissolve keep the legacy opacity ramps (linear,
+ * byte-identical); non-default dip colour/hold, dissolve gamma, an
+ * explicit easing or a `colorHex` routes them onto the GPU kernel
+ * instead (builder `legacyNeedsGpuParams`).
+ *
+ * `kernelStatus: 'shipped'` therefore means exactly: kernel exists,
+ * builder routes it, and the defining effect renders — never a
+ * silent fallback to another kind. It does NOT claim every catalog
+ * param is wired: `nativeParams` lists the param keys the Swift
+ * kernel actually reads (via `transitionInParamsJson`); any catalog
+ * param NOT listed there is inert (defaults-only, no UI control may
+ * expose it). Conditional kinds carry a `renderNote` the picker
+ * shows (masked kinds need a person; approximations say so).
+ * A future `'designed'` entry must be badged PREVIEW in the picker
+ * with its `fallbackId` disclosed — never offered as if it renders.
+ * On-device parity QA (spec §11) is still Jaizon's verdict; shipped
+ * here is a code audit, not a device claim.
+ *
+ * Invariants (spec §2):
+ * - A transition lives on the boundary INTO a segment (`transitionIn`),
+ *   centred on that boundary, half its width on each side. It never changes
+ *   total timeline length, segment starts, or song sync.
+ * - Progress is a pure function of integer timeline frame — never wall
+ *   clock, never accumulated state — so preview, export, scrubbing and
+ *   seeking into the middle of a window all agree frame-for-frame.
+ * - Masked ("green screen") clips are composited per clip FIRST
+ *   (person mask + background), and transitions blend the composited
+ *   frames — except in the explicit background modes below, which say
+ *   exactly which layer transitions and which stays put.
+ */
+
+// ---------------------------------------------------------------------------
+// Identity
+// ---------------------------------------------------------------------------
+
+/** The 18 classic transitions. `dip` covers dip-to-black and dip-to-white
+ *  via its `color` param; legacy stored `dip` maps onto it unchanged. */
+export type ClassicTransitionId =
+  | 'cross-dissolve'
+  | 'dip'
+  | 'whip-pan'
+  | 'zoom-blur'
+  | 'spin'
+  | 'slide'
+  | 'push'
+  | 'wipe'
+  | 'iris'
+  | 'glitch'
+  | 'rgb-split'
+  | 'film-burn'
+  | 'light-leak'
+  | 'morph-warp'
+  | 'kaleidoscope'
+  | 'pixelate'
+  | 'swirl'
+  | 'page-curl';
+
+/** The 12 original music-native transitions. */
+export type MusicTransitionId =
+  | 'beat-drop-zoom'
+  | 'bass-shake'
+  | 'lyric-swipe'
+  | 'strobe-cut'
+  | 'vinyl-spin'
+  | 'tape-rewind'
+  | 'neon-trail'
+  | 'mirror-flip'
+  | 'prism-split'
+  | 'echo-ghost'
+  | 'tempo-ramp'
+  | 'shutter';
+
+/** Transitions that only exist because of person masking. */
+export type MaskedTransitionId = 'occlusion-wipe' | 'location-jump-cut';
+
+export type TransitionId = ClassicTransitionId | MusicTransitionId | MaskedTransitionId;
+
+export type TransitionFamily = 'classic' | 'music' | 'masked';
+
+/** Stored kinds from Edit Modes Stage 3, still valid in persisted EDLs. */
+export type LegacyTransitionKind = 'dip' | 'crossfade';
+
+/** Legacy kind → catalog id. `dip` is already a catalog id (black default). */
+export const LEGACY_TRANSITION_ALIASES: Record<LegacyTransitionKind, TransitionId> = {
+  dip: 'dip',
+  crossfade: 'cross-dissolve',
+};
+
+// ---------------------------------------------------------------------------
+// Background ("green screen") modes — spec §6
+// ---------------------------------------------------------------------------
+
+/**
+ * What happens to the person-mask background across a transition.
+ *
+ * - `with-clip` (default): each clip is fully composited first
+ *   (background + masked person), then the transition blends the two
+ *   finished frames. The background transitions exactly like footage.
+ * - `continuity`: both sides share ONE background (same identity), rendered
+ *   once on a continuous timeline phase; only the person layers transition
+ *   over it. The location holds still while the performer changes —
+ *   no background restart, drift jump or double-exposure of the room.
+ * - `person-only`: the incoming background is already in place from the
+ *   start of the window; only the person transitions over it.
+ * - `background-only`: the person hard-cuts at the boundary; only the
+ *   background transitions behind them.
+ * - `background-cut`: the person transitions (or holds) while the
+ *   background hard-switches exactly on the boundary frame — the
+ *   location jump-cut. `location-jump-cut` is this mode as a transition.
+ */
+export type TransitionBackgroundMode =
+  | 'with-clip'
+  | 'continuity'
+  | 'person-only'
+  | 'background-only'
+  | 'background-cut';
+
+export const TRANSITION_BACKGROUND_MODES: readonly TransitionBackgroundMode[] = [
+  'with-clip',
+  'continuity',
+  'person-only',
+  'background-only',
+  'background-cut',
+];
+
+/** Modes that need a person mask on at least one side to mean anything. */
+const MASKED_BACKGROUND_MODES: readonly TransitionBackgroundMode[] = [
+  'continuity',
+  'person-only',
+  'background-only',
+  'background-cut',
+];
+
+// ---------------------------------------------------------------------------
+// Parameters
+// ---------------------------------------------------------------------------
+
+export type TransitionParamValue = number | string | boolean;
+
+export interface TransitionParamSpec {
+  key: string;
+  label: string;
+  kind: 'number' | 'enum' | 'boolean';
+  /** Number params: legal range + slider step. Values clamp, never throw. */
+  min?: number;
+  max?: number;
+  step?: number;
+  /** Enum params: legal values; anything else falls back to `default`. */
+  options?: readonly string[];
+  default: TransitionParamValue;
+  /** Show in the picker's first row (max ~3 per transition, spec §10). */
+  primary?: boolean;
+}
+
+export type TransitionParams = Record<string, TransitionParamValue>;
+
+const num = (
+  key: string,
+  label: string,
+  min: number,
+  max: number,
+  def: number,
+  step = 0.01,
+  primary = false,
+): TransitionParamSpec => ({ key, label, kind: 'number', min, max, step, default: def, primary });
+
+const enm = (
+  key: string,
+  label: string,
+  options: readonly string[],
+  def: string,
+  primary = false,
+): TransitionParamSpec => ({ key, label, kind: 'enum', options, default: def, primary });
+
+const bool = (key: string, label: string, def: boolean): TransitionParamSpec => ({
+  key,
+  label,
+  kind: 'boolean',
+  default: def,
+});
+
+const DIRECTIONS = ['left', 'right', 'up', 'down'] as const;
+const direction = (def: string = 'left'): TransitionParamSpec =>
+  enm('direction', 'Direction', DIRECTIONS, def, true);
+const intensity = (def = 0.6): TransitionParamSpec => num('intensity', 'Intensity', 0, 1, def, 0.01, true);
+const softness = (def = 0.15): TransitionParamSpec => num('softness', 'Softness', 0, 1, def);
+
+// ---------------------------------------------------------------------------
+// Catalog entry
+// ---------------------------------------------------------------------------
+
+export type TransitionEasing = 'linear' | 'ease-in' | 'ease-out' | 'ease-in-out' | 'snap';
+
+/**
+ * Which source handles the kernel consumes. A centred window needs the
+ * outgoing clip's post-roll and the incoming clip's pre-roll (spec §4);
+ * `none` kernels (dip, strobe, location jump) work on the frames already
+ * inside the segments and never degrade for lack of handles.
+ */
+export type TransitionHandleNeed = 'both' | 'out' | 'in' | 'none';
+
+export type TransitionMaskNeed = 'none' | 'either' | 'both' | 'incoming' | 'outgoing';
+
+/** Rough GPU cost class, for the preview quality tier (spec §8). */
+export type TransitionGpuTier = 'blend' | 'affine' | 'warp' | 'multi-sample' | 'mask';
+
+export interface TransitionCatalogEntry {
+  id: TransitionId;
+  name: string;
+  family: TransitionFamily;
+  /** One-line character note for the picker. */
+  blurb: string;
+  /** Native kernel family that renders this id (spec §8). */
+  kernel: string;
+  /** 'shipped' = Swift kernel exists + builder routes it + defining
+   *  effect renders (see header). 'designed' = spec only; picker
+   *  must badge it PREVIEW and disclose `fallbackId`. */
+  kernelStatus: 'shipped' | 'designed';
+  /** Catalog param keys the Swift kernel actually reads. Params not
+   *  listed are INERT — defaults-only, never expose a control for
+   *  them. Universal controls (duration, intensity, direction,
+   *  easing, seed, focal, motionBlur, colorHex) ride descriptor
+   *  fields, not this list, except where a catalog param of the
+   *  same name is the one consumed. */
+  nativeParams: readonly string[];
+  /** Picker disclosure for conditional / approximate rendering
+   *  (needs a person mask, visual-only, no optical flow…). */
+  renderNote?: string;
+  gpuTier: TransitionGpuTier;
+  /** Durations are FULL window width in EDL frames (30fps grid). */
+  defaultDurationFrames: number;
+  minDurationFrames: number;
+  maxDurationFrames: number;
+  easing: TransitionEasing;
+  handleNeed: TransitionHandleNeed;
+  maskNeed: TransitionMaskNeed;
+  /** Background modes this transition can honour; others resolve to
+   *  `with-clip` (see `resolveBackgroundMode`). */
+  backgroundModes: readonly TransitionBackgroundMode[];
+  defaultBackgroundMode: TransitionBackgroundMode;
+  /** Effect peaks exactly on the boundary frame (dip, whip, beat drop) —
+   *  the cut/beat stays legible at the centre of the window. */
+  peaksAtBoundary: boolean;
+  /** Deterministic fallback when a prerequisite is missing (no mask,
+   *  no handles, kernel unavailable). Never a silent hard cut. */
+  fallbackId: TransitionId;
+  params: readonly TransitionParamSpec[];
+}
+
+const ALL_BG_MODES = TRANSITION_BACKGROUND_MODES;
+/** Full-frame warps read wrong applied to a person layer alone; they may
+ *  still run over a continuous background as a whole-frame effect. */
+const FRAME_BG_MODES: readonly TransitionBackgroundMode[] = ['with-clip', 'continuity'];
+
+type EntryInit = Omit<
+  TransitionCatalogEntry,
+  'kernelStatus' | 'backgroundModes' | 'defaultBackgroundMode'
+> &
+  Partial<Pick<TransitionCatalogEntry, 'kernelStatus' | 'backgroundModes' | 'defaultBackgroundMode'>>;
+
+const entry = (init: EntryInit): TransitionCatalogEntry => ({
+  // Audited 2026-12-24: every catalog id has a routed Swift kernel
+  // (header). A new entry without one MUST pass
+  // kernelStatus: 'designed' explicitly.
+  kernelStatus: 'shipped',
+  backgroundModes: ALL_BG_MODES,
+  defaultBackgroundMode: 'with-clip',
+  ...init,
+});
+
+// ---------------------------------------------------------------------------
+// The catalog: 18 classic + 12 music-native + 2 masked-native
+// ---------------------------------------------------------------------------
+
+export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
+  // ---- Classic -----------------------------------------------------------
+  entry({
+    id: 'cross-dissolve', name: 'Cross Dissolve', family: 'classic',
+    nativeParams: ['gamma'],
+    blurb: 'One shot melts into the next.',
+    kernel: 'blend', kernelStatus: 'shipped', gpuTier: 'blend',
+    defaultDurationFrames: 15, minDurationFrames: 4, maxDurationFrames: 90,
+    // Legacy ramp is linear; explicit easing / gamma != 1 routes GPU.
+    easing: 'linear', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: false, fallbackId: 'dip',
+    params: [num('gamma', 'Blend curve', 0.5, 2, 1, 0.05, true)],
+  }),
+  entry({
+    id: 'dip', name: 'Dip', family: 'classic',
+    nativeParams: ['color', 'hold'],
+    blurb: 'Fade through black — or white — and back.',
+    kernel: 'blend', kernelStatus: 'shipped', gpuTier: 'blend',
+    defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 60,
+    // Legacy ramp is linear; colour/hold/explicit easing routes GPU.
+    easing: 'linear', handleNeed: 'none', maskNeed: 'none',
+    peaksAtBoundary: true, fallbackId: 'cross-dissolve',
+    params: [
+      enm('color', 'Through', ['black', 'white'], 'black', true),
+      num('hold', 'Hold at colour', 0, 0.6, 0, 0.01, true),
+    ],
+  }),
+  entry({
+    id: 'whip-pan', name: 'Whip Pan', family: 'classic',
+    nativeParams: ['direction', 'blur', 'overshoot'],
+    blurb: 'The camera whips sideways into the next shot.',
+    kernel: 'affine-blur', gpuTier: 'multi-sample',
+    defaultDurationFrames: 9, minDurationFrames: 4, maxDurationFrames: 24,
+    easing: 'snap', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: true, fallbackId: 'slide',
+    params: [direction(), num('blur', 'Motion blur', 0, 1, 0.8, 0.01, true), num('overshoot', 'Overshoot', 0, 0.3, 0.06)],
+  }),
+  entry({
+    id: 'zoom-blur', name: 'Zoom Blur', family: 'classic',
+    nativeParams: ['direction', 'zoom', 'blur'],
+    blurb: 'Punch in through a radial blur, land on the next shot.',
+    kernel: 'affine-blur', gpuTier: 'multi-sample',
+    defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 30,
+    easing: 'snap', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: true, fallbackId: 'cross-dissolve',
+    params: [
+      enm('direction', 'Direction', ['in', 'out'], 'in', true),
+      num('zoom', 'Zoom amount', 1.1, 3, 1.8, 0.05, true),
+      num('blur', 'Radial blur', 0, 1, 0.7),
+    ],
+  }),
+  entry({
+    id: 'spin', name: 'Spin', family: 'classic',
+    nativeParams: ['direction', 'turns', 'blur'],
+    blurb: 'The frame rotates through a blur into the next take.',
+    kernel: 'affine-blur', gpuTier: 'multi-sample',
+    defaultDurationFrames: 12, minDurationFrames: 6, maxDurationFrames: 36,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: true, fallbackId: 'cross-dissolve',
+    params: [
+      enm('direction', 'Direction', ['clockwise', 'counter'], 'clockwise', true),
+      num('turns', 'Turns', 0.25, 2, 0.5, 0.25, true),
+      num('blur', 'Motion blur', 0, 1, 0.6),
+    ],
+  }),
+  entry({
+    id: 'slide', name: 'Slide', family: 'classic',
+    nativeParams: ['direction', 'parallax', 'softness'],
+    blurb: 'The next shot slides over the last, like a card.',
+    kernel: 'affine', gpuTier: 'affine',
+    defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 45,
+    easing: 'ease-in-out', handleNeed: 'in', maskNeed: 'none',
+    peaksAtBoundary: false, fallbackId: 'push',
+    params: [direction(), num('parallax', 'Parallax', 0, 0.5, 0.15, 0.01, true), softness(0.05)],
+  }),
+  entry({
+    id: 'push', name: 'Push', family: 'classic',
+    nativeParams: ['direction', 'gap'],
+    blurb: 'The next shot shoves the last one off screen.',
+    kernel: 'affine', gpuTier: 'affine',
+    defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 45,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: false, fallbackId: 'slide',
+    params: [direction(), num('gap', 'Gap', 0, 0.1, 0, 0.005, true)],
+  }),
+  entry({
+    id: 'wipe', name: 'Wipe', family: 'classic',
+    nativeParams: ['direction', 'angle', 'softness', 'border'],
+    blurb: 'A clean edge sweeps the new shot across.',
+    kernel: 'mask-wipe', gpuTier: 'blend',
+    defaultDurationFrames: 15, minDurationFrames: 4, maxDurationFrames: 60,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: false, fallbackId: 'cross-dissolve',
+    params: [
+      direction(),
+      num('angle', 'Angle', -45, 45, 0, 1, true),
+      softness(0.08),
+      num('border', 'Edge line', 0, 0.05, 0, 0.002),
+    ],
+  }),
+  entry({
+    id: 'iris', name: 'Iris', family: 'classic',
+    nativeParams: ['shape', 'softness', 'invert'],
+    blurb: 'The next shot opens from the centre, old-Hollywood style.',
+    kernel: 'mask-wipe', gpuTier: 'blend',
+    defaultDurationFrames: 18, minDurationFrames: 6, maxDurationFrames: 60,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: false, fallbackId: 'wipe',
+    params: [
+      enm('shape', 'Shape', ['circle', 'diamond', 'rectangle'], 'circle', true),
+      softness(0.1),
+      bool('invert', 'Close instead of open', false),
+    ],
+  }),
+  entry({
+    id: 'glitch', name: 'Glitch', family: 'classic',
+    nativeParams: ['intensity', 'slices', 'rgbOffset'],
+    blurb: 'Signal breaks up, slices jump, the next shot locks in.',
+    kernel: 'slice-displace', gpuTier: 'warp',
+    defaultDurationFrames: 9, minDurationFrames: 3, maxDurationFrames: 24,
+    easing: 'linear', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: true, fallbackId: 'rgb-split',
+    params: [
+      intensity(0.7),
+      num('slices', 'Slices', 4, 48, 18, 1, true),
+      num('rgbOffset', 'Colour split', 0, 1, 0.4),
+    ],
+  }),
+  entry({
+    id: 'rgb-split', name: 'RGB Split', family: 'classic',
+    nativeParams: ['offset', 'angle'],
+    blurb: 'Colour channels tear apart, then snap back together.',
+    kernel: 'channel-offset', gpuTier: 'blend',
+    defaultDurationFrames: 9, minDurationFrames: 3, maxDurationFrames: 30,
+    easing: 'snap', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: true, fallbackId: 'cross-dissolve',
+    params: [
+      num('offset', 'Offset', 0, 1, 0.5, 0.01, true),
+      num('angle', 'Angle', 0, 360, 0, 1, true),
+    ],
+  }),
+  entry({
+    id: 'film-burn', name: 'Film Burn', family: 'classic',
+    nativeParams: ['intensity', 'warmth', 'grain'],
+    blurb: 'The frame burns away at the edges, warm and blown out.',
+    kernel: 'overlay-burn', gpuTier: 'blend',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 45,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: true, fallbackId: 'light-leak',
+    params: [intensity(0.7), num('warmth', 'Warmth', 0, 1, 0.7, 0.01, true), num('grain', 'Grain', 0, 1, 0.3)],
+  }),
+  entry({
+    id: 'light-leak', name: 'Light Leak', family: 'classic',
+    nativeParams: ['hue', 'intensity', 'direction'],
+    blurb: 'A wash of leaked light carries you into the next shot.',
+    kernel: 'overlay-leak', gpuTier: 'blend',
+    defaultDurationFrames: 18, minDurationFrames: 6, maxDurationFrames: 60,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: true, fallbackId: 'cross-dissolve',
+    params: [
+      enm('hue', 'Colour', ['warm', 'red', 'teal', 'violet'], 'warm', true),
+      intensity(0.6),
+      direction('right'),
+    ],
+  }),
+  entry({
+    id: 'morph-warp', name: 'Morph Warp', family: 'classic',
+    nativeParams: ['strength', 'bulge'],
+    renderNote: 'Approximation: warp + dissolve, no optical flow.',
+    blurb: 'The image liquefies and re-forms as the next shot.',
+    kernel: 'warp-displace', gpuTier: 'warp',
+    defaultDurationFrames: 18, minDurationFrames: 8, maxDurationFrames: 60,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: true, fallbackId: 'cross-dissolve',
+    params: [num('strength', 'Warp', 0, 1, 0.55, 0.01, true), num('bulge', 'Bulge', -1, 1, 0.3, 0.01, true)],
+  }),
+  entry({
+    id: 'kaleidoscope', name: 'Kaleidoscope', family: 'classic',
+    nativeParams: ['segments', 'rotation', 'zoom'],
+    blurb: 'The frame folds into a turning mandala, then unfolds.',
+    kernel: 'warp-kaleido', gpuTier: 'warp',
+    defaultDurationFrames: 24, minDurationFrames: 12, maxDurationFrames: 60,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: true, fallbackId: 'mirror-flip',
+    params: [
+      num('segments', 'Segments', 4, 16, 8, 2, true),
+      num('rotation', 'Rotation', 0, 1, 0.5, 0.01, true),
+      num('zoom', 'Zoom', 0, 1, 0.4),
+    ],
+  }),
+  entry({
+    id: 'pixelate', name: 'Pixelate', family: 'classic',
+    nativeParams: ['block', 'dither'],
+    blurb: 'Blocks grow until the shot is abstract, then resolve.',
+    kernel: 'pixelate', gpuTier: 'blend',
+    defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 36,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: true, fallbackId: 'cross-dissolve',
+    params: [num('block', 'Block size', 0, 1, 0.7, 0.01, true), bool('dither', 'Dither', false)],
+  }),
+  entry({
+    id: 'swirl', name: 'Swirl', family: 'classic',
+    nativeParams: ['direction', 'strength', 'radius'],
+    blurb: 'The centre twists into a vortex and unwinds as the next shot.',
+    kernel: 'warp-swirl', gpuTier: 'warp',
+    defaultDurationFrames: 18, minDurationFrames: 8, maxDurationFrames: 45,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: true, fallbackId: 'spin',
+    params: [
+      enm('direction', 'Direction', ['clockwise', 'counter'], 'clockwise', true),
+      num('strength', 'Twist', 0, 1, 0.6, 0.01, true),
+      num('radius', 'Radius', 0.2, 1.5, 0.9, 0.05),
+    ],
+  }),
+  entry({
+    id: 'page-curl', name: 'Page Curl', family: 'classic',
+    nativeParams: ['corner', 'curl', 'shadow'],
+    renderNote: 'Approximation: fold reveal, no page mesh.',
+    blurb: 'The shot peels away like a page (2.5D approximation).',
+    kernel: 'warp-curl', gpuTier: 'warp',
+    defaultDurationFrames: 18, minDurationFrames: 8, maxDurationFrames: 45,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: false, fallbackId: 'slide',
+    params: [
+      enm('corner', 'Corner', ['bottom-right', 'bottom-left', 'top-right', 'top-left'], 'bottom-right', true),
+      num('curl', 'Curl radius', 0, 1, 0.5, 0.01, true),
+      num('shadow', 'Shadow', 0, 1, 0.5),
+    ],
+  }),
+
+  // ---- Music-native ------------------------------------------------------
+  entry({
+    id: 'beat-drop-zoom', name: 'Beat Drop Zoom', family: 'music',
+    nativeParams: ['zoom', 'shake', 'flash'],
+    blurb: 'Slow push, then the drop slams into the next shot.',
+    kernel: 'affine-blur', gpuTier: 'multi-sample',
+    defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 30,
+    easing: 'snap', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: true, fallbackId: 'zoom-blur',
+    params: [
+      num('zoom', 'Slam zoom', 1.1, 3, 2, 0.05, true),
+      num('shake', 'Impact shake', 0, 1, 0.35, 0.01, true),
+      num('flash', 'Impact flash', 0, 1, 0.25),
+    ],
+  }),
+  entry({
+    id: 'bass-shake', name: 'Bass Shake', family: 'music',
+    nativeParams: ['amplitude', 'frequency', 'rgbOffset'],
+    blurb: 'The frame rattles with the low end across the cut.',
+    kernel: 'shake', gpuTier: 'affine',
+    defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 36,
+    easing: 'linear', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: true, fallbackId: 'rgb-split',
+    params: [
+      num('amplitude', 'Shake', 0, 1, 0.5, 0.01, true),
+      num('frequency', 'Frequency', 0.5, 4, 1.5, 0.1, true),
+      num('rgbOffset', 'Colour split', 0, 1, 0.2),
+    ],
+  }),
+  entry({
+    id: 'lyric-swipe', name: 'Lyric Swipe', family: 'music',
+    nativeParams: ['direction', 'trail'],
+    renderNote: 'Panel swipe only — it does not follow the lyric line.',
+    blurb: 'A bright band sweeps with the lyric line into the next shot.',
+    kernel: 'mask-wipe', gpuTier: 'blend',
+    defaultDurationFrames: 9, minDurationFrames: 3, maxDurationFrames: 24,
+    easing: 'snap', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: false, fallbackId: 'wipe',
+    params: [
+      direction(),
+      num('trail', 'Light trail', 0, 1, 0.6, 0.01, true),
+      bool('followLyric', 'Follow lyric line', true),
+    ],
+  }),
+  entry({
+    id: 'strobe-cut', name: 'Strobe Cut', family: 'music',
+    nativeParams: ['flashes', 'duty', 'invert'],
+    blurb: 'Hard flashes alternate the two shots, then lock.',
+    kernel: 'strobe', gpuTier: 'blend',
+    defaultDurationFrames: 8, minDurationFrames: 2, maxDurationFrames: 18,
+    easing: 'linear', handleNeed: 'none', maskNeed: 'none',
+    peaksAtBoundary: true, fallbackId: 'dip',
+    params: [
+      num('flashes', 'Flashes', 1, 6, 3, 1, true),
+      num('duty', 'Flash width', 0.1, 0.9, 0.5, 0.05, true),
+      bool('invert', 'Invert flashes', false),
+    ],
+  }),
+  entry({
+    id: 'vinyl-spin', name: 'Vinyl Spin', family: 'music',
+    nativeParams: ['direction', 'turns', 'wobble'],
+    blurb: 'The shot spins up like a record, scratches into the next.',
+    kernel: 'affine-blur', gpuTier: 'multi-sample',
+    defaultDurationFrames: 18, minDurationFrames: 8, maxDurationFrames: 45,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: true, fallbackId: 'spin',
+    params: [
+      enm('direction', 'Direction', ['clockwise', 'counter'], 'clockwise', true),
+      num('turns', 'Turns', 0.5, 3, 1, 0.25, true),
+      num('wobble', 'Wobble', 0, 1, 0.3),
+    ],
+  }),
+  entry({
+    id: 'tape-rewind', name: 'Tape Rewind', family: 'music',
+    nativeParams: ['intensity', 'tracking', 'streaks'],
+    blurb: 'Tracking lines and speed streaks, like a rewound tape.',
+    kernel: 'slice-displace', gpuTier: 'warp',
+    defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 30,
+    easing: 'linear', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: true, fallbackId: 'glitch',
+    params: [
+      intensity(0.65),
+      num('tracking', 'Tracking band', 0, 1, 0.5, 0.01, true),
+      num('streaks', 'Speed streaks', 0, 1, 0.6),
+    ],
+  }),
+  entry({
+    id: 'neon-trail', name: 'Neon Trail', family: 'music',
+    nativeParams: ['hue', 'trail', 'glow'],
+    blurb: 'Motion leaves glowing after-images across the cut.',
+    kernel: 'temporal-taps', gpuTier: 'multi-sample',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 45,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: false, fallbackId: 'echo-ghost',
+    params: [
+      enm('hue', 'Colour', ['teal', 'magenta', 'violet', 'amber'], 'teal', true),
+      num('trail', 'Trail length', 0, 1, 0.6, 0.01, true),
+      num('glow', 'Glow', 0, 1, 0.6),
+    ],
+  }),
+  entry({
+    id: 'mirror-flip', name: 'Mirror Flip', family: 'music',
+    nativeParams: ['axis', 'segments'],
+    blurb: 'The frame folds over its own mirror image.',
+    kernel: 'warp-mirror', gpuTier: 'warp',
+    defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 36,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: true, fallbackId: 'kaleidoscope',
+    params: [
+      enm('axis', 'Axis', ['vertical', 'horizontal'], 'vertical', true),
+      num('segments', 'Folds', 2, 8, 2, 1, true),
+    ],
+  }),
+  entry({
+    id: 'prism-split', name: 'Prism Split', family: 'music',
+    nativeParams: ['facets', 'dispersion', 'rotation'],
+    blurb: 'The image fractures into glass facets with colour fringes.',
+    kernel: 'warp-prism', gpuTier: 'warp',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 45,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: true, fallbackId: 'rgb-split',
+    params: [
+      num('facets', 'Facets', 3, 24, 9, 1, true),
+      num('dispersion', 'Dispersion', 0, 1, 0.5, 0.01, true),
+      num('rotation', 'Rotation', 0, 1, 0.4),
+    ],
+  }),
+  entry({
+    id: 'echo-ghost', name: 'Echo Ghost', family: 'music',
+    nativeParams: ['echoes', 'spacing', 'mode'],
+    renderNote: "Same-frame echoes; 'time' mode renders as drift.",
+    blurb: 'Ghost copies of the performer echo out, then settle.',
+    kernel: 'temporal-taps', gpuTier: 'multi-sample',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 45,
+    easing: 'ease-out', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: false, fallbackId: 'cross-dissolve',
+    params: [
+      num('echoes', 'Echoes', 1, 6, 3, 1, true),
+      num('spacing', 'Spacing', 0, 1, 0.45, 0.01, true),
+      enm('mode', 'Mode', ['scale', 'drift', 'time'], 'scale'),
+    ],
+  }),
+  entry({
+    id: 'tempo-ramp', name: 'Tempo Ramp', family: 'music',
+    nativeParams: ['slow', 'snap'],
+    renderNote: 'Visual only — the song is never retimed.',
+    blurb: 'Time stretches, then snaps back to tempo on the next shot.',
+    kernel: 'time-remap', gpuTier: 'blend',
+    defaultDurationFrames: 24, minDurationFrames: 8, maxDurationFrames: 60,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: true, fallbackId: 'cross-dissolve',
+    params: [
+      num('slow', 'Slowest point', 0.1, 1, 0.35, 0.05, true),
+      num('snap', 'Snap back', 0, 1, 0.7, 0.01, true),
+    ],
+  }),
+  entry({
+    id: 'shutter', name: 'Shutter', family: 'music',
+    nativeParams: ['slats', 'direction', 'stagger', 'softness'],
+    blurb: 'Slats snap shut and reopen on the next shot.',
+    kernel: 'mask-wipe', gpuTier: 'blend',
+    defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 36,
+    easing: 'snap', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: true, fallbackId: 'wipe',
+    params: [
+      num('slats', 'Slats', 1, 24, 8, 1, true),
+      enm('direction', 'Direction', ['horizontal', 'vertical'], 'horizontal', true),
+      num('stagger', 'Stagger', 0, 1, 0.35),
+      softness(0.06),
+    ],
+  }),
+
+  // ---- Masked-native -----------------------------------------------------
+  entry({
+    id: 'occlusion-wipe', name: 'Occlusion Wipe', family: 'masked',
+    nativeParams: ['reveal', 'direction', 'feather', 'grow', 'edgeGlow'],
+    renderNote: 'Needs a person in frame; without one it renders as a wipe.',
+    blurb: 'Your own silhouette wipes the next shot in — walk through yourself.',
+    kernel: 'mask-occlusion', gpuTier: 'mask',
+    defaultDurationFrames: 15, minDurationFrames: 4, maxDurationFrames: 45,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'either',
+    defaultBackgroundMode: 'continuity',
+    peaksAtBoundary: false, fallbackId: 'wipe',
+    params: [
+      enm('reveal', 'Reveal with', ['outgoing', 'incoming'], 'outgoing', true),
+      direction(),
+      num('feather', 'Edge feather', 0, 1, 0.25, 0.01, true),
+      num('grow', 'Silhouette grow', 0, 1, 0.4),
+      num('edgeGlow', 'Edge glow', 0, 1, 0),
+    ],
+  }),
+  entry({
+    id: 'location-jump-cut', name: 'Location Jump-Cut', family: 'masked',
+    nativeParams: ['punch', 'flash'],
+    renderNote: 'Needs a background location on both cuts to jump the world; otherwise it crossfades with a punch.',
+    blurb: 'You hold the pose, the world jumps — on the beat.',
+    kernel: 'mask-background-cut', gpuTier: 'mask',
+    defaultDurationFrames: 4, minDurationFrames: 2, maxDurationFrames: 12,
+    easing: 'linear', handleNeed: 'none', maskNeed: 'both',
+    defaultBackgroundMode: 'background-cut',
+    peaksAtBoundary: true, fallbackId: 'dip',
+    params: [
+      num('punch', 'Scale punch', 0, 0.3, 0.06, 0.01, true),
+      num('flash', 'Beat flash', 0, 1, 0),
+      bool('holdPerson', 'Hold performer frame', false),
+    ],
+  }),
+];
+
+export const TRANSITION_BY_ID: ReadonlyMap<TransitionId, TransitionCatalogEntry> = new Map(
+  TRANSITION_CATALOG.map((t) => [t.id, t]),
+);
+
+export function getTransition(id: TransitionId): TransitionCatalogEntry {
+  const found = TRANSITION_BY_ID.get(id);
+  if (!found) throw new Error(`Unknown transition id: ${id}`);
+  return found;
+}
+
+export function isTransitionId(value: unknown): value is TransitionId {
+  return typeof value === 'string' && TRANSITION_BY_ID.has(value as TransitionId);
+}
+
+/** Catalog id for a stored kind (new id or legacy), or undefined if unknown. */
+export function transitionIdForStoredKind(kind: unknown): TransitionId | undefined {
+  if (isTransitionId(kind)) return kind;
+  if (kind === 'crossfade') return 'cross-dissolve';
+  return undefined;
+}
+
+/** Ids whose kernel + routing are verified in Swift (header audit). */
+export const SHIPPED_TRANSITION_IDS: readonly TransitionId[] = TRANSITION_CATALOG.filter(
+  (e) => e.kernelStatus === 'shipped',
+).map((e) => e.id);
+
+/** Ids that are spec-only. The picker badges these PREVIEW and
+ *  discloses the fallback; Auto must never pick one. */
+export const DESIGNED_TRANSITION_IDS: readonly TransitionId[] = TRANSITION_CATALOG.filter(
+  (e) => e.kernelStatus === 'designed',
+).map((e) => e.id);
+
+export function isTransitionShipped(id: TransitionId): boolean {
+  return getTransition(id).kernelStatus === 'shipped';
+}
+
+/** Catalog params the native kernel does NOT read (inert). */
+export function inertTransitionParams(def: TransitionCatalogEntry): string[] {
+  return def.params.map((p) => p.key).filter((key) => !def.nativeParams.includes(key));
+}
+
+/**
+ * Picker disclosure line for an entry, or undefined when it renders
+ * exactly as named with no conditions. Designed entries disclose
+ * their fallback; shipped conditional entries show `renderNote`.
+ */
+export function transitionStatusNote(def: TransitionCatalogEntry): string | undefined {
+  if (def.kernelStatus === 'designed') {
+    return `Preview — renders as ${getTransition(def.fallbackId).name} until its kernel ships.`;
+  }
+  return def.renderNote;
+}
+
+// ---------------------------------------------------------------------------
+// Stored + resolved forms (spec §3)
+// ---------------------------------------------------------------------------
+
+/**
+ * What the EDL stores on the incoming segment (`EdlSegment.transitionIn`).
+ * Sparse: absent params/backgroundMode/seed mean catalog defaults, so a
+ * plain `{ kind: 'whip-pan', durationFrames: 9 }` is a complete transition
+ * and old persisted EDLs (`dip`/`crossfade`, no params) hydrate unchanged.
+ */
+export interface StoredTransition {
+  kind: TransitionId | LegacyTransitionKind;
+  /** Full window width in EDL frames, centred on the boundary. */
+  durationFrames: number;
+  params?: TransitionParams;
+  backgroundMode?: TransitionBackgroundMode;
+  /** Deterministic noise seed (glitch, burn, prism…). Assigned once when
+   *  the transition is applied; never re-rolled by shuffle/render. */
+  seed?: number;
+}
+
+/** Fully-defaulted transition the native request carries. */
+export interface ResolvedTransition {
+  id: TransitionId;
+  durationFrames: number;
+  /** Half the window: frames on each side of the boundary. */
+  halfFrames: number;
+  params: TransitionParams;
+  backgroundMode: TransitionBackgroundMode;
+  seed: number;
+  easing: TransitionEasing;
+  kernel: string;
+}
+
+export const MIN_TRANSITION_DURATION_FRAMES = 2;
+export const MAX_TRANSITION_DURATION_FRAMES = 90;
+
+const clamp = (v: number, min: number, max: number): number => Math.min(max, Math.max(min, v));
+
+/** Complete, clamped param set for an entry: unknown keys dropped,
+ *  missing/invalid values replaced by catalog defaults. */
+export function sanitizeTransitionParams(
+  entryDef: TransitionCatalogEntry,
+  raw: TransitionParams | undefined,
+): TransitionParams {
+  const out: TransitionParams = {};
+  for (const spec of entryDef.params) {
+    const value = raw?.[spec.key];
+    if (spec.kind === 'number') {
+      out[spec.key] =
+        typeof value === 'number' && Number.isFinite(value)
+          ? clamp(value, spec.min ?? -Infinity, spec.max ?? Infinity)
+          : spec.default;
+    } else if (spec.kind === 'enum') {
+      out[spec.key] =
+        typeof value === 'string' && spec.options?.includes(value) ? value : spec.default;
+    } else {
+      out[spec.key] = typeof value === 'boolean' ? value : spec.default;
+    }
+  }
+  return out;
+}
+
+/**
+ * Stored → resolved, or undefined for an unknown kind (the transition is
+ * dropped, the boundary hard-cuts — same discipline as today's
+ * `sanitizeTransitionIn`). Duration clamps to the entry's range inside the
+ * global [2, 90]; legacy stored widths (4–90) are unaffected.
+ */
+export function resolveTransition(stored: StoredTransition | undefined): ResolvedTransition | undefined {
+  if (!stored) return undefined;
+  const id = transitionIdForStoredKind(stored.kind);
+  if (!id) return undefined;
+  const def = getTransition(id);
+  const rawDuration =
+    typeof stored.durationFrames === 'number' && Number.isFinite(stored.durationFrames)
+      ? Math.round(stored.durationFrames)
+      : def.defaultDurationFrames;
+  const durationFrames = clamp(
+    rawDuration,
+    Math.max(MIN_TRANSITION_DURATION_FRAMES, def.minDurationFrames),
+    Math.min(MAX_TRANSITION_DURATION_FRAMES, def.maxDurationFrames),
+  );
+  const backgroundMode =
+    stored.backgroundMode && def.backgroundModes.includes(stored.backgroundMode)
+      ? stored.backgroundMode
+      : def.defaultBackgroundMode;
+  return {
+    id,
+    durationFrames,
+    halfFrames: Math.floor(durationFrames / 2),
+    params: sanitizeTransitionParams(def, stored.params),
+    backgroundMode,
+    seed:
+      typeof stored.seed === 'number' && Number.isFinite(stored.seed)
+        ? Math.floor(Math.abs(stored.seed)) % 2_147_483_647
+        : 0,
+    easing: def.easing,
+    kernel: def.kernel,
+  };
+}
+
+/** Deterministic seed for a newly applied transition (FNV-1a over the
+ *  boundary identity). Same boundary → same glitch, forever. */
+export function transitionSeedForBoundary(inSegmentId: string, boundaryFrame: number): number {
+  let hash = 0x811c9dc5;
+  const text = `${inSegmentId}@${boundaryFrame}`;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0) % 2_147_483_647;
+}
+
+// ---------------------------------------------------------------------------
+// Progress maths — pure functions of integer frame (spec §5)
+// ---------------------------------------------------------------------------
+
+export function applyEasing(easing: TransitionEasing, p: number): number {
+  const t = clamp(p, 0, 1);
+  switch (easing) {
+    case 'linear':
+      return t;
+    case 'ease-in':
+      return t * t * t;
+    case 'ease-out':
+      return 1 - Math.pow(1 - t, 3);
+    case 'ease-in-out':
+      return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+    case 'snap':
+      // Fast through the middle, gentle landing: quintic ease-in-out.
+      return t < 0.5 ? 16 * Math.pow(t, 5) : 1 - Math.pow(-2 * t + 2, 5) / 2;
+  }
+}
+
+/**
+ * Raw progress at an integer timeline frame, or null outside the window.
+ * The window is half-open, [boundary − half, boundary + half): the frame
+ * before it is exactly the outgoing shot, the frame at boundary + half is
+ * exactly the incoming shot, and p = 0.5 lands on the boundary frame for
+ * even widths. Endpoints are identity by construction — no bleed, no
+ * one-frame flash of the other shot (spec §5.2).
+ */
+export function transitionProgressAtFrame(
+  frame: number,
+  boundaryFrame: number,
+  halfFrames: number,
+): number | null {
+  if (halfFrames < 1) return null;
+  const start = boundaryFrame - halfFrames;
+  const end = boundaryFrame + halfFrames;
+  if (frame < start || frame >= end) return null;
+  return (frame - start) / (2 * halfFrames);
+}
+
+/** Peak-at-boundary envelope: exactly 0 at both ends (identity
+ *  endpoints, spec §5.2 — sin(π) is 1.2e-16, not 0), 1 on the boundary. */
+export function transitionEnvelope(p: number): number {
+  if (p <= 0 || p >= 1) return 0;
+  return Math.sin(p * Math.PI);
+}
+
+// ---------------------------------------------------------------------------
+// Handle clamping (spec §4)
+// ---------------------------------------------------------------------------
+
+export interface TransitionHandleBudget {
+  /** Requested full width in timeline frames. */
+  durationFrames: number;
+  /** Timeline lengths of the neighbouring segments. */
+  prevSegmentFrames: number;
+  nextSegmentFrames: number;
+  /** Available source handles, expressed in TIMELINE frames (already
+   *  divided by segment speed): outgoing post-roll / incoming pre-roll.
+   *  Undefined = unbounded (kernel needs no handle, or source is a loop). */
+  outHandleFrames?: number;
+  inHandleFrames?: number;
+}
+
+/**
+ * Effective half-width after every clamp: never wider than either
+ * neighbour, never wider than the handles the kernel actually consumes.
+ * Neighbouring-window overlap is resolved by the caller exactly as
+ * `transitionWindows` does today (cap each half at half the gap).
+ * Returns 0 when no window survives — the boundary hard-cuts.
+ */
+export function effectiveTransitionHalfFrames(
+  def: TransitionCatalogEntry,
+  budget: TransitionHandleBudget,
+): number {
+  let half = Math.min(
+    Math.floor(budget.durationFrames / 2),
+    budget.prevSegmentFrames,
+    budget.nextSegmentFrames,
+  );
+  if (def.handleNeed === 'both' || def.handleNeed === 'out') {
+    if (budget.outHandleFrames !== undefined) half = Math.min(half, Math.floor(budget.outHandleFrames));
+  }
+  if (def.handleNeed === 'both' || def.handleNeed === 'in') {
+    if (budget.inHandleFrames !== undefined) half = Math.min(half, Math.floor(budget.inHandleFrames));
+  }
+  return half >= 1 ? half : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Background-mode resolution (spec §6.3)
+// ---------------------------------------------------------------------------
+
+export interface BackgroundModeContext {
+  /** Outgoing / incoming clip has a person-mask background configured. */
+  outMasked: boolean;
+  inMasked: boolean;
+  /** Both backgrounds are the same identity (same catalog id / media URI
+   *  and animation settings) — the precondition for `continuity`. */
+  sameBackground: boolean;
+  /** Mask caches for both sides are ready to render. */
+  masksReady: boolean;
+}
+
+export interface BackgroundModeResolution {
+  mode: TransitionBackgroundMode;
+  /** Set when the requested mode could not be honoured; UI may surface it,
+   *  rendering proceeds with `mode` regardless. */
+  degradedReason?: 'unsupported-by-transition' | 'needs-mask' | 'backgrounds-differ' | 'mask-not-ready';
+}
+
+/**
+ * Decide the background mode that will actually render. Degradation is
+ * always toward `with-clip` (composite each clip, blend finished frames),
+ * which is correct for every combination — never toward a black frame,
+ * a missing person, or the wrong location.
+ */
+export function resolveBackgroundMode(
+  def: TransitionCatalogEntry,
+  requested: TransitionBackgroundMode,
+  ctx: BackgroundModeContext,
+): BackgroundModeResolution {
+  if (!def.backgroundModes.includes(requested)) {
+    return { mode: 'with-clip', degradedReason: 'unsupported-by-transition' };
+  }
+  if (requested === 'with-clip') return { mode: 'with-clip' };
+  if (!MASKED_BACKGROUND_MODES.includes(requested)) return { mode: requested };
+  if (!ctx.outMasked && !ctx.inMasked) {
+    return { mode: 'with-clip', degradedReason: 'needs-mask' };
+  }
+  if (!ctx.masksReady) {
+    return { mode: 'with-clip', degradedReason: 'mask-not-ready' };
+  }
+  if (requested === 'continuity' && !ctx.sameBackground) {
+    return { mode: 'with-clip', degradedReason: 'backgrounds-differ' };
+  }
+  if (requested === 'background-cut' && !(ctx.outMasked && ctx.inMasked)) {
+    // A location jump needs a cut-out person on both sides; with only one
+    // masked side the unmasked room would jump too — that is just a cut.
+    return { mode: 'with-clip', degradedReason: 'needs-mask' };
+  }
+  return { mode: requested };
+}

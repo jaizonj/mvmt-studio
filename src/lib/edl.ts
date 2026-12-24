@@ -1,4 +1,37 @@
-import type { CompositeRequest, ResolvedLookParams } from '../../modules/mvmt-compositor/src/index';
+import type {
+  CompositeClipBackground,
+  CompositeClipInput,
+  CompositeRequest,
+  ResolvedLookParams,
+} from '../../modules/mvmt-compositor/src/index';
+import { renderCanvasForAspect, resolvePersonTransform } from './framing';
+import {
+  hasKeyframeTrack,
+  nativeKeyframeList,
+  resolveKeyframeParam,
+  sanitizeKeyframeTracks,
+  type KeyframeTracks,
+} from './keyframes';
+import type { AspectRatioId, PersonTransform, ProjectFraming } from '../types';
+import {
+  getTransition,
+  resolveTransition,
+  sanitizeTransitionParams,
+  transitionIdForStoredKind,
+  TRANSITION_BACKGROUND_MODES,
+  type TransitionBackgroundMode,
+  type TransitionId,
+  type TransitionParams,
+} from './transitions';
+import {
+  assumedBeatGrid,
+  nearestBeatFrameOnGrid,
+  peakFrameForBoundary,
+  sanitizeBeatGrid,
+  type BeatGrid,
+} from './beatGrid';
+
+export type { BeatGrid } from './beatGrid';
 
 /**
  * Canonical Edit Decision List (EDL) — the ONE timeline representation
@@ -65,38 +98,147 @@ export interface EdlSegment {
   fixedSource?: boolean;
   /**
    * Transition INTO this segment, across its entry boundary
-   * (Edit Modes Stage 3). Lives on the segment the transition
-   * leads into, so the first segment's entry (no boundary) is
-   * meaningless and ignored. A transition never changes the
-   * cut's total length or the song sync — it overlaps the
-   * boundary (half on each side) and is video-only.
+   * (Edit Modes Stage 3; inspector catalog 2026-12-24). Lives on
+   * the segment the transition leads into, so the first segment's
+   * entry (no boundary) is meaningless — `layoutSegments` strips
+   * it. A transition never changes the cut's total length or the
+   * song sync — it overlaps the boundary (half on each side) and
+   * is video-only. Absent = hard cut with default boundary
+   * behaviour; an explicit `kind: 'none'` object is how the
+   * inspector stores boundary settings (background continuity /
+   * location jump-cut) on a hard cut.
    */
   transitionIn?: EdlSegmentTransition;
+  /**
+   * Per-clip person placement override (Editor → Frame): scale /
+   * position of this segment's subject layer in the composite.
+   * Wins over the take's and the project's (resolvePersonTransform
+   * in src/lib/framing.ts). With a person-masking background only
+   * the cut-out subject moves; without one the whole clip
+   * reframes. Undefined = inherit; identity is never stored.
+   */
+  personTransform?: PersonTransform;
 }
 
-/** Transition kinds (Edit Modes Stage 3). */
-export type TransitionKind = 'dip' | 'crossfade';
+/**
+ * Stored transition kind: a catalog id from src/lib/transitions.ts
+ * (32 entries — classic / music / masked), the legacy Edit Modes
+ * Stage 3 alias 'crossfade' (= 'cross-dissolve'; 'dip' is already
+ * a catalog id), or 'none' — an explicit hard cut carrying
+ * boundary settings. Legacy projects migrate by identity: stored
+ * dip/crossfade objects hydrate unchanged and the inspector shows
+ * them as Dip / Cross Dissolve.
+ */
+export type TransitionKind = TransitionId | 'crossfade' | 'none';
+
+/** Travel direction for directional kinds (slide / push / whip…). */
+export type TransitionDirection = 'left' | 'right' | 'up' | 'down';
+
+/** Progress curves (architecture §3); 'bounce-soft' overshoots gently. */
+export type TransitionEasingName =
+  | 'linear'
+  | 'ease-in'
+  | 'ease-out'
+  | 'ease-in-out'
+  | 'snap'
+  | 'bounce-soft';
+
+export const TRANSITION_EASINGS: readonly TransitionEasingName[] = [
+  'linear',
+  'ease-in',
+  'ease-out',
+  'ease-in-out',
+  'snap',
+  'bounce-soft',
+];
 
 /**
- * A transition into a segment. `durationFrames` is the FULL width
- * of the transition — the dip / dissolve spans half of it on each
- * side of the boundary (so a 12-frame dip fades out over the last
- * 6 frames of the outgoing cut and in over the first 6 of the
- * incoming one). The effective half-width is computed by
+ * A transition into a segment (docs/TRANSITION-ENGINE.md §3.1).
+ * `durationFrames` is the FULL width — it spans half on each side
+ * of the boundary; the effective half-width is computed by
  * `transitionWindows` (clamped so windows never overlap and never
  * exceed the neighbouring cuts) and handed to the native builder.
+ *
+ * Sparse: every field beyond kind/duration is optional and only
+ * stored when it differs from the catalog default, so a legacy
+ * `{ kind: 'dip', durationFrames: 12 }` hydrates byte-identical.
  */
 export interface EdlSegmentTransition {
   kind: TransitionKind;
   /** Full transition width in frames. */
   durationFrames: number;
+  /** Catalog params (sparse; absent keys = catalog defaults). */
+  params?: TransitionParams;
+  /**
+   * What the person-masking background does across this boundary
+   * (transitions.ts TransitionBackgroundMode): 'with-clip'
+   * (default — the location transitions with the clip) vs
+   * 'continuity' (stable location — one shared background holds
+   * still, only the performer transitions), plus the masked
+   * person-only / background-only / background-cut modes. Absent
+   * = the catalog entry's default.
+   */
+  backgroundMode?: TransitionBackgroundMode;
+  /** Deterministic noise seed, assigned once on apply. */
+  seed?: number;
+  /**
+   * Universal inspector controls, kept top-level (not in params)
+   * because not every catalog entry declares them: effect
+   * strength 0..1 (absent = DEFAULT_TRANSITION_INTENSITY) and
+   * travel direction (absent = 'left'). Both merge into the
+   * resolved params the native request carries.
+   */
+  intensity?: number;
+  direction?: TransitionDirection;
+  /** Progress curve. Absent = the catalog entry's easing. */
+  easing?: TransitionEasingName;
+  /** Motion-blur strength 0..1 for blur-bearing kinds. Absent = kind default. */
+  motionBlur?: number;
+  /** Focal point in 0..1 canvas space (zoom / iris / spin pivot). */
+  focalX?: number;
+  focalY?: number;
+  /** Colour treatment (#RRGGBB) for dip / flash / burn variants. */
+  colorHex?: string;
+  /** Beat alignment of the effect peak: 0 = on the boundary
+   *  (default), -1/+1 = nearest beat before/after, inside the
+   *  window (beatGrid.ts). The window never moves. */
+  beatAlign?: -1 | 0 | 1;
+  /** Locked: Auto Mode regenerate / shuffle re-pick leaves this
+   *  boundary untouched. */
+  locked?: boolean;
+  /**
+   * Auto Mode for this boundary: MVMT picked the transition.
+   * With `autoScored` the stored `kind` IS the feature-scored pick
+   * (transitionAuto.ts, committed by the inspector toggle /
+   * apply-to-all) and renders as stored. Without it the flag is a
+   * legacy pre-scorer Auto boundary and `resolvedTransitionKind`
+   * hash-rotates until the user re-picks Auto. Turning Auto off
+   * keeps the resolved kind as the manual choice. (Shuffle itself
+   * never invents transitions — Auto is an explicit opt-in, §9.)
+   */
+  auto?: boolean;
+  /** Stored kind/duration/intensity came from the feature scorer. */
+  autoScored?: boolean;
+  /**
+   * Location jump-cut on the beat: the background location swaps
+   * hard on the beat nearest the boundary instead of blending
+   * through the transition (paired with backgroundMode
+   * 'background-cut' by the inspector). Absent/false = the
+   * location follows the transition like everything else.
+   */
+  locationJumpCutOnBeat?: boolean;
 }
 
 /** Default transition width: 12 frames (0.4 s at 30fps). */
 export const DEFAULT_TRANSITION_DURATION_FRAMES = 12;
-/** Stored transition widths are clamped to [4, 90] frames. */
+/** Stored transition widths are clamped to [4, 90] frames globally;
+ *  each catalog entry narrows that further (transitions.ts). */
 export const MIN_TRANSITION_DURATION_FRAMES = 4;
 export const MAX_TRANSITION_DURATION_FRAMES = 90;
+/** Default effect strength when `intensity` is absent. */
+export const DEFAULT_TRANSITION_INTENSITY = 0.5;
+/** Assumed tempo for the beat grid (matches analysis.ts DEFAULT_BPM). */
+export const TRANSITION_BEAT_BPM = 120;
 
 /**
  * Sanitised playback rate for a segment: finite, clamped to
@@ -123,40 +265,242 @@ export function segmentTimelineDurationFrames(segment: EdlSegment): number {
 }
 
 /**
- * Sanitised transition: an unknown kind drops the transition
- * entirely; a missing/invalid duration falls back to the default
- * (12 frames); out-of-range durations clamp to [4, 90]. The
- * single sanitisation point — every consumer (layout, validation,
- * the composition request) reads transitions through here, so a
- * stale stored value can never break the render.
+ * Sanitised transition — the single sanitisation point, and the
+ * hydration/migration path: every consumer (layout, validation,
+ * persistence, the inspector, the composition request) reads
+ * transitions through here, so a stale or malformed stored value
+ * can never break the render or the UI.
+ *
+ * - Unknown/missing kind drops the transition entirely (hard cut).
+ * - Legacy dip/crossfade objects pass through unchanged — new
+ *   fields are only kept when present and valid, never invented.
+ * - Duration clamps to the catalog entry's range inside [2, 90]
+ *   (resolveTransition); params keep only catalog keys, clamped,
+ *   with default-valued keys dropped back to sparse.
+ * - backgroundMode keeps only modes the entry supports, and only
+ *   when it differs from the entry default.
+ * - intensity clamps to 0..1; direction keeps known values;
+ *   auto / jump-cut keep only literal `true`; seed keeps finite.
  */
 export function sanitizeTransitionIn(
-  t: EdlSegmentTransition | undefined,
+  t: EdlSegmentTransition | undefined | null,
 ): EdlSegmentTransition | undefined {
-  if (!t || (t.kind !== 'dip' && t.kind !== 'crossfade')) return undefined;
-  const d =
-    typeof t.durationFrames === 'number' && Number.isFinite(t.durationFrames)
-      ? Math.round(t.durationFrames)
-      : DEFAULT_TRANSITION_DURATION_FRAMES;
-  return {
-    kind: t.kind,
-    durationFrames: Math.min(
-      MAX_TRANSITION_DURATION_FRAMES,
-      Math.max(MIN_TRANSITION_DURATION_FRAMES, d),
-    ),
+  if (!t || typeof t !== 'object') return undefined;
+  const raw = t as unknown as Record<string, unknown>;
+  const extras: Partial<EdlSegmentTransition> = {};
+  if (typeof raw.intensity === 'number' && Number.isFinite(raw.intensity)) {
+    extras.intensity = Math.min(1, Math.max(0, raw.intensity));
+  }
+  if (
+    raw.direction === 'left' ||
+    raw.direction === 'right' ||
+    raw.direction === 'up' ||
+    raw.direction === 'down'
+  ) {
+    extras.direction = raw.direction;
+  }
+  if (raw.auto === true) extras.auto = true;
+  // Scored provenance only means anything alongside Auto.
+  if (raw.auto === true && raw.autoScored === true) extras.autoScored = true;
+  if (raw.locked === true) extras.locked = true;
+  if (
+    typeof raw.easing === 'string' &&
+    TRANSITION_EASINGS.includes(raw.easing as TransitionEasingName)
+  ) {
+    extras.easing = raw.easing as TransitionEasingName;
+  }
+  const clamp01Field = (key: 'motionBlur' | 'focalX' | 'focalY') => {
+    const v = raw[key];
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      extras[key] = Math.min(1, Math.max(0, v));
+    }
   };
+  clamp01Field('motionBlur');
+  clamp01Field('focalX');
+  clamp01Field('focalY');
+  if (typeof raw.colorHex === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw.colorHex)) {
+    extras.colorHex = raw.colorHex.toUpperCase();
+  }
+  if (raw.beatAlign === -1 || raw.beatAlign === 1) extras.beatAlign = raw.beatAlign;
+  if (raw.locationJumpCutOnBeat === true) extras.locationJumpCutOnBeat = true;
+  if (typeof raw.seed === 'number' && Number.isFinite(raw.seed)) {
+    extras.seed = Math.floor(Math.abs(raw.seed)) % 2_147_483_647;
+  }
+  const backgroundMode =
+    typeof raw.backgroundMode === 'string' &&
+    TRANSITION_BACKGROUND_MODES.includes(raw.backgroundMode as TransitionBackgroundMode)
+      ? (raw.backgroundMode as TransitionBackgroundMode)
+      : undefined;
+
+  if (raw.kind === 'none') {
+    // Explicit hard cut: no catalog entry, so duration clamps to
+    // the global range and params pass as a plain sparse record
+    // (kept so re-picking a kind restores its settings).
+    const d =
+      typeof raw.durationFrames === 'number' && Number.isFinite(raw.durationFrames)
+        ? Math.round(raw.durationFrames)
+        : DEFAULT_TRANSITION_DURATION_FRAMES;
+    const params: TransitionParams = {};
+    if (raw.params && typeof raw.params === 'object' && !Array.isArray(raw.params)) {
+      for (const [k, v] of Object.entries(raw.params as Record<string, unknown>)) {
+        if (
+          (typeof v === 'number' && Number.isFinite(v)) ||
+          typeof v === 'string' ||
+          typeof v === 'boolean'
+        ) {
+          params[k] = v;
+        }
+      }
+    }
+    return {
+      kind: 'none',
+      durationFrames: Math.min(
+        MAX_TRANSITION_DURATION_FRAMES,
+        Math.max(MIN_TRANSITION_DURATION_FRAMES, d),
+      ),
+      ...(Object.keys(params).length > 0 ? { params } : {}),
+      ...(backgroundMode && backgroundMode !== 'with-clip' ? { backgroundMode } : {}),
+      ...extras,
+    };
+  }
+
+  const id = transitionIdForStoredKind(raw.kind);
+  if (!id) return undefined;
+  const def = getTransition(id);
+  const resolved = resolveTransition({
+    kind: raw.kind as TransitionId | 'crossfade',
+    durationFrames: raw.durationFrames as number,
+    params: raw.params as TransitionParams | undefined,
+    backgroundMode,
+    seed: raw.seed as number | undefined,
+  });
+  if (!resolved) return undefined;
+  // Back to sparse: drop params sitting at their catalog default.
+  const complete = sanitizeTransitionParams(def, raw.params as TransitionParams | undefined);
+  const params: TransitionParams = {};
+  for (const spec of def.params) {
+    if (complete[spec.key] !== spec.default) params[spec.key] = complete[spec.key];
+  }
+  return {
+    // Keep the stored kind verbatim ('crossfade' stays 'crossfade')
+    // — migration is identity, resolution aliases it.
+    kind: raw.kind as TransitionKind,
+    durationFrames: resolved.durationFrames,
+    ...(Object.keys(params).length > 0 ? { params } : {}),
+    ...(resolved.backgroundMode !== def.defaultBackgroundMode
+      ? { backgroundMode: resolved.backgroundMode }
+      : {}),
+    ...extras,
+  };
+}
+
+/** Effective intensity (stored value or the default). */
+export function transitionIntensity(t: EdlSegmentTransition | undefined): number {
+  return t?.intensity ?? DEFAULT_TRANSITION_INTENSITY;
+}
+
+/** Effective direction (stored value, params direction, or 'left'). */
+export function transitionDirection(t: EdlSegmentTransition | undefined): TransitionDirection {
+  if (t?.direction) return t.direction;
+  const p = t?.params?.direction;
+  return p === 'right' || p === 'up' || p === 'down' ? p : 'left';
+}
+
+/** Effective background mode (stored value or the entry default). */
+export function transitionBackgroundMode(
+  t: EdlSegmentTransition | undefined,
+): TransitionBackgroundMode {
+  if (!t) return 'with-clip';
+  if (t.backgroundMode) return t.backgroundMode;
+  const id = transitionIdForStoredKind(t.kind);
+  return id ? getTransition(id).defaultBackgroundMode : 'with-clip';
+}
+
+/** LEGACY Auto rotation — only for pre-scorer `auto` flags with no
+ *  `autoScored` provenance (stored projects). Shipped Auto commits
+ *  the feature-scored pick from transitionAuto.ts instead; this
+ *  hash survives so old projects render unchanged until re-picked. */
+export const AUTO_ROTATION_KINDS: readonly TransitionId[] = [
+  'cross-dissolve',
+  'whip-pan',
+  'zoom-blur',
+  'slide',
+  'beat-drop-zoom',
+  'dip',
+  'push',
+  'glitch',
+];
+
+/**
+ * The catalog id that actually renders at a boundary: the stored
+ * kind (legacy 'crossfade' aliased). Scored Auto (`autoScored`)
+ * stores its feature-scored pick as that kind — including a
+ * scored hard cut ('none') — so preview and export resolve it
+ * identically with no render-time choice. Only a legacy `auto`
+ * flag without provenance hash-rotates (deterministic per
+ * segment+take) until the user re-picks Auto in the inspector.
+ * Turning Auto off stores this resolved kind as the manual
+ * choice, so the picture doesn't change.
+ */
+export function resolvedTransitionKind(
+  t: EdlSegmentTransition,
+  seed: string,
+): TransitionId | 'none' {
+  if (!t.auto || t.autoScored) return transitionIdForStoredKind(t.kind) ?? 'none';
+  let hash = 0;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+  }
+  return AUTO_ROTATION_KINDS[hash % AUTO_ROTATION_KINDS.length];
+}
+
+/**
+ * Nearest beat frame to a boundary on the assumed beat grid
+ * (TRANSITION_BEAT_BPM from timeline frame 0 — the same assumed
+ * grid analysis.ts builds sections on; there is no measured beat
+ * track yet). Used by the location jump-cut: the location swaps
+ * on this frame instead of at the boundary.
+ */
+export function nearestBeatFrame(
+  boundaryFrame: number,
+  fps: number,
+  grid: BeatGrid = assumedBeatGrid({ fps, durationFrames: 0 }),
+): number {
+  return nearestBeatFrameOnGrid(sanitizeBeatGrid(grid), boundaryFrame, fps);
 }
 
 export interface TransitionWindow {
   /** Timeline frame of the boundary. */
   boundaryFrame: number;
-  kind: TransitionKind;
+  /** Resolved catalog id (Auto Mode applied; never 'none'). */
+  kind: TransitionId;
   /** Effective half-width in frames, after clamping. */
   halfFrames: number;
   /** Index of the segment the transition leaves. */
   outIndex: number;
   /** Index of the segment the transition enters. */
   inIndex: number;
+  /** Effect strength 0..1 (default folded in). */
+  intensity: number;
+  direction: TransitionDirection;
+  auto: boolean;
+  backgroundMode: TransitionBackgroundMode;
+  /** Complete resolved catalog params (+ intensity/direction). */
+  params: TransitionParams;
+  seed: number;
+  locationJumpCutOnBeat: boolean;
+  /** Beat frame the location jump-cuts on (only when enabled). */
+  locationJumpCutFrame?: number;
+  /** Resolved progress curve (stored easing or catalog default). */
+  easing: TransitionEasingName;
+  motionBlur?: number;
+  focalX?: number;
+  focalY?: number;
+  colorHex?: string;
+  beatAlign: -1 | 0 | 1;
+  /** Frame the effect peaks on (beat-aligned; = boundary by default). */
+  peakFrame: number;
+  locked: boolean;
 }
 
 /**
@@ -171,21 +515,91 @@ export interface TransitionWindow {
  * length is unchanged — windows overlap the boundary, they never
  * extend the cut.
  */
-export function transitionWindows(edl: Edl): TransitionWindow[] {
+export function transitionWindows(
+  edl: Edl,
+  beatGrid: BeatGrid = assumedBeatGrid({ fps: edl.fps, durationFrames: edl.totalFrames }),
+): TransitionWindow[] {
+  const grid = sanitizeBeatGrid(beatGrid);
   const raw: TransitionWindow[] = [];
   for (let i = 1; i < edl.segments.length; i += 1) {
     const t = sanitizeTransitionIn(edl.segments[i].transitionIn);
     if (!t) continue;
+    const kind = resolvedTransitionKind(t, `${edl.segments[i].id}:${edl.segments[i].takeId}`);
+    // Explicit hard cut: no window — its boundary settings ride
+    // the composition request directly (edlToCompositeRequest).
+    if (kind === 'none') continue;
     const prevDur = segmentTimelineDurationFrames(edl.segments[i - 1]);
     const nextDur = segmentTimelineDurationFrames(edl.segments[i]);
-    const half = Math.min(Math.floor(t.durationFrames / 2), prevDur, nextDur);
+    // Clamp duration to the RESOLVED kind's catalog range, not just
+    // the stored kind's: a legacy Auto boundary stored as a 60f
+    // cross-dissolve resolving to whip-pan (max 24f) must not
+    // render a 60f whip window (transitions audit P1).
+    const resolvedDef = getTransition(kind);
+    const clampedDuration = Math.min(
+      resolvedDef.maxDurationFrames,
+      Math.max(resolvedDef.minDurationFrames, t.durationFrames),
+    );
+    const half = Math.min(Math.floor(clampedDuration / 2), prevDur, nextDur);
     if (half < 1) continue;
     raw.push({
       boundaryFrame: edl.segments[i].timelineStartFrame,
-      kind: t.kind,
+      kind,
       halfFrames: half,
       outIndex: i - 1,
       inIndex: i,
+      intensity: transitionIntensity(t),
+      direction: transitionDirection(t),
+      auto: t.auto === true,
+      backgroundMode: transitionBackgroundMode(t),
+      params: (() => {
+        const def = getTransition(kind);
+        const params = sanitizeTransitionParams(def, t.params);
+        // Universal intensity shadows a catalog `intensity` param
+        // (glitch / film-burn / …): one strength control, consumed
+        // natively as descriptor intensity.
+        if (def.params.some((spec) => spec.key === 'intensity')) {
+          params.intensity = transitionIntensity(t);
+        }
+        // Universal direction shadows a catalog `direction` param
+        // ONLY when that param is the left/right/up/down travel
+        // direction. Enum directions (zoom in/out, spin clockwise,
+        // shutter horizontal…) keep their catalog value — the old
+        // unconditional overwrite silently destroyed them.
+        const directionSpec = def.params.find((spec) => spec.key === 'direction');
+        if (
+          directionSpec?.options?.every((option) =>
+            ['left', 'right', 'up', 'down'].includes(option),
+          )
+        ) {
+          params.direction = transitionDirection(t);
+        }
+        return params;
+      })(),
+      seed: t.seed ?? 0,
+      locationJumpCutOnBeat: t.locationJumpCutOnBeat === true,
+      ...(t.locationJumpCutOnBeat
+        ? {
+            locationJumpCutFrame: nearestBeatFrame(
+              edl.segments[i].timelineStartFrame,
+              edl.fps,
+              grid,
+            ),
+          }
+        : {}),
+      easing: t.easing ?? getTransition(kind).easing,
+      ...(t.motionBlur !== undefined ? { motionBlur: t.motionBlur } : {}),
+      ...(t.focalX !== undefined ? { focalX: t.focalX } : {}),
+      ...(t.focalY !== undefined ? { focalY: t.focalY } : {}),
+      ...(t.colorHex ? { colorHex: t.colorHex } : {}),
+      beatAlign: t.beatAlign ?? 0,
+      peakFrame: peakFrameForBoundary(
+        grid,
+        edl.segments[i].timelineStartFrame,
+        half,
+        t.beatAlign ?? 0,
+        edl.fps,
+      ),
+      locked: t.locked === true,
     });
   }
   // Resolve overlaps between neighbouring windows: two windows
@@ -228,6 +642,16 @@ export interface Edl {
   fps: number;
   /** Project output canvas — every segment is normalised into it natively. */
   canvas: { width: number; height: number };
+  /**
+   * Output aspect mode (Editor → Frame). Undefined = '9:16', the
+   * historical canvas behaviour (take canvas may raise it). A
+   * non-default mode pins the render canvas to its exact export
+   * resolution (EXPORT_CANVAS in src/lib/framing.ts) — the stored
+   * `canvas` is kept in sync by edlWithAspect, and the request
+   * builder re-derives it so a stale stored canvas can never
+   * render the wrong shape.
+   */
+  aspect?: AspectRatioId;
   segments: EdlSegment[];
   /** Sum of segment durations; kept explicit and checked by validateEdl. */
   totalFrames: number;
@@ -399,18 +823,27 @@ export function layoutSegments(
     speed?: number;
     fixedSource?: boolean;
     transitionIn?: EdlSegmentTransition;
+    personTransform?: PersonTransform;
   }[],
   base: Edl,
 ): Edl {
   let cursor = 0;
   const segments: EdlSegment[] = partials
     .filter((p) => p.durationFrames > 0)
-    .map((p) => {
-      const { transitionIn: _raw, ...rest } = p;
-      const transitionIn = sanitizeTransitionIn(_raw);
+    .map((p, index) => {
+      const { transitionIn: _raw, personTransform: _rawPerson, ...rest } = p;
+      // The first segment has no entry boundary — its transition
+      // is meaningless and stripped, so a stored EDL never carries
+      // boundary settings that can't apply.
+      const transitionIn = index === 0 ? undefined : sanitizeTransitionIn(_raw);
+      // Person placement rides layout like speed/transition;
+      // sanitised here, identity dropped so a reset clip stores
+      // (and requests) exactly what a never-framed clip does.
+      const personTransform = resolvePersonTransform(_rawPerson, undefined, undefined);
       const segment: EdlSegment = {
         ...rest,
         ...(transitionIn ? { transitionIn } : {}),
+        ...(personTransform ? { personTransform } : {}),
         timelineStartFrame: cursor,
       };
       cursor += segmentTimelineDurationFrames(segment);
@@ -444,6 +877,7 @@ export function validateEdl(edl: Edl, assets: AssetMeasure[]): EdlValidation {
     speed?: number;
     fixedSource?: boolean;
     transitionIn?: EdlSegmentTransition;
+    personTransform?: PersonTransform;
   }[] = [];
 
   for (const segment of edl.segments) {
@@ -481,6 +915,7 @@ export function validateEdl(edl: Edl, assets: AssetMeasure[]): EdlValidation {
       ...(segment.speed !== undefined ? { speed: segment.speed } : {}),
       ...(segment.fixedSource ? { fixedSource: true } : {}),
       ...(segment.transitionIn ? { transitionIn: segment.transitionIn } : {}),
+      ...(segment.personTransform ? { personTransform: segment.personTransform } : {}),
     });
   }
 
@@ -523,12 +958,81 @@ export function canvasForTakes(
   return best;
 }
 
-/** `edl` with its canvas raised to the takes' canvas when larger. */
+/** `edl` with its canvas raised to the takes' canvas when larger.
+ *  9:16 only: a non-default aspect renders at its exact export
+ *  canvas — a 4K portrait take conforms into it, never redefines
+ *  it (renderCanvasForAspect). */
 export function edlWithTakeCanvas(edl: Edl, takes: readonly import('../types').Take[]): Edl {
+  const aspect = edl.aspect ?? '9:16';
+  if (aspect !== '9:16') {
+    const canvas = renderCanvasForAspect(aspect);
+    return edl.canvas.width === canvas.width && edl.canvas.height === canvas.height
+      ? edl
+      : { ...edl, canvas };
+  }
   const canvas = canvasForTakes(takes);
   if (!canvas) return edl;
   if (canvas.width * canvas.height <= edl.canvas.width * edl.canvas.height) return edl;
   return { ...edl, canvas };
+}
+
+/**
+ * `edl` switched to an output aspect: the mode is stored on the
+ * EDL and the canvas becomes the mode's render canvas (exact
+ * export resolution; 9:16 back to the 1080×1920 floor, which
+ * edlWithTakeCanvas may raise again for 4K takes). Segments,
+ * timing and sync are untouched — aspect is framing only.
+ * Switching to the current mode returns the EDL unchanged.
+ */
+export function edlWithAspect(edl: Edl, aspect: AspectRatioId): Edl {
+  if ((edl.aspect ?? '9:16') === aspect) return edl;
+  return { ...edl, aspect, canvas: renderCanvasForAspect(aspect) };
+}
+
+/** The EDL's effective aspect mode (absent = '9:16'). */
+export function edlAspect(edl: Pick<Edl, 'aspect'>): AspectRatioId {
+  return edl.aspect ?? '9:16';
+}
+
+/**
+ * Bake speed keyframes into segment speeds + re-layout. Speed is
+ * composition timing, so the timeline itself must reflect it:
+ * each segment's speed becomes the track value at its (new) song
+ * frame, resolved sequentially as earlier segments stretch/
+ * compress. The editor calls this whenever the speed track
+ * changes; the request builder then resolves the same value at
+ * the same frame (fixed point), so layout, playhead, preview and
+ * export all agree. No speed track = the EDL unchanged (same
+ * object). Source ranges/transitions/person placement ride
+ * layoutSegments untouched.
+ */
+export function edlWithKeyframeSpeeds(
+  edl: Edl,
+  tracks: KeyframeTracks | undefined,
+): Edl {
+  const clean = sanitizeKeyframeTracks(tracks);
+  if (!hasKeyframeTrack(clean, 'speed')) return edl;
+  let cursor = 0;
+  const partials = edl.segments.map((segment) => {
+    const speed = resolveKeyframeParam(
+      clean,
+      'speed',
+      edl.audio.regionStartFrame + cursor,
+      segmentSpeed(segment),
+    );
+    cursor += Math.max(1, Math.round(segment.durationFrames / speed));
+    return {
+      id: segment.id,
+      takeId: segment.takeId,
+      sourceStartFrame: segment.sourceStartFrame,
+      durationFrames: segment.durationFrames,
+      ...(speed !== 1 ? { speed } : {}),
+      ...(segment.fixedSource ? { fixedSource: true } : {}),
+      ...(segment.transitionIn ? { transitionIn: segment.transitionIn } : {}),
+      ...(segment.personTransform ? { personTransform: segment.personTransform } : {}),
+    };
+  });
+  return layoutSegments(partials, edl);
 }
 
 export function edlToCompositeRequest(
@@ -572,6 +1076,33 @@ export function edlToCompositeRequest(
      * semantic of the request is unchanged.
      */
     audioUri?: string | null;
+    /**
+     * Per-take person-masking background (Editor → Background),
+     * resolved by src/lib/backgrounds.ts. Rides preview AND export
+     * like the look; undefined per take = None, and callers that
+     * omit it send exactly the request they always did.
+     */
+    takeBackground?: (takeId: string) => CompositeClipBackground | undefined;
+    /**
+     * Project framing (Editor → Frame): aspect + project-level
+     * person placement. The aspect normally rides the EDL itself
+     * (edl.aspect, set by edlWithAspect); this is the fallback for
+     * an EDL built before the mode was chosen. Person placement
+     * resolves segment > take > project per clip.
+     */
+    framing?: ProjectFraming;
+    /** Per-take person placement override lookup. */
+    takePersonTransform?: (takeId: string) => PersonTransform | undefined;
+    /** Beat grid for beat-aligned peaks / location jump-cuts
+     *  (beatGrid.ts — swappable; absent = assumed 120 BPM grid). */
+    beatGrid?: BeatGrid;
+    /** Keyframe automation (src/lib/keyframes.ts): sparse
+     *  song-frame tracks. Speed + person scale resolve HERE at
+     *  each segment's song frame; the visual tracks stamp into
+     *  the clip background for per-frame native evaluation.
+     *  Absent = static, request byte-identical. Preview and
+     *  export pass the same tracks through this one builder. */
+    keyframes?: KeyframeTracks;
   } = {},
 ): CompositeRequest {
   // Effective transition windows (Edit Modes Stage 3), resolved
@@ -579,38 +1110,202 @@ export function edlToCompositeRequest(
   // never re-derives edit decisions. A clip's transition fields
   // are only set when a window exists, so a cut with no
   // transitions sends exactly the request it always did.
-  const windows = transitionWindows(edl);
+  const windows = transitionWindows(edl, options.beatGrid);
   const windowByInIndex = new Map(windows.map((w) => [w.inIndex, w]));
-  const clips = edl.segments.map((segment, index) => {
+  // Annotated so the bridge contract is checked at construction:
+  // background keyframe keys carry only native-per-frame params
+  // (speed is resolved in JS into clip.speed and never rides the
+  // bridge — NativeKeyframeParam excludes it), and any drift
+  // between keyframes.ts and the compositor types errors here,
+  // not as an opaque TS2322 on the returned request.
+  const clips: CompositeClipInput[] = edl.segments.map((segment, index) => {
     const uri = takeUri(segment.takeId);
     if (!uri) throw new Error(`EDL segment ${segment.id} references take ${segment.takeId}, which has no file URI.`);
     const window = windowByInIndex.get(index);
+    // Person placement, resolved segment > take > project.
+    // Identity emits NO fields: the clip is byte-identical to the
+    // pre-framing request, and the native builder's transform is
+    // the historical aspect-fill, untouched.
+    const placedPerson = resolvePersonTransform(
+      segment.personTransform,
+      options.takePersonTransform?.(segment.takeId),
+      options.framing,
+    );
+    // Keyframes: this segment's song frame is the resolution
+    // anchor. Speed resolves here (composition timing); person
+    // scale resolves here as the static/base value and ALSO rides
+    // the native tracks for per-frame animation in the masked
+    // stage. No tracks = placedPerson/segmentSpeed untouched.
+    const keyframeTracks = sanitizeKeyframeTracks(options.keyframes);
+    const segmentSongFrame = edl.audio.regionStartFrame + segment.timelineStartFrame;
+    const resolvedSpeed = resolveKeyframeParam(
+      keyframeTracks,
+      'speed',
+      segmentSongFrame,
+      segmentSpeed(segment),
+    );
+    const person = hasKeyframeTrack(keyframeTracks, 'personScale')
+      ? {
+          scale: resolveKeyframeParam(
+            keyframeTracks,
+            'personScale',
+            segmentSongFrame,
+            placedPerson?.scale ?? 1,
+          ),
+          offsetX: placedPerson?.offsetX ?? 0,
+          offsetY: placedPerson?.offsetY ?? 0,
+        }
+      : placedPerson;
+    const nativeKeys = nativeKeyframeList(keyframeTracks);
+    // Boundary settings that apply even on a hard cut (no window):
+    // a stable location / beat jump-cut is a property of the
+    // boundary, not of the effect. Only non-default values ride
+    // the request, so a legacy cut sends exactly what it always did.
+    const boundary = index > 0 ? sanitizeTransitionIn(segment.transitionIn) : undefined;
+    const boundaryMode = boundary ? transitionBackgroundMode(boundary) : 'with-clip';
+    const clipBackground = options.takeBackground?.(segment.takeId);
+    const jumpCut =
+      boundary?.locationJumpCutOnBeat && !window
+        ? {
+            locationJumpCutOnBeat: true as const,
+            locationJumpCutOffsetFrames:
+              nearestBeatFrame(segment.timelineStartFrame, edl.fps, options.beatGrid) -
+              segment.timelineStartFrame,
+          }
+        : {};
     return {
       uri,
+      // Stable take id on EVERY clip: the native precomputed
+      // person-mask cache is keyed by it (preparePersonMasks was
+      // called with the real id), so omitting it keyed the lookup
+      // with "" and the cache missed every time — all masking
+      // silently fell back to live Vision (masking QA P0-1).
+      // Continuity/occlusion masks on background-less clips use
+      // it too. Identity only; no timing/render field changes.
+      takeId: segment.takeId,
       startSeconds: framesToSeconds(segment.sourceStartFrame, edl.fps),
       durationSeconds: framesToSeconds(segment.durationFrames, edl.fps),
       // The native builder re-times this source range to
       // durationSeconds / speed on the composition timeline — the
       // SAME request feeds preview and export, so the speed is
       // honoured identically in both. The master song is untouched.
-      speed: segmentSpeed(segment),
+      speed: resolvedSpeed,
       ...(window
         ? {
-            transitionInKind: window.kind,
+            // Every catalog kind has a routed Swift kernel
+            // (transitions.ts audit); transitionInStyleKind is
+            // the kind that renders. transitionInKind is only
+            // the legacy ramp spelling for plain dip/crossfade
+            // (and the defined degradation if a GPU span's frames
+            // are missing) — not a silent substitute effect.
+            transitionInKind: window.kind === 'dip' ? ('dip' as const) : ('crossfade' as const),
+            transitionInStyleKind: window.kind,
             transitionInHalfSeconds: framesToSeconds(window.halfFrames, edl.fps),
+            transitionInIntensity: window.intensity,
+            transitionInDirection: window.direction,
+            ...(window.auto ? { transitionInAuto: true as const } : {}),
+            transitionInParams: window.params,
+            transitionInParamsJson: JSON.stringify(window.params),
+            transitionInSeed: window.seed,
+            // Plain dip/cross-dissolve keep the historical linear
+            // ramp request byte-identical: easing rides only when
+            // it is non-linear (explicit) or the kind is GPU-native.
+            // The builder routes legacy kinds to the GPU kernel
+            // when easing/params/colorHex require it.
+            ...(window.kind === 'dip' || window.kind === 'cross-dissolve'
+              ? window.easing !== 'linear'
+                ? { transitionInEasing: window.easing }
+                : {}
+              : { transitionInEasing: window.easing }),
+            ...(window.motionBlur !== undefined
+              ? { transitionInMotionBlur: window.motionBlur }
+              : {}),
+            ...(window.focalX !== undefined ? { transitionInFocalX: window.focalX } : {}),
+            ...(window.focalY !== undefined ? { transitionInFocalY: window.focalY } : {}),
+            ...(window.colorHex ? { transitionInColorHex: window.colorHex } : {}),
+            ...(window.peakFrame !== window.boundaryFrame
+              ? { transitionInPeakOffsetFrames: window.peakFrame - window.boundaryFrame }
+              : {}),
+            ...(window.backgroundMode !== 'with-clip'
+              ? { transitionBackgroundMode: window.backgroundMode as Exclude<TransitionBackgroundMode, 'with-clip'> }
+              : {}),
+            ...(window.locationJumpCutOnBeat
+              ? {
+                  locationJumpCutOnBeat: true as const,
+                  locationJumpCutOffsetFrames:
+                    (window.locationJumpCutFrame ?? window.boundaryFrame) - window.boundaryFrame,
+                }
+              : {}),
+          }
+        : {
+            ...(boundaryMode !== 'with-clip'
+              ? { transitionBackgroundMode: boundaryMode as Exclude<TransitionBackgroundMode, 'with-clip'> }
+              : {}),
+            ...jumpCut,
+          }),
+      // Background only when the take has one — a None take's clip
+      // carries no background payload (takeId above aside). When the
+      // clip is masked, the resolved person placement rides the
+      // background payload (the native stage applies it to the
+      // cut-out subject + mask there, plate untouched) and wins
+      // over the project values backgroundRequestForTake mirrored
+      // in; the clip-level fields below are for unmasked clips,
+      // where the builder folds them into the layer transform.
+      // Exactly one application either way — never both.
+      ...(clipBackground
+        ? {
+            background: {
+              ...clipBackground,
+              ...(person
+                ? {
+                    personScale: person.scale,
+                    personOffsetX: person.offsetX,
+                    personOffsetY: person.offsetY,
+                  }
+                : {}),
+              // Visual keyframe tracks for per-frame native
+              // evaluation, anchored at this segment's song
+              // frame. Only when a native track exists — absent
+              // keeps the legacy payload byte-identical.
+              ...(nativeKeys.length > 0
+                ? {
+                    keyframes: {
+                      fps: edl.fps,
+                      songFrameAtClipStart: segmentSongFrame,
+                      keys: nativeKeys,
+                    },
+                  }
+                : {}),
+            },
+          }
+        : {}),
+      ...(person
+        ? {
+            personScale: person.scale,
+            personOffsetX: person.offsetX,
+            personOffsetY: person.offsetY,
           }
         : {}),
       muted: !options.includeTakeAudio,
       volume: 1,
     };
   });
+  // Aspect: the EDL's stored mode wins, then the project
+  // framing's. A non-default mode pins the canvas to its exact
+  // export resolution (renderSize per aspect) whatever stale
+  // canvas the EDL carries; 9:16 keeps the EDL canvas exactly as
+  // before (take-canvas raise included) and emits no aspect
+  // field, so default requests are byte-identical.
+  const aspect = edl.aspect ?? options.framing?.aspect ?? '9:16';
+  const canvas = aspect === '9:16' ? edl.canvas : renderCanvasForAspect(aspect);
   return {
     clips,
     audioUri: options.audioUri ?? edl.audio.uri,
     audioStartSeconds: framesToSeconds(edl.audio.regionStartFrame, edl.fps),
     audioVolume: edl.audio.volume,
-    canvasWidth: edl.canvas.width,
-    canvasHeight: edl.canvas.height,
+    canvasWidth: canvas.width,
+    canvasHeight: canvas.height,
+    ...(aspect !== '9:16' ? { aspect } : {}),
     frameRate: options.frameRate ?? edl.fps,
     // Watermark: passed through untouched — the native engine decides
     // how to stamp it. Only the Editor preview and the Export render
@@ -624,6 +1319,113 @@ export function edlToCompositeRequest(
     look: options.look ?? null,
     normalizeVolume: options.normalizeVolume ?? false,
   };
+}
+
+/** Transition kinds whose native kernel reads a person mask
+ *  (Transitions.swift `needsPersonMask`, incl. the bridge alias). */
+const MASKED_TRANSITION_KINDS: ReadonlySet<string> = new Set([
+  'occlusion-wipe',
+  'location-jump-cut',
+  'object-mask',
+]);
+
+/**
+ * Take ids whose PRECOMPUTED person mask this request will read —
+ * the prepare/export-gate set (masking critic P1-1). Mirrors the
+ * native stage exactly (MvmtCompositorModule coreKinds +
+ * Transitions.swift renderTransition/stageClip):
+ *  - a clip with a background reads its own mask (body + windows),
+ *    EXCEPT chroma-only keying, whose matte is colour-derived
+ *    (src/lib/chromaKey.ts) and serves split/occlusion too;
+ *  - a boundary window (half > 0) whose background mode is masked
+ *    (continuity / person-only / background-only / background-cut)
+ *    or whose kind is occlusion/location-jump reads BOTH sides'
+ *    masks — even when neither clip has a background. Before this,
+ *    those takes were never prepared or gated and silently rendered
+ *    live Vision in preview AND export, forever.
+ * A masked mode on a hard cut (no window) is inert natively (no
+ * core descriptor), so it requires nothing here either — gating on
+ * it would block exports over a setting that renders nothing.
+ * Deduplicated, in clip order.
+ */
+export function maskRequiredTakeIds(
+  clips: readonly Pick<
+    CompositeClipInput,
+    'takeId' | 'background' | 'transitionInStyleKind' | 'transitionInHalfSeconds' | 'transitionBackgroundMode'
+  >[],
+): string[] {
+  const required: string[] = [];
+  const add = (takeId: string | undefined) => {
+    if (takeId && !required.includes(takeId)) required.push(takeId);
+  };
+  // Chroma-only keying (background.keying.mode 'chroma') reads
+  // no AI mask — the native stage derives its matte from the
+  // frame and uses it for split/occlusion too — so it neither
+  // prepares nor export-gates on the person-mask cache.
+  const needsAiMask = (clip: (typeof clips)[number]) =>
+    clip.background?.keying?.mode !== 'chroma';
+  clips.forEach((clip, index) => {
+    if (clip.background && needsAiMask(clip)) add(clip.takeId);
+    if (index === 0) return;
+    const hasWindow = (clip.transitionInHalfSeconds ?? 0) > 0 && !!clip.transitionInStyleKind;
+    if (!hasWindow) return;
+    const maskedMode =
+      !!clip.transitionBackgroundMode && clip.transitionBackgroundMode !== 'with-clip';
+    const maskedKind = MASKED_TRANSITION_KINDS.has(clip.transitionInStyleKind as string);
+    if (maskedMode || maskedKind) {
+      if (needsAiMask(clips[index - 1])) add(clips[index - 1].takeId);
+      if (needsAiMask(clip)) add(clip.takeId);
+    }
+  });
+  return required;
+}
+
+/**
+ * Take ids the EDL references that have no file URI (take deleted,
+ * file evicted, hydration dropped it). Deduplicated, in segment
+ * order. Empty = the EDL is buildable.
+ */
+export function missingEdlTakeIds(
+  edl: Edl,
+  takeUri: (takeId: string) => string | undefined,
+): string[] {
+  const missing: string[] = [];
+  for (const segment of edl.segments) {
+    if (!takeUri(segment.takeId) && !missing.includes(segment.takeId)) {
+      missing.push(segment.takeId);
+    }
+  }
+  return missing;
+}
+
+export type EdlRequestResult =
+  | { request: CompositeRequest; missingTakeIds: [] }
+  | { request: null; missingTakeIds: string[] };
+
+/**
+ * Non-throwing `edlToCompositeRequest` for render paths: a segment
+ * referencing a missing take yields `{ request: null, missingTakeIds }`
+ * instead of a throw inside a useMemo/render (which white-screened
+ * the editor before error boundaries, and still loses the whole
+ * screen with one). Segments are NOT pruned to force a build:
+ * dropping a cut would shift every later segment against the
+ * continuous master song and silently break sync — the caller
+ * surfaces "a take is missing, re-shuffle" instead.
+ */
+export function tryEdlToCompositeRequest(
+  edl: Edl,
+  takeUri: (takeId: string) => string | undefined,
+  options: Parameters<typeof edlToCompositeRequest>[2] = {},
+): EdlRequestResult {
+  const missingTakeIds = missingEdlTakeIds(edl, takeUri);
+  if (missingTakeIds.length > 0) return { request: null, missingTakeIds };
+  try {
+    return { request: edlToCompositeRequest(edl, takeUri, options), missingTakeIds: [] };
+  } catch {
+    // Belt-and-braces: any other build failure is also a null
+    // request, never a render throw.
+    return { request: null, missingTakeIds: [] };
+  }
 }
 
 /** The segment under a timeline frame, or null past the end. Spans

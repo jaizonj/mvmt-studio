@@ -1,7 +1,7 @@
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { router } from 'expo-router';
-import { useAudioPlayer, useAudioPlayerStatus } from 'expo-audio';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useAudioPlayer } from 'expo-audio';
+import { memo, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -15,8 +15,8 @@ import {
 import Slider from '@react-native-community/slider';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { SegmentedControl } from '../../components/SegmentedControl';
 import { isCompositorAvailable } from '../../lib/compositor';
+import { hapticError, hapticImpact, hapticSelection, hapticSnap, hapticSuccess, hapticTick } from '../../lib/haptics';
 import { shareFile } from '../../lib/media';
 import { exportMixMasterSongFile, useMixMasterProfile, useMixMasterSongUri } from '../../lib/mixMaster';
 import {
@@ -27,6 +27,7 @@ import {
   mixMasterGainAtTime,
   shortBandLabelHz,
   summarizeMixMasterProfile,
+  type MixMasterProfile,
 } from '../../lib/mixMasterCurve';
 import {
   mixMasterExportMimeType,
@@ -34,6 +35,7 @@ import {
 } from '../../lib/mixMasterExport';
 import { loadTrackPeaks, samplePeaks, standinPeaks } from '../../lib/waveform';
 import { useStudio } from '../../store/StudioContext';
+import { TickStore, useTickValue } from '../../lib/tickStore';
 import { colors, formatTime, radius, spacing, type as typeScale } from '../../theme';
 
 const WAVEFORM_BARS = 48;
@@ -61,8 +63,44 @@ const FINDINGS_SHOWN = 8;
 
 type AbMode = 'original' | 'processed';
 
+/** Chip row (dark-v2): teal selected chip, dark unselected chips. */
+function ChipRowInner<T extends string | number>({
+  options, value, onChange, accessibilityLabel,
+}: {
+  options: readonly { value: T; label: string }[];
+  value: T;
+  onChange: (value: T) => void;
+  accessibilityLabel: string;
+}) {
+  return (
+    <View style={styles.chipRow} accessibilityLabel={accessibilityLabel}>
+      {options.map((option) => {
+        const selected = option.value === value;
+        return (
+          <Pressable
+            key={String(option.value)}
+            accessibilityRole="button"
+            accessibilityLabel={option.label}
+            accessibilityState={{ selected }}
+            hitSlop={4}
+            onPress={() => onChange(option.value)}
+            style={[styles.chip, selected && styles.chipSelected]}>
+            <Text style={[styles.chipText, selected && styles.chipTextSelected]}>{option.label}</Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+const ChipRow = memo(ChipRowInner) as <T extends string | number>(props: {
+  options: readonly { value: T; label: string }[];
+  value: T;
+  onChange: (value: T) => void;
+  accessibilityLabel: string;
+}) => ReactElement;
+
 /** One EQ chart: 10 band columns against a zero line (cuts below, boosts above). */
-function GainChart({
+const GainChart = memo(function GainChart({
   gainsDb,
   title,
   subtitle,
@@ -71,10 +109,10 @@ function GainChart({
   title: string;
   subtitle?: string;
 }) {
-  // Chart geometry: 84px tall, zero line 1/3 down (max boost +3 dB
+  // Chart geometry: 56px tall, zero line 1/3 down (max boost +3 dB
   // above, max cut −6 dB below — the two stages' real ranges).
-  const height = 84;
-  const zeroY = 28;
+  const height = 56;
+  const zeroY = 19;
   const aboveH = zeroY;
   const belowH = height - zeroY;
   return (
@@ -120,12 +158,11 @@ function GainChart({
       </View>
     </View>
   );
-}
+});
 
 /** One stage's controls: toggle + intensity slider (commits on release). */
-function StageSection({
+const StageSection = memo(function StageSection({
   title,
-  hint,
   enabled,
   intensity,
   intensityDraft,
@@ -135,7 +172,6 @@ function StageSection({
   accessibilityLabel,
 }: {
   title: string;
-  hint: string;
   enabled: boolean;
   intensity: number;
   intensityDraft: number | null;
@@ -144,18 +180,33 @@ function StageSection({
   onIntensityCommit: (value: number) => void;
   accessibilityLabel: string;
 }) {
+  // Intensity haptic detents (map §4): the slider already steps 5%,
+  // so each step is a detent — snap at the 0/100 stops, tick between.
+  const lastDetentRef = useRef<number | null>(null);
+  const noteDetent = (v: number) => {
+    const bucket = Math.round(v / 5);
+    const last = lastDetentRef.current;
+    if (last === null) {
+      lastDetentRef.current = bucket;
+      return;
+    }
+    if (bucket === last) return;
+    lastDetentRef.current = bucket;
+    if (v <= 0 || v >= 100) hapticSnap();
+    else hapticTick();
+  };
   return (
-    <View style={styles.card}>
+    <View style={styles.stageSection}>
       <View style={styles.switchRow}>
-        <View style={styles.switchText}>
-          <Text style={styles.cardTitle}>{title}</Text>
-          <Text style={styles.cardHint}>{hint}</Text>
-        </View>
+        <Text style={styles.cardTitle}>{title}</Text>
         <Switch
           value={enabled}
-          onValueChange={onToggle}
+          onValueChange={(v) => {
+            hapticSelection();
+            onToggle(v);
+          }}
           trackColor={{ true: colors.accent, false: colors.elevated }}
-          thumbColor={enabled ? colors.onAccent : colors.label}
+          thumbColor={colors.label}
           accessibilityLabel={accessibilityLabel}
         />
       </View>
@@ -169,18 +220,99 @@ function StageSection({
           minimumValue={0}
           maximumValue={100}
           step={5}
-          onValueChange={onIntensityDraft}
-          onSlidingComplete={(v) => onIntensityCommit(Math.round(v))}
+          onValueChange={(v) => {
+            noteDetent(v);
+            onIntensityDraft(v);
+          }}
+          onSlidingStart={() => {
+            lastDetentRef.current = null;
+          }}
+          onSlidingComplete={(v) => {
+            lastDetentRef.current = null;
+            if (Math.round(v) !== intensity) hapticSelection();
+            onIntensityCommit(Math.round(v));
+          }}
+          style={styles.slider}
           minimumTrackTintColor={colors.accent}
           maximumTrackTintColor={colors.elevated}
           thumbTintColor={colors.label}
           accessibilityLabel={`${accessibilityLabel} intensity`}
         />
-        <Text style={styles.cardHint}>0% is a flat stage — 100% is the full computed correction.</Text>
       </View>
     </View>
   );
+});
+
+
+/**
+ * Playhead leaves (perf audit 2026-12-24, P0): useAudioPlayerStatus
+ * re-rendered this whole screen (waveform bars, EQ chart, findings)
+ * on every status update while A/B played. The playhead now lands
+ * in a TickStore; only the playhead line, time readout and dynamic
+ * EQ chart subscribe. Playing/duration are ordinary state — they
+ * change on flips/loads, not ticks. A/B swap/seek logic reads the
+ * player's own currentStatus at tap time, exactly as before.
+ */
+function WaveformPlayhead({
+  playheadStore,
+  playheadDuration,
+}: {
+  playheadStore: TickStore<number>;
+  playheadDuration: number;
+}) {
+  const playhead = useTickValue(playheadStore);
+  const playheadPct =
+    playheadDuration > 0 ? Math.min(100, Math.max(0, (playhead / playheadDuration) * 100)) : 0;
+  return (
+    <>
+      <View style={[styles.playhead, { left: `${playheadPct}%` }]} />
+      <View style={[styles.playheadKnob, { left: `${playheadPct}%` }]} />
+    </>
+  );
 }
+
+function PlayheadTimeRow({
+  playheadStore,
+  playheadDuration,
+}: {
+  playheadStore: TickStore<number>;
+  playheadDuration: number;
+}) {
+  const playhead = useTickValue(playheadStore);
+  return (
+    <View style={styles.timeRow}>
+      <Text style={styles.timeReadout}>{formatTime(playhead)}</Text>
+      <Text style={styles.timeReadout}>
+        -{formatTime(Math.max(0, playheadDuration - playhead))}
+      </Text>
+    </View>
+  );
+}
+
+function DynamicGainChart({
+  playheadStore,
+  profile,
+}: {
+  playheadStore: TickStore<number>;
+  profile: MixMasterProfile;
+}) {
+  const playhead = useTickValue(playheadStore);
+  const gainsDb = useMemo(
+    () => mixMasterGainAtTime(profile.windows, playhead),
+    [profile, playhead],
+  );
+  return <GainChart gainsDb={gainsDb} title="Dynamic EQ" subtitle={`at ${formatTime(playhead)}`} />;
+}
+
+const WaveformBars = memo(function WaveformBars({ bars }: { bars: number[] }) {
+  return (
+    <View style={styles.bars}>
+      {bars.map((h, i) => (
+        <View key={i} style={[styles.bar, { height: 4 + h * 48 }]} />
+      ))}
+    </View>
+  );
+});
 
 export default function MixMasterScreen() {
   const insets = useSafeAreaInsets();
@@ -226,7 +358,21 @@ export default function MixMasterScreen() {
 
   // ---- A/B player: one expo-audio player, two sources --------------
   const player = useAudioPlayer(trackUri);
-  const status = useAudioPlayerStatus(player);
+  const [playheadStore] = useState(() => new TickStore(0));
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [playerDuration, setPlayerDuration] = useState(0);
+  useEffect(() => {
+    const apply = (status: { currentTime: number; playing: boolean; duration: number }) => {
+      playheadStore.set(status.currentTime);
+      setIsPlaying((current) => (current === status.playing ? current : status.playing));
+      if (status.duration > 0) {
+        setPlayerDuration((current) => (current === status.duration ? current : status.duration));
+      }
+    };
+    apply(player.currentStatus);
+    const sub = player.addListener('playbackStatusUpdate', apply);
+    return () => sub.remove();
+  }, [player, playheadStore]);
   // The A/B pick is tagged with the track it was made for — a track
   // change derives back to 'original' during render (no effect
   // reset), since the hook swaps the player's source with it.
@@ -237,8 +383,7 @@ export default function MixMasterScreen() {
   const abMode = abState.forUri === trackUri ? abState.mode : 'original';
   /** The URI the player is currently holding (replace() is not observable). */
   const playerUriRef = useRef<string | null>(trackUri);
-  const playhead = status.currentTime;
-  const playheadDuration = status.duration > 0 ? status.duration : duration;
+  const playheadDuration = playerDuration > 0 ? playerDuration : duration;
 
   // Never leave audio playing after the screen unmounts.
   useEffect(() => {
@@ -260,7 +405,7 @@ export default function MixMasterScreen() {
 
   /** Swap the player's source at the same playhead, keeping play state. */
   const swapPlayerSource = async (uri: string) => {
-    const wasPlaying = status.playing;
+    const wasPlaying = player.currentStatus.playing;
     const pos = player.currentTime;
     try {
       player.replace(uri);
@@ -276,6 +421,7 @@ export default function MixMasterScreen() {
     if (mode === abMode || !trackUri) return;
     const uri = mode === 'processed' ? processedUri : trackUri;
     if (!uri) return;
+    hapticSelection();
     setAbState({ forUri: trackUri, mode });
     void swapPlayerSource(uri);
   };
@@ -294,12 +440,12 @@ export default function MixMasterScreen() {
   }, [processedUri]);
 
   const togglePlay = async () => {
-    if (status.playing) {
+    if (player.currentStatus.playing) {
       player.pause();
       return;
     }
     try {
-      if (playheadDuration > 0 && playhead >= playheadDuration - 0.2) {
+      if (playheadDuration > 0 && playheadStore.get() >= playheadDuration - 0.2) {
         await player.seekTo(0);
       }
       player.play();
@@ -330,16 +476,15 @@ export default function MixMasterScreen() {
   const [masterDraft, setMasterDraft] = useState<number | null>(null);
 
   const engineAvailable = isCompositorAvailable();
-  const correctiveAtPlayhead = useMemo(
-    () => (profile ? mixMasterGainAtTime(profile.windows, playhead) : []),
-    [profile, playhead],
-  );
   const identicalAb =
     !profile || !summary?.hasCorrections || !processedUri || processedUri === trackUri;
 
   // ---- Export (Stage 4) -------------------------------------------------
   const [exporting, setExporting] = useState<MixMasterExportFormat | null>(null);
   const [exportNote, setExportNote] = useState<string | null>(null);
+  // Disclosure tab inside the bottom panel (layout only). Stages is
+  // the default so the EQ sliders are visible on open, like the ref.
+  const [panelTab, setPanelTab] = useState<'summary' | 'stages' | 'export'>('stages');
   // Exportable only when a processed file exists for the CURRENT
   // settings: a settings change keeps `loading` true until the new
   // render lands, so a tap can never export a stale file — and
@@ -355,15 +500,20 @@ export default function MixMasterScreen() {
     try {
       const result = await exportMixMasterSongFile(trackUri, trackName, mixMasterStages, format);
       if (!result) {
+        hapticError();
         setExportNote('Export failed — the processed song could not be written.');
         return;
       }
       const shared = await shareFile(result.uri, mixMasterExportMimeType(format));
+      hapticSuccess();
       setExportNote(
         shared
           ? `Saved “${result.fileName}” — share sheet opened.`
           : `Saved “${result.fileName}” in Files (MVMT Studio → exports).`,
       );
+    } catch {
+      hapticError();
+      setExportNote('Export failed — the processed song could not be written.');
     } finally {
       setExporting(null);
     }
@@ -393,9 +543,12 @@ export default function MixMasterScreen() {
                 'wav',
               );
               if (!result) {
+                hapticError();
                 setExportNote('Could not save the processed song — the track was not changed.');
                 return;
               }
+              // Commit thud (map §3.8): the project's song just changed.
+              hapticImpact('medium');
               applyMixMasterTrack(result.uri, result.fileName);
               setExportNote(
                 `Now performing to “${result.fileName}”. The original is kept — tap “Restore original song” to switch back.`,
@@ -409,278 +562,247 @@ export default function MixMasterScreen() {
 
   const restoreOriginal = () => {
     if (!mixMasterSource) return;
+    hapticSelection();
     restoreMixMasterSource();
     setExportNote(
       `Back to the original “${mixMasterSource.name}” — Mix & Master is on again.`,
     );
   };
 
-  const playheadPct =
-    playheadDuration > 0 ? Math.min(100, Math.max(0, (playhead / playheadDuration) * 100)) : 0;
+  // Layout (simplify P1): landing = waveform + transport, compact
+  // A/B + switch, Intensity stages, pinned "Use in Project". All
+  // analytic content (EQ charts, activity, findings) lives in the
+  // Summary tab only; the title appears once, in the nav.
+  const showProfile =
+    !!track && mixMasterEnabled && engineAvailable && !!profile && !(loading && !profile);
+
+  const noteBlock = exportNote ? <Text style={styles.exportNote}>{exportNote}</Text> : null;
+
+  // The original song, kept after "Use in project" — the way back.
+  // Shown in the panel body while off/loading, and in the Export tab
+  // while a profile is up.
+  const restoreBlock = mixMasterSource ? (
+    <View style={styles.restoreBlock}>
+      <Pressable
+        style={styles.restoreButton}
+        onPress={restoreOriginal}
+        accessibilityRole="button"
+        accessibilityLabel="Restore original song">
+        <Text style={styles.restoreButtonText}>Restore original song</Text>
+      </Pressable>
+      <Text style={styles.footnote}>Original “{mixMasterSource.name}” is untouched.</Text>
+    </View>
+  ) : null;
 
   return (
     <View style={styles.root}>
-      <View style={[styles.header, { paddingTop: insets.top + spacing.sm }]}>
+      {/* Centred nav on black: back chevron, title + track, spacer. */}
+      <View style={[styles.nav, { paddingTop: insets.top + spacing.sm }]}>
         <Pressable
-          style={styles.backButton}
+          style={styles.navButton}
           onPress={() => router.back()}
           accessibilityRole="button"
           accessibilityLabel="Back to Export">
-          <Ionicons name="chevron-back" size={24} color={colors.accent} />
-          <Text style={styles.backText}>Export</Text>
+          <Ionicons name="chevron-back" size={26} color={colors.label} />
         </Pressable>
-        <Text style={styles.largeTitle}>Mix &amp; Master</Text>
-        <Text style={styles.headerSubtitle} numberOfLines={1}>
-          {trackName ?? 'No track'}
-        </Text>
+        <View style={styles.navTitleWrap}>
+          <Text style={styles.navTitle}>Mix &amp; Master</Text>
+          <Text style={styles.navSubtitle} numberOfLines={1}>
+            {trackName ?? 'No track'}
+          </Text>
+        </View>
+        <View style={styles.navButton} />
       </View>
 
-      <ScrollView
-        style={styles.scroll}
-        contentContainerStyle={[
-          styles.scrollContent,
-          { paddingBottom: Math.max(insets.bottom, spacing.md) + spacing.xl },
-        ]}>
-        {!track ? (
-          <View style={styles.card}>
-            <Text style={styles.cardTitle}>Add a track first</Text>
-            <Text style={styles.cardHint}>
-              Mix &amp; Master works on the project&apos;s song — pick one, then come back here.
-            </Text>
+      {/* Waveform + transport on the black stage. */}
+      {track ? (
+        <View style={styles.stage}>
+          <View style={styles.barWrap}>
+            <WaveformBars bars={bars} />
+            <WaveformPlayhead playheadStore={playheadStore} playheadDuration={playheadDuration} />
           </View>
-        ) : (
-          <>
-            {/* Master switch — the only control that exists while off. */}
-            <View style={styles.card}>
-              <View style={styles.switchRow}>
-                <View style={styles.switchText}>
-                  <Text style={styles.cardTitle}>Mix &amp; Master</Text>
-                  <Text style={styles.cardHint}>
-                    Dynamic EQ + Master EQ replace Auto EQ while on. Nothing is analyzed or
-                    changed until you turn it on.
-                  </Text>
-                </View>
-                <Switch
-                  value={mixMasterEnabled}
-                  onValueChange={setMixMasterEnabled}
-                  trackColor={{ true: colors.accent, false: colors.elevated }}
-                  thumbColor={mixMasterEnabled ? colors.onAccent : colors.label}
-                  accessibilityLabel="Mix & Master"
-                />
-              </View>
-            </View>
+          <PlayheadTimeRow playheadStore={playheadStore} playheadDuration={playheadDuration} />
+          <Pressable
+            style={styles.playButton}
+            onPress={() => void togglePlay()}
+            accessibilityRole="button"
+            accessibilityLabel={isPlaying ? 'Pause' : 'Play'}>
+            <Ionicons name={isPlaying ? 'pause' : 'play'} size={24} color={colors.base} />
+          </Pressable>
+        </View>
+      ) : null}
 
-            {/* The original song, kept after "Use in project" — the way back. */}
-            {mixMasterSource ? (
-              <View style={styles.card}>
-                <Text style={styles.cardTitle}>Original song kept</Text>
-                <Text style={styles.cardHint}>
-                  This project is performing to a Mix &amp; Master render. The original
-                  “{mixMasterSource.name}” is untouched.
-                </Text>
-                <Pressable
-                  style={styles.restoreButton}
-                  onPress={restoreOriginal}
-                  accessibilityRole="button"
-                  accessibilityLabel="Restore original song">
-                  <Text style={styles.restoreButtonText}>Restore original song</Text>
-                </Pressable>
-              </View>
+      {/* The one bottom panel. */}
+      <View style={[styles.panel, !track && styles.panelEmpty]}>
+        {track ? (
+          <View style={styles.switchRow}>
+            {showProfile && profile ? (
+              <ChipRow<AbMode>
+                options={[
+                  { value: 'original', label: 'Original' },
+                  { value: 'processed', label: 'Processed' },
+                ]}
+                value={abMode}
+                onChange={switchAb}
+                accessibilityLabel="A/B compare"
+              />
+            ) : (
+              <Text style={styles.panelStatus}>Dynamic + Master EQ</Text>
+            )}
+            {loading && profile ? <ActivityIndicator size="small" color={colors.accent} /> : null}
+            <Switch
+              value={mixMasterEnabled}
+              onValueChange={(v) => {
+                hapticSelection();
+                setMixMasterEnabled(v);
+              }}
+              trackColor={{ true: colors.accent, false: colors.elevated }}
+              thumbColor={colors.label}
+              style={styles.switch}
+              accessibilityLabel="Mix & Master"
+            />
+          </View>
+        ) : null}
+
+        {showProfile && profile ? (
+          <>
+            {identicalAb ? (
+              <Text style={styles.abNote}>
+                Original and processed are identical — nothing was corrected.
+              </Text>
             ) : null}
 
-            {!mixMasterEnabled ? (
-              <View style={styles.card}>
-                <Text style={styles.cardTitle}>What it does</Text>
-                <Text style={styles.cardHint}>
-                  The song is listened to moment by moment — harsh frequencies (2–8 kHz) and
-                  mud (250/500 Hz) are pulled down where they flare up, then the whole-song
-                  balance is nudged toward a gentle target. Cuts only in the dynamic stage;
-                  the master stage can also lift. The original file is never changed.
-                </Text>
-              </View>
-            ) : loading && !profile ? (
-              <View style={styles.card}>
-                <View style={styles.progressRow}>
-                  <ActivityIndicator color={colors.accent} />
-                  <Text style={styles.progressLabel}>Analyzing your song…</Text>
-                </View>
-                <Text style={styles.cardHint}>
-                  The full song is measured before anything plays — this takes a few seconds.
-                </Text>
-              </View>
-            ) : !engineAvailable || !profile ? (
-              <View style={styles.card}>
-                <Text style={styles.cardTitle}>Couldn&apos;t analyze this song</Text>
-                <Text style={styles.cardHint}>
-                  {!engineAvailable
-                    ? 'Mix & Master needs the native engine — it runs in the sideload build, not in Expo Go.'
-                    : 'The song could not be read. The original plays untouched.'}
-                </Text>
-              </View>
-            ) : (
-              <>
-                {/* Summary */}
-                <View style={styles.card}>
-                  <Text style={styles.summaryText}>{formatMixMasterSummary(profile)}</Text>
-                  {loading ? (
-                    <View style={styles.updatingRow}>
-                      <ActivityIndicator size="small" color={colors.accent} />
-                      <Text style={styles.updatingText}>Updating…</Text>
-                    </View>
-                  ) : null}
-                </View>
+            {/* Disclosure tabs: everything else lives behind these. */}
+            <View style={styles.tabBar}>
+              {(
+                [
+                  { value: 'stages', label: 'Stages' },
+                  { value: 'summary', label: 'Summary' },
+                  { value: 'export', label: 'Export' },
+                ] as const
+              ).map((tab) => {
+                const selected = panelTab === tab.value;
+                return (
+                  <Pressable
+                    key={tab.value}
+                    style={[styles.tab, selected && styles.tabSelected]}
+                    onPress={() => {
+                      if (!selected) hapticSelection();
+                      setPanelTab(tab.value);
+                    }}
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected }}
+                    accessibilityLabel={`${tab.label} tab`}>
+                    <Text style={[styles.tabText, selected && styles.tabTextSelected]}>
+                      {tab.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
 
-                {/* A/B compare */}
-                <View style={styles.card}>
-                  <Text style={styles.cardTitle}>A/B compare</Text>
-                  <Text style={styles.cardHint}>
-                    The same playhead, the same player — hear the original against the
-                    processed song. This is the file the editor preview and the export use.
-                  </Text>
-                  <View style={styles.abRow}>
-                    <Pressable
-                      style={styles.playButton}
-                      onPress={() => void togglePlay()}
-                      accessibilityRole="button"
-                      accessibilityLabel={status.playing ? 'Pause' : 'Play'}>
-                      <Ionicons
-                        name={status.playing ? 'pause' : 'play'}
-                        size={22}
-                        color={colors.onAccent}
-                      />
-                    </Pressable>
-                    <View style={styles.abControl}>
-                      <SegmentedControl<AbMode>
-                        options={[
-                          { value: 'original', label: 'Original' },
-                          { value: 'processed', label: 'Processed' },
-                        ]}
-                        value={abMode}
-                        onChange={switchAb}
-                        accessibilityLabel="A/B compare"
-                      />
-                      {identicalAb ? (
-                        <Text style={styles.abNote}>
-                          Original and processed are identical — nothing was corrected.
-                        </Text>
-                      ) : null}
-                    </View>
-                  </View>
-                  <Text style={styles.timeReadout}>
-                    {formatTime(playhead)} / {formatTime(playheadDuration)}
-                  </Text>
-                </View>
-
-                {/* Waveform + activity */}
-                <View style={styles.card}>
-                  <Text style={styles.cardTitle}>Waveform</Text>
-                  <View style={styles.barWrap}>
-                    <View style={styles.bars}>
-                      {bars.map((h, i) => (
-                        <View key={i} style={[styles.bar, { height: 8 + h * 30 }]} />
-                      ))}
-                    </View>
-                    <View style={[styles.playhead, { left: `${playheadPct}%` }]} />
-                  </View>
-                  <Text style={styles.cardTitle}>EQ activity over time</Text>
-                  <Text style={styles.cardHint}>
-                    Where the dynamic EQ is working — taller means a deeper cut in that moment.
-                  </Text>
-                  <View style={styles.activityWrap}>
-                    {activityBars.map((total, i) => (
-                      <View
-                        key={i}
-                        style={[
-                          styles.activityBar,
-                          {
-                            height:
-                              activityMax > 0 ? 3 + (total / activityMax) * 25 : 3,
-                          },
-                        ]}
-                      />
-                    ))}
-                  </View>
-                </View>
-
-                {/* EQ curves */}
-                <View style={styles.card}>
-                  <Text style={styles.cardTitle}>EQ curve</Text>
-                  <GainChart
-                    gainsDb={correctiveAtPlayhead}
-                    title="Dynamic EQ"
-                    subtitle={`at ${formatTime(playhead)}`}
+            <ScrollView
+              style={styles.tabScroll}
+              contentContainerStyle={styles.tabContent}
+              showsVerticalScrollIndicator={false}>
+              {panelTab === 'stages' ? (
+                <>
+                  <StageSection
+                    title="Corrective EQ"
+                    enabled={mixMasterStages.correctiveEnabled}
+                    intensity={mixMasterStages.correctiveIntensity}
+                    intensityDraft={correctiveDraft}
+                    onToggle={(v) => setMixMasterStages({ correctiveEnabled: v })}
+                    onIntensityDraft={setCorrectiveDraft}
+                    onIntensityCommit={(v) => {
+                      setMixMasterStages({ correctiveIntensity: v });
+                      setCorrectiveDraft(null);
+                    }}
+                    accessibilityLabel="Corrective EQ"
                   />
-                  <View style={styles.chartGap} />
+                  <StageSection
+                    title="Master EQ"
+                    enabled={mixMasterStages.masterEnabled}
+                    intensity={mixMasterStages.masterIntensity}
+                    intensityDraft={masterDraft}
+                    onToggle={(v) => setMixMasterStages({ masterEnabled: v })}
+                    onIntensityDraft={setMasterDraft}
+                    onIntensityCommit={(v) => {
+                      setMixMasterStages({ masterIntensity: v });
+                      setMasterDraft(null);
+                    }}
+                    accessibilityLabel="Master EQ"
+                  />
+                </>
+              ) : panelTab === 'summary' ? (
+                <>
+                  <Text style={styles.summaryText}>{formatMixMasterSummary(profile)}</Text>
+                  <DynamicGainChart playheadStore={playheadStore} profile={profile} />
+                  <Text style={styles.cardHint}>
+                    Corrective EQ pulls down harsh (2–8 kHz) and muddy (250/500 Hz) bands,
+                    moment by moment — cuts only. Master EQ balances the whole song toward a
+                    gentle target, ±3 dB. Intensity 0% is flat, 100% the full correction.
+                  </Text>
                   <GainChart
                     gainsDb={profile.masterGainsDb}
                     title="Master EQ"
                     subtitle="whole song"
                   />
                   <Text style={styles.cardHint}>
-                    Bars below the line are cuts, above it are boosts. The dynamic curve follows
-                    the playhead; the master curve is one static shape for the whole song.
+                    Bars below the line are cuts, above it are boosts. The dynamic curve
+                    follows the playhead; the master curve is one static shape for the whole
+                    song.
                   </Text>
-                </View>
-
-                {/* Findings */}
-                <View style={styles.card}>
-                  <Text style={styles.cardTitle}>What changed and why</Text>
-                  {findings.length === 0 ? (
+                  <View style={styles.activityBlock}>
+                    <Text style={styles.cardTitle}>EQ activity over time</Text>
                     <Text style={styles.cardHint}>
-                      No single moment measured harsh or muddy enough to cut.
+                      Where the dynamic EQ is working — taller means a deeper cut in that
+                      moment.
                     </Text>
-                  ) : (
-                    <>
-                      {findings.slice(0, FINDINGS_SHOWN).map((f, i) => (
-                        <Text key={`${f.timeSeconds}-${f.bandHz}-${i}`} style={styles.findingRow}>
-                          {formatMixMasterFinding(f)}
-                        </Text>
+                    <View style={styles.activityWrap}>
+                      {activityBars.map((total, i) => (
+                        <View
+                          key={i}
+                          style={[
+                            styles.activityBar,
+                            {
+                              height: activityMax > 0 ? 3 + (total / activityMax) * 25 : 3,
+                            },
+                          ]}
+                        />
                       ))}
-                      {findings.length > FINDINGS_SHOWN ? (
-                        <Text style={styles.cardHint}>
-                          + {findings.length - FINDINGS_SHOWN} more corrections
-                        </Text>
-                      ) : null}
-                    </>
-                  )}
-                </View>
-
-                {/* Stages */}
-                <StageSection
-                  title="Corrective EQ"
-                  hint="Pulls down harsh (2–8 kHz) and muddy (250/500 Hz) bands, moment by moment. Cuts only, never boosts."
-                  enabled={mixMasterStages.correctiveEnabled}
-                  intensity={mixMasterStages.correctiveIntensity}
-                  intensityDraft={correctiveDraft}
-                  onToggle={(v) => setMixMasterStages({ correctiveEnabled: v })}
-                  onIntensityDraft={setCorrectiveDraft}
-                  onIntensityCommit={(v) => {
-                    setMixMasterStages({ correctiveIntensity: v });
-                    setCorrectiveDraft(null);
-                  }}
-                  accessibilityLabel="Corrective EQ"
-                />
-                <StageSection
-                  title="Master EQ"
-                  hint="Broad whole-song balance toward a gentle target — slight low shelf, flat mids, gentle high shelf. Cuts and boosts up to ±3 dB."
-                  enabled={mixMasterStages.masterEnabled}
-                  intensity={mixMasterStages.masterIntensity}
-                  intensityDraft={masterDraft}
-                  onToggle={(v) => setMixMasterStages({ masterEnabled: v })}
-                  onIntensityDraft={setMasterDraft}
-                  onIntensityCommit={(v) => {
-                    setMixMasterStages({ masterIntensity: v });
-                    setMasterDraft(null);
-                  }}
-                  accessibilityLabel="Master EQ"
-                />
-
-                {/* Export (Stage 4) */}
-                <View style={styles.card}>
-                  <Text style={styles.cardTitle}>Export the processed song</Text>
+                    </View>
+                  </View>
+                  <View style={styles.findingsBlock}>
+                    <Text style={styles.cardTitle}>What changed and why</Text>
+                    {findings.length === 0 ? (
+                      <Text style={styles.cardHint}>
+                        No single moment measured harsh or muddy enough to cut.
+                      </Text>
+                    ) : (
+                      <>
+                        {findings.slice(0, FINDINGS_SHOWN).map((f, i) => (
+                          <Text key={`${f.timeSeconds}-${f.bandHz}-${i}`} style={styles.findingRow}>
+                            {formatMixMasterFinding(f)}
+                          </Text>
+                        ))}
+                        {findings.length > FINDINGS_SHOWN ? (
+                          <Text style={styles.cardHint}>
+                            + {findings.length - FINDINGS_SHOWN} more corrections
+                          </Text>
+                        ) : null}
+                      </>
+                    )}
+                  </View>
+                  <Text style={styles.footnote}>
+                    The processed song is what the editor preview and export use while Mix
+                    &amp; Master is on. Your original file is never changed.
+                  </Text>
+                </>
+              ) : (
+                <>
                   <Text style={styles.cardHint}>
-                    Save the mastered song as its own file — WAV is the full-quality master,
-                    AAC is the smaller shareable copy. The original file is never changed.
+                    WAV is the full-quality master; AAC is the smaller shareable copy.
                   </Text>
                   <View style={styles.exportRow}>
                     <Pressable
@@ -708,101 +830,243 @@ export default function MixMasterScreen() {
                       )}
                     </Pressable>
                   </View>
-                  <Pressable
-                    style={[styles.useButton, (!canExport || exporting) && styles.buttonDisabled]}
-                    disabled={!canExport || exporting !== null}
-                    onPress={useInProject}
-                    accessibilityRole="button"
-                    accessibilityLabel="Use processed song in this project">
-                    <Text style={styles.useButtonText}>Use in this project</Text>
-                  </Pressable>
                   {!canExport && !loading ? (
                     <Text style={styles.cardHint}>
                       Nothing to export yet — either the song needs no corrections, or the
                       settings are still updating.
                     </Text>
                   ) : null}
-                  {exportNote ? <Text style={styles.exportNote}>{exportNote}</Text> : null}
-                </View>
-
-                <Text style={styles.footnote}>
-                  The processed song is what the editor preview and export use while Mix &amp;
-                  Master is on. Your original file is never changed.
-                </Text>
-              </>
-            )}
+                  {restoreBlock}
+                </>
+              )}
+            </ScrollView>
           </>
+        ) : (
+          <ScrollView
+            style={styles.tabScroll}
+            contentContainerStyle={styles.tabContent}
+            showsVerticalScrollIndicator={false}>
+            {noteBlock}
+            {restoreBlock}
+            {!track ? (
+              <View style={styles.emptyBlock}>
+                <Ionicons name="musical-notes-outline" size={40} color={colors.labelSecondary} />
+                <Text style={styles.emptyTitle}>Add a song first</Text>
+                <Text style={[styles.cardHint, styles.emptyHint]}>
+                  Mix &amp; Master works on the project&apos;s song. Pick one in Record, then
+                  come back here.
+                </Text>
+                <Pressable
+                  style={styles.emptyButton}
+                  onPress={() => router.replace('/project/record')}
+                  accessibilityRole="button"
+                  accessibilityLabel="Pick a song in Record">
+                  <Text style={styles.useButtonText}>Pick a song</Text>
+                </Pressable>
+              </View>
+            ) : !mixMasterEnabled ? (
+              <Text style={styles.cardHint}>
+                Replaces Auto EQ while on. Nothing is analyzed or changed until you turn it
+                on — the original file is never touched.
+              </Text>
+            ) : loading && !profile ? (
+              <View style={styles.messageBlock}>
+                <View style={styles.progressRow}>
+                  <ActivityIndicator color={colors.accent} />
+                  <Text style={styles.progressLabel}>Analyzing your song…</Text>
+                </View>
+              </View>
+            ) : (
+              <View style={styles.messageBlock}>
+                <Text style={styles.cardTitle}>Couldn&apos;t analyze this song</Text>
+                <Text style={styles.cardHint}>
+                  {!engineAvailable
+                    ? 'Mix & Master needs the native engine — it runs in the sideload build, not in Expo Go.'
+                    : 'The song could not be read. The original plays untouched.'}
+                </Text>
+              </View>
+            )}
+          </ScrollView>
         )}
-      </ScrollView>
+
+        {/* Pinned primary — always on screen while a track exists,
+            enabled only when a processed file is ready to use. */}
+        {track ? (
+          <View
+            style={[
+              styles.panelFooter,
+              { paddingBottom: Math.max(insets.bottom, spacing.md) },
+            ]}>
+            {showProfile ? noteBlock : null}
+            <Pressable
+              style={[styles.useButton, (!canExport || exporting) && styles.buttonDisabled]}
+              disabled={!canExport || exporting !== null}
+              onPress={useInProject}
+              accessibilityRole="button"
+              accessibilityLabel="Use processed song in this project">
+              <Text style={styles.useButtonText}>Use in Project</Text>
+            </Pressable>
+          </View>
+        ) : null}
+      </View>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: colors.groupedBackground },
-  header: { paddingHorizontal: spacing.xl, marginBottom: spacing.lg },
-  backButton: { flexDirection: 'row', alignItems: 'center', marginLeft: -6, marginBottom: spacing.xs },
-  backText: { color: colors.accent, fontSize: 17 },
-  largeTitle: { ...typeScale.largeTitle, color: colors.label },
-  headerSubtitle: { ...typeScale.subhead, color: colors.labelSecondary, marginTop: 2 },
-  scroll: { flex: 1 },
-  scrollContent: { paddingHorizontal: spacing.xl, gap: spacing.md },
+  root: { flex: 1, backgroundColor: colors.base },
 
-  card: {
-    backgroundColor: colors.card,
-    borderRadius: radius.lg,
-    padding: spacing.lg,
-    gap: spacing.sm,
-  },
-  cardTitle: { ...typeScale.headline, color: colors.label },
-  cardHint: { ...typeScale.subhead, color: colors.labelSecondary, lineHeight: 21 },
-  summaryText: { ...typeScale.headline, color: colors.label, lineHeight: 23 },
-  footnote: { ...typeScale.footnote, color: colors.labelTertiary, lineHeight: 18 },
-
-  switchRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.md },
-  switchText: { flex: 1, gap: spacing.xs },
-  controlDisabled: { opacity: 0.45 },
-
-  progressRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
-  progressLabel: { ...typeScale.headline, color: colors.label },
-  updatingRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
-  updatingText: { ...typeScale.footnote, color: colors.labelSecondary },
-
-  abRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.md, marginTop: spacing.xs },
-  playButton: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: colors.accent,
+  // Centred nav on black.
+  nav: {
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
+    paddingHorizontal: spacing.md,
+    paddingBottom: spacing.sm,
   },
-  abControl: { flex: 1, gap: spacing.xs },
-  abNote: { ...typeScale.footnote, color: colors.labelTertiary, lineHeight: 18 },
-  timeReadout: { ...typeScale.subhead, color: colors.labelSecondary },
+  navButton: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
+  navTitleWrap: { flex: 1, alignItems: 'center', gap: 1 },
+  navTitle: { ...typeScale.headline, color: colors.label },
+  navSubtitle: { ...typeScale.footnote, color: colors.labelSecondary },
 
-  barWrap: { position: 'relative', paddingVertical: spacing.sm },
-  bars: { flexDirection: 'row', alignItems: 'center', gap: 2, height: 48 },
-  bar: { flex: 1, backgroundColor: colors.label, opacity: 0.75, borderRadius: 1 },
+  // Black stage: waveform + transport.
+  stage: { paddingHorizontal: spacing.xl, paddingBottom: spacing.lg, alignItems: 'center', gap: spacing.sm },
+  barWrap: { position: 'relative', alignSelf: 'stretch', paddingVertical: spacing.sm },
+  bars: { flexDirection: 'row', alignItems: 'center', gap: 2, height: 56 },
+  bar: { flex: 1, backgroundColor: colors.label, opacity: 0.8, borderRadius: 1 },
   playhead: {
     position: 'absolute',
     top: 0,
     bottom: 0,
     width: 2,
+    marginLeft: -1,
     backgroundColor: colors.accent,
     borderRadius: 1,
   },
+  playheadKnob: {
+    position: 'absolute',
+    top: -2,
+    width: 14,
+    height: 14,
+    marginLeft: -7,
+    borderRadius: 7,
+    backgroundColor: colors.label,
+  },
+  timeRow: {
+    alignSelf: 'stretch',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+  },
+  timeReadout: {
+    ...typeScale.subhead,
+    color: colors.labelSecondary,
+    fontVariant: ['tabular-nums'],
+  },
+  playButton: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: colors.label,
+    borderWidth: 2,
+    borderColor: colors.accent,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+
+  // The ONE bottom panel (#1C1C1E) — sections inside are separated
+  // by hairlines, never stacked cards.
+  panel: {
+    flex: 1,
+    backgroundColor: colors.panel,
+    borderTopLeftRadius: radius.sheet,
+    borderTopRightRadius: radius.sheet,
+    paddingHorizontal: spacing.xl,
+    paddingTop: spacing.lg,
+    gap: spacing.md,
+  },
+  // No track: no giant grey panel (QA P1) — a compact empty state
+  // on black, sized to its content.
+  panelEmpty: { flex: 0, backgroundColor: colors.base, marginTop: spacing.xxl },
+  emptyBlock: { alignItems: 'center', gap: spacing.md, paddingHorizontal: spacing.lg },
+  emptyTitle: { ...typeScale.title2, color: colors.label },
+  emptyHint: { textAlign: 'center' },
+  emptyButton: {
+    alignSelf: 'stretch',
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 54,
+    borderRadius: radius.lg,
+    backgroundColor: colors.accent,
+    marginTop: spacing.sm,
+  },
+  panelStatus: { ...typeScale.subhead, color: colors.labelSecondary },
+  panelFooter: { gap: spacing.sm, paddingTop: spacing.sm },
+  tabScroll: { flex: 1 },
+  tabContent: { paddingVertical: spacing.md, gap: spacing.lg },
+
+  switchRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.md },
+  switch: { flexShrink: 0 },
+  controlDisabled: { opacity: 0.45 },
+
+  cardTitle: { ...typeScale.headline, color: colors.label },
+  cardHint: { ...typeScale.subhead, color: colors.labelSecondary, lineHeight: 21 },
+  summaryText: { ...typeScale.headline, color: colors.label, lineHeight: 23 },
+  footnote: { ...typeScale.footnote, color: colors.labelTertiary, lineHeight: 18 },
+  messageBlock: { gap: spacing.md },
+  restoreBlock: { gap: spacing.md },
+  activityBlock: { gap: spacing.sm },
+  findingsBlock: { gap: spacing.sm },
+
+  // One stage inside the Stages tab: hairline-separated section.
+  stageSection: {
+    gap: spacing.md,
+    paddingBottom: spacing.lg,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.separator,
+  },
+
+  progressRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
+  progressLabel: { ...typeScale.headline, color: colors.label },
+  abNote: { ...typeScale.footnote, color: colors.labelTertiary, lineHeight: 18 },
+  chipRow: {
+    flexDirection: 'row',
+    alignSelf: 'center',
+    backgroundColor: colors.base,
+    borderRadius: radius.pill,
+    padding: 4,
+    gap: 4,
+  },
+  chip: {
+    borderRadius: radius.pill,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: 6,
+    minHeight: 36,
+    justifyContent: 'center',
+  },
+  chipSelected: { backgroundColor: colors.accent },
+  chipText: { ...typeScale.subhead, fontWeight: '600', color: colors.labelSecondary },
+  chipTextSelected: { color: colors.onAccent },
+
+  // Disclosure tabs: small gray labels, selected = white + underline.
+  tabBar: {
+    flexDirection: 'row',
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.separator,
+  },
+  tab: { flex: 1, alignItems: 'center', paddingVertical: 10 },
+  tabSelected: { borderBottomWidth: 2, borderBottomColor: colors.label, marginBottom: -StyleSheet.hairlineWidth },
+  tabText: { ...typeScale.subhead, color: colors.labelSecondary },
+  tabTextSelected: { color: colors.label, fontWeight: '600' },
+
   activityWrap: { flexDirection: 'row', alignItems: 'flex-end', gap: 2, height: 32 },
   activityBar: { flex: 1, backgroundColor: colors.accent, opacity: 0.7, borderRadius: 1 },
 
   chartTitleRow: { flexDirection: 'row', alignItems: 'baseline', gap: spacing.sm },
   chartTitle: { ...typeScale.headline, color: colors.label },
   chartSubtitle: { ...typeScale.footnote, color: colors.labelSecondary },
-  chartGap: { height: spacing.md },
   chartWrap: { position: 'relative', marginTop: spacing.xs },
   chartRow: { flexDirection: 'row', gap: 2 },
   chartCol: { flex: 1, alignItems: 'center', gap: 4 },
-  chartTrack: { position: 'relative', width: '100%', backgroundColor: colors.elevated, borderRadius: radius.sm },
+  chartTrack: { position: 'relative', width: '100%', backgroundColor: colors.base, borderRadius: radius.sm },
   chartBar: { position: 'absolute', left: '18%', right: '18%', borderRadius: 2 },
   chartZeroLine: {
     position: 'absolute',
@@ -813,14 +1077,21 @@ const styles = StyleSheet.create({
   },
   chartLabel: { ...typeScale.caption, color: colors.labelTertiary },
 
-  findingRow: { ...typeScale.subhead, color: colors.label, lineHeight: 22 },
+  findingRow: {
+    ...typeScale.subhead,
+    color: colors.label,
+    lineHeight: 22,
+    paddingVertical: spacing.xs,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.separator,
+  },
 
   exportRow: { flexDirection: 'row', gap: spacing.sm },
   exportButton: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    minHeight: 44,
+    minHeight: 48,
     borderRadius: radius.md,
     backgroundColor: colors.elevated,
   },
@@ -828,8 +1099,8 @@ const styles = StyleSheet.create({
   useButton: {
     alignItems: 'center',
     justifyContent: 'center',
-    minHeight: 44,
-    borderRadius: radius.md,
+    minHeight: 54,
+    borderRadius: radius.lg,
     backgroundColor: colors.accent,
   },
   useButtonText: { ...typeScale.headline, color: colors.onAccent },
@@ -837,14 +1108,15 @@ const styles = StyleSheet.create({
   restoreButton: {
     alignItems: 'center',
     justifyContent: 'center',
-    minHeight: 44,
+    minHeight: 48,
     borderRadius: radius.md,
     backgroundColor: colors.elevated,
   },
   restoreButtonText: { ...typeScale.headline, color: colors.label },
   exportNote: { ...typeScale.subhead, color: colors.labelSecondary, lineHeight: 21 },
 
+  slider: { height: 28 },
   sliderLabelRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'baseline' },
   sliderLabel: { ...typeScale.subhead, color: colors.label },
-  sliderValue: { ...typeScale.subhead, color: colors.labelSecondary },
+  sliderValue: { ...typeScale.subhead, color: colors.labelSecondary, fontVariant: ['tabular-nums'] },
 });

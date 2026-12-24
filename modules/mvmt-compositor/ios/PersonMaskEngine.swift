@@ -1,0 +1,2563 @@
+import AVFoundation
+import CoreImage
+import ExpoModulesCore
+import Foundation
+import Vision
+
+// MARK: - Person-mask precompute engine
+//
+// Offline per-take masks for background replacement. The
+// composite itself lives in Transitions.swift (per-clip stage:
+// precomputed mask -> MaskEdgeRefiner -> plate, before any
+// transition blend, same code in preview and the export first
+// pass); this file owns preparation + the runtime provider.
+// No process-global config slot: per-clip config and the
+// take-local source-time mapping ride on the composition
+// instruction (MvmtClipLayerDescriptor).
+//
+// MARK: - Mask precompute engine (docs/audits/mask-temporal-stability.md)
+//
+// Per take, offline, recipe v4 (temporal consistency,
+// docs/audits/ai-isolation-temporal.md; decision logic mirrored
+// + unit-tested in src/lib/maskTemporal.ts):
+//   1. Sample Vision segmentation at 15 fps (default) on the
+//      AI-isolation ladder (docs/audits/ai-isolation-
+//      segmentation.md): quality "auto" (default) = person
+//      INSTANCE mask union (iOS 17+, up to 4 people) with
+//      semantic .accurate verification on empty/crowded frames;
+//      pre-iOS 17 "auto" = semantic .accurate; explicit
+//      accurate/balanced/fast pin the semantic tier. All
+//      on-device, revisions pinned, one matte format out.
+//      RAW source frame (orientation .up, no preferred-transform —
+//      the mask must align with the raw source buffer the compositor
+//      receives, whose layer transform applies rotation/framing
+//      afterwards), stored short-edge 540 / long-edge >= 960
+//      (540×960 for a 9:16 take, 960×540 for a rotated raw buffer).
+//   2. Optical flow (VNGenerateOpticalFlowRequest, half mask res,
+//      both directions) between adjacent samples, same decode pass.
+//   3. Stabilize at precompute: dropout repair (single/partial/
+//      double + held frames) -> median-of-3 -> bidirectional
+//      motion-compensated EMA, motion-adaptive + confidence-
+//      weighted alpha (still ~0.35, fast ~0.85, no-flow 0.75,
+//      sustained disagreement -> 0.95), reset only on a true
+//      scene cut measured against the WARPED history (fast
+//      motion alone never resets). Forward/backward EMAs combine
+//      by median with the current mask, not a plain average, so
+//      a one-sided ghost loses instead of halving.
+//   4. Bake flow-warped intermediates -> 30 fps mask sequence
+//      (sample frames + bidirectional-warp midpoints weighted by
+//      forward-backward flow consistency; plain alpha blend only
+//      where both flows failed; a cut interval bakes the post-
+//      cut side and the provider snaps across it, never a
+//      dissolved ghost person).
+//   5. Cache as ONE HEVC grayscale mask video (~0.9 Mbps at
+//      540×960×30 ≈ 1-4 MB per 30 s take, keyframe every 1 s for
+//      scrub seeks) + index.json, keyed by take id + source hash
+//      (path+size+mtime+recipe+rate+quality). Application Support,
+//      excluded from backup, LRU-pruned to a ceiling.
+//
+// TIME INVARIANT: a mask is a function of TAKE-LOCAL SOURCE TIME
+// only. The builder folds trim/speed/shuffle into
+// PersonMaskSegment.sourceStart/speed, so mask time =
+// sourceStart + (compositionTime - compStart) * speed — the same
+// expression that picks the video frame. Never timeline/song time.
+//
+// Failure discipline: preparation never throws into the bridge,
+// per-frame failures are repaired/held, whole-take failure returns
+// nil and the compositor renders unmasked. Temp files are deleted
+// on cancel/failure; index.json written last is the commit point.
+//
+// FLOW DIRECTION: per Apple, the request determines vectors for
+// each pixel in the TARGETED image that transform it into the
+// handler image — so flow A->B is targeted=A, handler=B, vectors
+// at A positions pointing toward B (warp: mask_t(x) =
+// mask_A(x - f * flow(x))). If device testing shows warps
+// trailing the wrong way, flip `flowSign` — the single place the
+// convention lives.
+
+private func personMaskAvTry(_ block: @escaping () -> Void) -> NSException? {
+  MvmtExceptionGuard.catching(block)
+}
+
+/// FNV-1a 64-bit hash, hex — the cache-key hash. Stable across
+/// launches. (Salvaged from the deleted Extra Styles engine,
+/// 2026-12-24 Phase B; algorithm unchanged so existing mask
+/// cache keys still hit.)
+private func personMaskFnv1aHex(_ input: String) -> String {
+  var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+  for byte in input.utf8 {
+    hash ^= UInt64(byte)
+    hash = hash &* 0x0000_0100_0000_01b3
+  }
+  return String(format: "%016llx", hash)
+}
+
+/// Encode a JSON-safe value into a string. Returns "{}" on failure.
+/// (Salvaged with personMaskFnv1aHex; behaviour unchanged.)
+private func personMaskJSONString(_ value: Any) -> String {
+  guard JSONSerialization.isValidJSONObject(value),
+    let data = try? JSONSerialization.data(withJSONObject: value),
+    let text = String(data: data, encoding: .utf8)
+  else { return "{}" }
+  return text
+}
+
+/// One-at-a-time gate: Vision + flow are GPU/ANE-heavy, parallel
+/// takes are thermal contention. Queued jobs are cancellable.
+private final class PersonMaskGate {
+  private let lock = NSLock()
+  private var busy = false
+  private var waiters: [(UUID, CheckedContinuation<Bool, Never>)] = []
+
+  func acquire(id: UUID) async -> Bool {
+    await withCheckedContinuation { continuation in
+      lock.lock()
+      if !busy {
+        busy = true
+        lock.unlock()
+        continuation.resume(returning: true)
+      } else {
+        waiters.append((id, continuation))
+        lock.unlock()
+      }
+    }
+  }
+
+  func cancel(id: UUID) {
+    lock.lock()
+    let index = waiters.firstIndex { $0.0 == id }
+    var continuation: CheckedContinuation<Bool, Never>?
+    if let index {
+      continuation = waiters.remove(at: index).1
+    }
+    lock.unlock()
+    continuation?.resume(returning: false)
+  }
+
+  func release() {
+    lock.lock()
+    if waiters.isEmpty {
+      busy = false
+      lock.unlock()
+    } else {
+      let next = waiters.removeFirst().1
+      lock.unlock()
+      next.resume(returning: true)
+    }
+  }
+}
+
+enum PersonMaskEngine {
+  /// Bump when the recipe changes shape; old caches miss + prune.
+  /// v4: temporal-consistency pass (warped cut detection,
+  /// flow-validity + confidence weighting, dropout runs,
+  /// cut-frame snap, sample-phase correction, HEVC bitrate).
+  /// v5: AI-isolation ladder ("auto" instance-union/accurate,
+  /// pinned revisions, authoritative-empty handling).
+  static let recipeVersion = 5
+  /// Mirrors PERSON_MASK_RECIPE in src/lib/matteCache.ts — the JS
+  /// recipe is the single source; tests/matte-cache.test.cjs
+  /// fails on drift. Bump recipeVersion for baked-shape changes
+  /// with no constant to fold into the key.
+  /// Default segmentation sample rate / Vision tier. The ONLY
+  /// native literals: bridge records and fallbacks read these.
+  static let defaultFps = 15.0
+  /// "auto" = HQ ladder (instance union iOS 17+, semantic
+  /// .accurate below; segmentFrame). Mirrors matteCache.ts.
+  static let defaultQuality = "auto"
+  /// Baked stabilization/encode constants — folded into
+  /// Recipe.keyPart, so editing one auto-invalidates every
+  /// cached matte instead of silently serving the old recipe.
+  static let emaAlphaStill = 0.35
+  static let emaAlphaFast = 0.85
+  static let emaAlphaNoFlow = 0.75
+  static let emaAlphaDisagree = 0.95
+  /// HEVC mask-video bitrate: clamp(w*h*bakedFps*factor, min, max).
+  static let bitrateFactor = 0.11
+  static let bitrateMin = 600_000
+  static let bitrateMax = 4_000_000
+  /// Stored mask short edge (540×960 for a 9:16 take).
+  static let maskShortEdge = 540
+  /// Stored mask long edge floor / cap.
+  static let maskLongEdge = 960
+  static let maskLongEdgeCap = 1280
+  /// Temporal thresholds — mirrored in src/lib/maskTemporal.ts
+  /// (MASK_TEMPORAL), unit-tested there; keep in sync.
+  /// Warped mean-abs-diff (0..255) that alone means scene cut.
+  static let cutDiffThreshold = 28.0
+  static let cutDiffWithAreaJump = 14.0
+  static let cutAreaJumpRatio = 0.375
+  static let cutDiffWithFlowInconsistency = 12.0
+  static let cutFbErrorPx = 6.0
+  static let dropoutAreaRatio = 0.5
+  static let dropoutFloorArea = 0.01
+  static let dropoutRepairReach = 4
+  /// Cache ceiling; oldest takes evict past this.
+  static let cacheCeilingBytes = 600_000_000
+  /// Flip to -1 if device testing shows flow warps going the
+  /// wrong way (see header).
+  static let flowSign: Float = 1
+  /// Vertical flow sign, separate in case Vision's dy convention
+  /// (y-up vs pixel-row y-down) disagrees with mask rows on
+  /// device — check with a vertical-motion warp test.
+  static let flowSignY: Float = 1
+
+  struct Recipe {
+    var fps: Double
+    var quality: String
+    /// Stored mask short edge: 540 standard, 1080 Max hi-res
+    /// (docs/HQ-EXPORT.md). Long edge/cap derive from it so the
+    /// standard recipe's key string is byte-identical to before
+    /// (540|960|1280) and existing caches stay valid.
+    var maskShortEdge: Int = PersonMaskEngine.maskShortEdge
+    var maskLongEdge: Int { maskShortEdge * 16 / 9 }
+    var maskLongEdgeCap: Int { max(PersonMaskEngine.maskLongEdgeCap, maskLongEdge) }
+    /// Encode ceiling scales with stored area: the 4 Mbps cap
+    /// that suits 540x960@30 would starve 1080x1920@60.
+    var bitrateMax: Int {
+      let ratio = Double(maskShortEdge) / Double(PersonMaskEngine.maskShortEdge)
+      return Int(Double(PersonMaskEngine.bitrateMax) * ratio * ratio)
+    }
+    /// Baked mask rate: sample frames + flow-warped midpoints.
+    var bakedFps: Double { min(60, fps * 2) }
+    /// Every baked-in constant, folded in: segmentation tier/rate,
+    /// stored size, temporal thresholds, EMA alphas, flow signs,
+    /// encode bitrate. Changing any of them changes the directory
+    /// name, so a stale matte can never be served. Composite-time
+    /// edge refinement (MaskEdgeRefiner) is NOT baked and
+    /// deliberately absent — it re-runs per frame.
+    var keyPart: String {
+      let e = PersonMaskEngine.self
+      return "\(fps)|\(quality)|\(e.recipeVersion)"
+        + "|\(maskShortEdge)|\(maskLongEdge)|\(maskLongEdgeCap)"
+        + "|\(e.cutDiffThreshold)|\(e.cutDiffWithAreaJump)"
+        + "|\(e.cutAreaJumpRatio)|\(e.cutDiffWithFlowInconsistency)"
+        + "|\(e.cutFbErrorPx)|\(e.dropoutAreaRatio)"
+        + "|\(e.dropoutFloorArea)|\(e.dropoutRepairReach)"
+        + "|\(e.emaAlphaStill)|\(e.emaAlphaFast)|\(e.emaAlphaNoFlow)"
+        + "|\(e.emaAlphaDisagree)"
+        + "|\(e.flowSign)|\(e.flowSignY)"
+        + "|\(e.bitrateFactor)|\(e.bitrateMin)|\(bitrateMax)"
+    }
+  }
+
+  static func recipe(
+    fps: Double, quality: String,
+    maskShortEdge: Double = Double(PersonMaskEngine.maskShortEdge)
+  ) -> Recipe {
+    let clampedFps = fps.isFinite ? min(30, max(5, fps)) : defaultFps
+    // "auto" is the default HQ ladder (instance union on
+    // iOS 17+, semantic .accurate below it — segmentFrame);
+    // explicit tiers pin semantic Vision (hq/live escape
+    // hatches, src/lib/maskEdge.ts resolvePersonMaskQuality).
+    // Unknown strings resolve to the ladder, never silently to
+    // a lower tier than the caller asked for.
+    let clampedQuality = ["auto", "accurate", "balanced", "fast"].contains(quality)
+      ? quality : "auto"
+    let clampedShortEdge = maskShortEdge.isFinite
+      ? min(1440, max(360, Int(maskShortEdge.rounded()) / 2 * 2))
+      : PersonMaskEngine.maskShortEdge
+    return Recipe(
+      fps: clampedFps, quality: clampedQuality, maskShortEdge: clampedShortEdge)
+  }
+
+  /// Take-local source time for a composition time inside one
+  /// segment — the same expression that picks the video frame.
+  static func sourceTime(
+    segmentSourceStart: Double,
+    compositionTime: Double,
+    segmentCompStart: Double,
+    speed: Double
+  ) -> Double {
+    segmentSourceStart + (compositionTime - segmentCompStart) * speed
+  }
+
+  // -- Cache locations --
+
+  private static func sanitizedTakeId(_ takeId: String) -> String {
+    let cleaned = takeId.unicodeScalars.map { scalar -> Character in
+      CharacterSet.alphanumerics.contains(scalar) || scalar == "-" || scalar == "_"
+        ? Character(scalar) : "_"
+    }
+    return String(cleaned.prefix(64))
+  }
+
+  private static func cacheKey(for url: URL, takeId: String, recipe: Recipe) -> String? {
+    guard
+      let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+      let size = attributes[.size] as? NSNumber,
+      let mtime = attributes[.modificationDate] as? Date
+    else { return nil }
+    // take id + source identity: a replaced file (size/mtime
+    // change) or a different take invalidates by construction.
+    return "\(takeId)|\(url.path)|\(size.int64Value)|\(mtime.timeIntervalSince1970)|\(recipe.keyPart)"
+  }
+
+  private static func directoryName(key: String, takeId: String) -> String {
+    let hash = personMaskFnv1aHex(key)
+    let clean = sanitizedTakeId(takeId)
+    return clean.isEmpty ? hash : "\(clean)--\(hash)"
+  }
+
+  private static func cacheRoot() -> URL? {
+    guard
+      let support = try? FileManager.default.url(
+        for: .applicationSupportDirectory,
+        in: .userDomainMask,
+        appropriateFor: nil,
+        create: true
+      )
+    else { return nil }
+    var root = support.appendingPathComponent("MVMTStudio/person-masks", isDirectory: true)
+    try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    // Regenerable data: keep masks out of iCloud backup.
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try? root.setResourceValues(values)
+    return root
+  }
+
+  private static func cacheDirectory(key: String, takeId: String, create: Bool) -> URL? {
+    guard let root = cacheRoot() else { return nil }
+    let directory = root.appendingPathComponent(
+      directoryName(key: key, takeId: takeId), isDirectory: true)
+    if create {
+      try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+    return directory
+  }
+
+  /// Manifest + mask-file consistency (mirror:
+  /// isValidMatteIndex in src/lib/matteCache.ts). A truncated or
+  /// half-written cache must read as missing so prepare
+  /// recomputes — never as ready-forever with undecodable frames.
+  private static func readIndex(directory: URL) -> [String: Any]? {
+    let maskURL = directory.appendingPathComponent("mask.mov")
+    guard
+      let data = try? Data(contentsOf: directory.appendingPathComponent("index.json")),
+      let value = try? JSONSerialization.jsonObject(with: data),
+      let dict = value as? [String: Any],
+      (dict["version"] as? NSNumber)?.intValue == recipeVersion,
+      ((dict["width"] as? NSNumber)?.intValue ?? 0) > 0,
+      ((dict["height"] as? NSNumber)?.intValue ?? 0) > 0,
+      ((dict["sampleCount"] as? NSNumber)?.intValue ?? 0) > 0,
+      let bakedFps = (dict["bakedFps"] as? NSNumber)?.doubleValue, bakedFps > 0,
+      let duration = (dict["durationSeconds"] as? NSNumber)?.doubleValue, duration > 0,
+      let frameCount = (dict["frameCount"] as? NSNumber)?.intValue, frameCount > 0,
+      // Baked frames span the take (tail pad / missing final
+      // midpoint allow one second of slack).
+      abs(Double(frameCount) - duration * bakedFps) <= bakedFps,
+      let maskBytes = (try? FileManager.default.attributesOfItem(
+        atPath: maskURL.path))?[.size] as? NSNumber,
+      maskBytes.int64Value >= 1024
+    else { return nil }
+    return dict
+  }
+
+  /// LRU stamp: index.json mtime is the last-used clock prune
+  /// reads. Stamped on prepare-cache-hit, status-ready, pin and
+  /// provider creation/refresh — a matte in active use must not
+  /// look like the oldest entry.
+  private static func stampUsed(directory: URL) {
+    try? FileManager.default.setAttributes(
+      [.modificationDate: Date()],
+      ofItemAtPath: directory.appendingPathComponent("index.json").path)
+  }
+
+  // -- In-flight registry (progress + cancellation) --
+
+  private final class JobBox {
+    let id = UUID()
+    let takeId: String
+    let directoryName: String
+    private let lock = NSLock()
+    private var cancelled = false
+    private var progressValue = 0.0
+    private var stageValue = "queued"
+    init(takeId: String, directoryName: String) {
+      self.takeId = takeId
+      self.directoryName = directoryName
+    }
+    func cancel() {
+      lock.lock()
+      cancelled = true
+      lock.unlock()
+    }
+    var isCancelled: Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      return cancelled
+    }
+    func setProgress(_ value: Double, stage: String) {
+      lock.lock()
+      progressValue = value
+      stageValue = stage
+      lock.unlock()
+    }
+    var progress: Double {
+      lock.lock()
+      defer { lock.unlock() }
+      return progressValue
+    }
+    var stage: String {
+      lock.lock()
+      defer { lock.unlock() }
+      return stageValue
+    }
+  }
+
+  private static let jobsLock = NSLock()
+  private static var jobs: [String: JobBox] = [:]
+  private static let gate = PersonMaskGate()
+
+  private static func job(for key: String) -> JobBox? {
+    jobsLock.lock()
+    defer { jobsLock.unlock() }
+    return jobs[key]
+  }
+
+  private static func inFlightDirectoryNames() -> Set<String> {
+    jobsLock.lock()
+    defer { jobsLock.unlock() }
+    return Set(jobs.values.map { $0.directoryName })
+  }
+
+  /// Cancel an in-flight preparation for a take (no-op otherwise).
+  static func cancel(takeUri: String, takeId: String = "", fps: Double, quality: String, maskShortEdge: Double = Double(PersonMaskEngine.maskShortEdge)) {
+    let url = PersonMaskEngineSupport.resolveURL(takeUri)
+    guard let key = cacheKey(for: url, takeId: takeId, recipe: recipe(fps: fps, quality: quality, maskShortEdge: maskShortEdge)),
+      let box = job(for: key)
+    else { return }
+    box.cancel()
+    gate.cancel(id: box.id)
+  }
+
+  /// Cancel every queued/running preparation for a take id.
+  static func cancel(takeId: String) {
+    guard !takeId.isEmpty else { return }
+    jobsLock.lock()
+    let boxes = jobs.values.filter { $0.takeId == takeId }
+    jobsLock.unlock()
+    for box in boxes {
+      box.cancel()
+      gate.cancel(id: box.id)
+    }
+  }
+
+  // -- Export pin/lease (matte-cache audit P1) --
+  //
+  // A render pins every matte it gated on; prune/invalidate skip
+  // pinned directories, so a concurrent precompute sweep cannot
+  // delete a matte between the export gate and the last frame
+  // (the provider would decode nil and the frame would silently
+  // fall back to live/unmasked). Refcounted by directory name;
+  // unpin re-runs prune so a deferred eviction still happens.
+  private static let pinsLock = NSLock()
+  private static var pinnedDirectories: [String: Int] = [:]
+
+  private static func pinnedDirectoryNames() -> Set<String> {
+    pinsLock.lock()
+    defer { pinsLock.unlock() }
+    return Set(pinnedDirectories.keys)
+  }
+
+  /// Pin a take's complete cache. False when no valid cache
+  /// exists to pin (evicted/corrupt since the gate checked).
+  static func pin(takeUri: String, takeId: String, fps: Double, quality: String, maskShortEdge: Double = Double(PersonMaskEngine.maskShortEdge)) -> Bool {
+    let recipe = recipe(fps: fps, quality: quality, maskShortEdge: maskShortEdge)
+    let url = PersonMaskEngineSupport.resolveURL(takeUri)
+    guard let key = cacheKey(for: url, takeId: takeId, recipe: recipe),
+      let directory = cacheDirectory(key: key, takeId: takeId, create: false),
+      readIndex(directory: directory) != nil
+    else { return false }
+    pinsLock.lock()
+    pinnedDirectories[directory.lastPathComponent, default: 0] += 1
+    pinsLock.unlock()
+    stampUsed(directory: directory)
+    return true
+  }
+
+  static func unpin(takeUri: String, takeId: String, fps: Double, quality: String, maskShortEdge: Double = Double(PersonMaskEngine.maskShortEdge)) {
+    let recipe = recipe(fps: fps, quality: quality, maskShortEdge: maskShortEdge)
+    let url = PersonMaskEngineSupport.resolveURL(takeUri)
+    guard let key = cacheKey(for: url, takeId: takeId, recipe: recipe),
+      let directory = cacheDirectory(key: key, takeId: takeId, create: false)
+    else { return }
+    pinsLock.lock()
+    let name = directory.lastPathComponent
+    if let count = pinnedDirectories[name] {
+      if count <= 1 { pinnedDirectories.removeValue(forKey: name) }
+      else { pinnedDirectories[name] = count - 1 }
+    }
+    pinsLock.unlock()
+    // Deferred eviction: whatever prune skipped while pinned
+    // gets its chance now (still skips in-flight/provider dirs).
+    pruneCache()
+  }
+
+  /// Delete every cached mask sequence for a take id (take/project
+  /// deletion). Pinned directories survive until unpin+prune.
+  /// Returns directories removed.
+  @discardableResult
+  static func invalidate(takeId: String) -> Int {
+    cancel(takeId: takeId)
+    let clean = sanitizedTakeId(takeId)
+    guard !clean.isEmpty, let root = cacheRoot(),
+      let entries = try? FileManager.default.contentsOfDirectory(
+        at: root, includingPropertiesForKeys: nil)
+    else { return 0 }
+    let pinned = pinnedDirectoryNames()
+    var removed = 0
+    for entry in entries {
+      // "<takeId>--<16-hex hash>" exactly: a bare prefix match
+      // let take "x" delete take "x--y"'s cache too.
+      let name = entry.lastPathComponent
+      guard name.hasPrefix(clean + "--") else { continue }
+      let suffix = name.dropFirst(clean.count + 2)
+      guard suffix.count == 16, suffix.allSatisfy({ $0.isHexDigit }) else { continue }
+      if pinned.contains(name) { continue }
+      if (try? FileManager.default.removeItem(at: entry)) != nil { removed += 1 }
+    }
+    if removed > 0 { invalidateProviders(takeId: takeId) }
+    return removed
+  }
+
+  /// Status JSON: {"status":"ready"|"preparing"|"missing", ...}.
+  static func statusJSON(takeUri: String, takeId: String = "", fps: Double, quality: String, maskShortEdge: Double = Double(PersonMaskEngine.maskShortEdge)) -> String {
+    let recipe = recipe(fps: fps, quality: quality, maskShortEdge: maskShortEdge)
+    let url = PersonMaskEngineSupport.resolveURL(takeUri)
+    guard let key = cacheKey(for: url, takeId: takeId, recipe: recipe),
+      let directory = cacheDirectory(key: key, takeId: takeId, create: false)
+    else {
+      return personMaskJSONString(["status": "missing"])
+    }
+    if let index = readIndex(directory: directory) {
+      stampUsed(directory: directory)
+      let videoURL = directory.appendingPathComponent("mask.mov")
+      let bytes = (try? FileManager.default.attributesOfItem(atPath: videoURL.path))?[.size] as? NSNumber
+      return personMaskJSONString([
+        "status": "ready",
+        "sampleCount": (index["sampleCount"] as? NSNumber)?.intValue ?? 0,
+        "frameCount": (index["frameCount"] as? NSNumber)?.intValue ?? 0,
+        "fps": recipe.fps,
+        "bakedFps": (index["bakedFps"] as? NSNumber)?.doubleValue ?? recipe.bakedFps,
+        "quality": recipe.quality,
+        "maskShortEdge": recipe.maskShortEdge,
+        "segmentationSources": index["segmentationSources"] as? [String: Any] ?? [:],
+        "width": (index["width"] as? NSNumber)?.intValue ?? 0,
+        "height": (index["height"] as? NSNumber)?.intValue ?? 0,
+        "durationSeconds": (index["durationSeconds"] as? NSNumber)?.doubleValue ?? 0,
+        "cacheBytes": bytes?.int64Value ?? 0,
+        "maskVideoUri": videoURL.absoluteString,
+        "cached": true,
+      ])
+    }
+    if let box = job(for: key) {
+      return personMaskJSONString([
+        "status": "preparing", "progress": box.progress, "stage": box.stage,
+      ])
+    }
+    return personMaskJSONString(["status": "missing"])
+  }
+
+  // -- Preparation --
+
+  /// Precompute (or return the cached) masks for a take. Resolves
+  /// to the status JSON on success, nil on failure/cancellation/
+  /// deferral — preparation never throws into the bridge. Cache
+  /// hit is instant; duplicate calls wait on the in-flight job;
+  /// different takes queue one at a time behind the gate.
+  /// Progress stages: queued | segmenting | paused-thermal |
+  /// stabilizing | baking | cached | done | cancelled | failed |
+  /// deferred-low-power.
+  static func prepare(
+    takeUri: String,
+    takeId: String = "",
+    fps: Double,
+    quality: String,
+    maskShortEdge: Double = Double(PersonMaskEngine.maskShortEdge),
+    deferInLowPower: Bool = false,
+    progress: @escaping (Double, String) -> Void
+  ) async -> String? {
+    guard #available(iOS 15.0, *) else { return nil }
+    let recipe = recipe(fps: fps, quality: quality, maskShortEdge: maskShortEdge)
+    let url = PersonMaskEngineSupport.resolveURL(takeUri)
+    guard let key = cacheKey(for: url, takeId: takeId, recipe: recipe),
+      let directory = cacheDirectory(key: key, takeId: takeId, create: true)
+    else {
+      progress(0, "failed")
+      return nil
+    }
+    if let index = readIndex(directory: directory) {
+      // Verify the mask video itself, not just the manifest: a
+      // truncated/corrupt mask.mov (crash, disk pressure, partial
+      // restore) otherwise reports ready forever while every
+      // frame decode fails into the live/unmasked fallback.
+      // Duration mismatch -> delete + recompute below.
+      let manifestDuration =
+        (index["durationSeconds"] as? NSNumber)?.doubleValue ?? 0
+      let maskAsset = AVURLAsset(
+        url: directory.appendingPathComponent("mask.mov"))
+      let maskDuration = (try? await maskAsset.load(.duration))?.seconds ?? 0
+      if maskDuration.isFinite, maskDuration > 0,
+        abs(maskDuration - manifestDuration) <= 1.0
+      {
+        stampUsed(directory: directory)
+        progress(1, "cached")
+        return statusJSON(
+          takeUri: takeUri, takeId: takeId, fps: fps, quality: quality,
+          maskShortEdge: maskShortEdge)
+      }
+      try? FileManager.default.removeItem(
+        at: directory.appendingPathComponent("mask.mov"))
+      try? FileManager.default.removeItem(
+        at: directory.appendingPathComponent("index.json"))
+      invalidateProviders(takeId: takeId)
+    }
+    if deferInLowPower && ProcessInfo.processInfo.isLowPowerModeEnabled {
+      progress(0, "deferred-low-power")
+      return nil
+    }
+    // Claim the job, or wait on the existing one (then re-check
+    // the cache; a cancelled job lets us claim our own).
+    var box: JobBox?
+    while box == nil {
+      jobsLock.lock()
+      if let existing = jobs[key] {
+        jobsLock.unlock()
+        progress(existing.progress, existing.stage)
+        while job(for: key) != nil {
+          progress(existing.progress, existing.stage)
+          try? await Task.sleep(nanoseconds: 250_000_000)
+          if Task.isCancelled { return nil }
+        }
+        if readIndex(directory: directory) != nil {
+          progress(1, "cached")
+          return statusJSON(
+            takeUri: takeUri, takeId: takeId, fps: fps, quality: quality,
+            maskShortEdge: maskShortEdge)
+        }
+        continue
+      }
+      let created = JobBox(takeId: takeId, directoryName: directory.lastPathComponent)
+      jobs[key] = created
+      jobsLock.unlock()
+      box = created
+    }
+    guard let box else { return nil }
+    defer {
+      jobsLock.lock()
+      if jobs[key] === box { jobs.removeValue(forKey: key) }
+      jobsLock.unlock()
+    }
+    progress(0, "queued")
+    let acquired = await gate.acquire(id: box.id)
+    guard acquired, !box.isCancelled, !Task.isCancelled else {
+      if acquired { gate.release() }
+      progress(0, "cancelled")
+      return nil
+    }
+    sweepCache(excluding: directory)
+    let ok = await compute(
+      url: url, takeId: takeId, directory: directory, recipe: recipe, box: box
+    ) { value, stage in
+      box.setProgress(value, stage: stage)
+      progress(value, stage)
+    }
+    gate.release()
+    guard ok else {
+      progress(box.progress, box.isCancelled ? "cancelled" : "failed")
+      return nil
+    }
+    progress(1, "done")
+    return statusJSON(
+      takeUri: takeUri, takeId: takeId, fps: fps, quality: quality,
+      maskShortEdge: maskShortEdge)
+  }
+
+  // -- Compute pipeline --
+
+  private static func compute(
+    url: URL,
+    takeId: String,
+    directory: URL,
+    recipe: Recipe,
+    box: JobBox,
+    progress: (Double, String) -> Void
+  ) async -> Bool {
+    let asset = AVURLAsset(url: url)
+    guard
+      let duration = try? await asset.load(.duration),
+      duration.seconds.isFinite, duration.seconds > 0,
+      let track = (try? await asset.loadTracks(withMediaType: .video))?.first,
+      let naturalSize = try? await track.load(.naturalSize),
+      naturalSize.width > 0, naturalSize.height > 0
+    else { return false }
+    let durationSeconds = duration.seconds
+    // Stored mask size in raw-source coordinates: short edge 540,
+    // long edge >= 960 (cap 1280), aspect preserved, even dims
+    // (HEVC-friendly).
+    let naturalW = Double(naturalSize.width)
+    let naturalH = Double(naturalSize.height)
+    var scale = max(
+      Double(recipe.maskShortEdge) / min(naturalW, naturalH),
+      Double(recipe.maskLongEdge) / max(naturalW, naturalH))
+    if max(naturalW, naturalH) * scale > Double(recipe.maskLongEdgeCap) {
+      scale = Double(recipe.maskLongEdgeCap) / max(naturalW, naturalH)
+    }
+    func even(_ value: Double) -> Int { max(2, Int((value / 2).rounded()) * 2) }
+    let width = even(naturalW * scale)
+    let height = even(naturalH * scale)
+    let flowWidth = max(2, width / 2)
+    let flowHeight = max(2, height / 2)
+
+    var reader: AVAssetReader?
+    var output: AVAssetReaderTrackOutput?
+    var setupError: Error?
+    let setupException = personMaskAvTry {
+      do {
+        let createdReader = try AVAssetReader(asset: asset)
+        let createdOutput = AVAssetReaderTrackOutput(
+          track: track,
+          outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+          ]
+        )
+        createdOutput.alwaysCopiesSampleData = false
+        guard createdReader.canAdd(createdOutput) else {
+          throw NSError(domain: "MVMTPersonMask", code: 1, userInfo: nil)
+        }
+        createdReader.add(createdOutput)
+        reader = createdReader
+        output = createdOutput
+      } catch {
+        setupError = error
+      }
+    }
+    guard setupException == nil, setupError == nil, let reader, let output else { return false }
+    var started = false
+    let startException = personMaskAvTry { started = reader.startReading() }
+    guard startException == nil, started else { return false }
+    defer { reader.cancelReading() }
+
+    // Temp work files inside the cache dir; index.json last.
+    let rawBlobURL = directory.appendingPathComponent("raw.blob.tmp")
+    let fwdBlobURL = directory.appendingPathComponent("fwd.blob.tmp")
+    let bwdBlobURL = directory.appendingPathComponent("bwd.blob.tmp")
+    let fwdFlowURL = directory.appendingPathComponent("fwd.flow.tmp")
+    let bwdFlowURL = directory.appendingPathComponent("bwd.flow.tmp")
+    let maskTmpURL = directory.appendingPathComponent("mask.mov.tmp")
+    let maskFinalURL = directory.appendingPathComponent("mask.mov")
+    let indexTmpURL = directory.appendingPathComponent("index.json.tmp")
+    let indexFinalURL = directory.appendingPathComponent("index.json")
+    let tempURLs = [rawBlobURL, fwdBlobURL, bwdBlobURL, fwdFlowURL, bwdFlowURL, maskTmpURL, indexTmpURL]
+    func cleanupTemps() {
+      for temp in tempURLs { try? FileManager.default.removeItem(at: temp) }
+    }
+    cleanupTemps()
+    guard
+      let rawWriter = MaskBlobWriter(url: rawBlobURL),
+      let fwdFlowWriter = MaskFlowWriter(url: fwdFlowURL),
+      let bwdFlowWriter = MaskFlowWriter(url: bwdFlowURL)
+    else { return false }
+
+    // Semantic request, reused across samples (stateful: the
+    // fast tier temporally smooths only when the same request
+    // object sees the sequence). In "auto" this is the
+    // verification/fallback tier, so it runs .accurate — it
+    // only executes on empty, crowded (4-instance cap), or
+    // instance-failed frames, plus every frame pre-iOS 17.
+    let request = VNGeneratePersonSegmentationRequest()
+    // Pin revision 1 (only revision that exists): a future SDK
+    // default must not silently change mattes under a cache key.
+    request.revision = VNGeneratePersonSegmentationRequestRevision1
+    switch recipe.quality {
+    case "fast": request.qualityLevel = .fast
+    case "balanced": request.qualityLevel = .balanced
+    default: request.qualityLevel = .accurate
+    }
+    request.outputPixelFormat = kCVPixelFormatType_OneComponent8
+    /// Per-source sample counts for the index (which rung of
+    /// the ladder actually produced this take's mattes).
+    var segmentationSources: [String: Int] = [:]
+    let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    let zeroMask = [UInt8](repeating: 0, count: width * height)
+    let zeroFlow = [Int8](repeating: 0, count: flowWidth * flowHeight * 2)
+    let targetSamples = max(1, Int((durationSeconds * recipe.fps).rounded()))
+
+    // Pass 1: segment + flow on a uniform sample grid (sample i
+    // at take-local time i/fps; baked frame k at k/bakedFps).
+    var areas: [Double] = []
+    /// Per-sample: segmentation failed and the previous mask was
+    /// held (fabricated area — dropout repair must replace it).
+    var heldFlags: [Bool] = []
+    /// Per-interval (sample i -> i+1) flow validity + mean
+    /// forward-backward error. A failed flow used to be stored
+    /// as zeros, indistinguishable from a static shot, so the
+    /// EMA ghosted at still-alpha and midpoints alpha-blended.
+    var fwdFlowValid: [Bool] = []
+    var bwdFlowValid: [Bool] = []
+    var intervalFbError: [Double] = []
+    /// Measured sample-phase offset (actual pts - nominal grid),
+    /// averaged over single-slot emits; provider subtracts it.
+    var phaseSum = 0.0
+    var phaseCount = 0
+    var sampleCount = 0
+    var previousRaw: [UInt8]?
+    var previousFlowBuffer: CVPixelBuffer?
+    var lastProgressAt = Date.distantPast
+    func report(_ value: Double, _ stage: String, force: Bool = false) {
+      let now = Date()
+      if force || now.timeIntervalSince(lastProgressAt) >= 0.25 {
+        lastProgressAt = now
+        progress(min(1, max(0, value)), stage)
+      }
+    }
+    report(0, "segmenting", force: true)
+
+    while let sampleBuffer = output.copyNextSampleBuffer() {
+      if box.isCancelled || Task.isCancelled {
+        cleanupTemps()
+        return false
+      }
+      // Thermal pause: precompute is the most expensive thing the
+      // app does; cool down rather than cook the phone.
+      if ProcessInfo.processInfo.thermalState == .serious
+        || ProcessInfo.processInfo.thermalState == .critical
+      {
+        report(Double(sampleCount) / Double(max(1, targetSamples)) * 0.55,
+               "paused-thermal", force: true)
+        while ProcessInfo.processInfo.thermalState == .serious
+          || ProcessInfo.processInfo.thermalState == .critical
+        {
+          if box.isCancelled || Task.isCancelled {
+            cleanupTemps()
+            return false
+          }
+          try? await Task.sleep(nanoseconds: 2_000_000_000)
+        }
+        report(Double(sampleCount) / Double(max(1, targetSamples)) * 0.55,
+               "segmenting", force: true)
+      }
+      let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
+      guard pts.isFinite else { continue }
+      let nextTarget = Double(sampleCount) / recipe.fps
+      if pts < nextTarget - 0.001 { continue }
+      guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { continue }
+      // Slots due at or before this frame (usually 1; >1 after a
+      // decode gap — duplicates with zero flow, never a time shift).
+      var due = 0
+      while Double(sampleCount + due) / recipe.fps <= pts + 0.001 { due += 1 }
+      due = max(1, due)
+      // Per-sample autoreleasepool (memory audit): Vision/CI
+      // temporaries from one sample must not accumulate across a
+      // long take's decode loop — the async task's pool drains
+      // far too rarely. Results are value bytes, safe to escape.
+      let segmented = autoreleasepool {
+        segmentFrame(
+          pixelBuffer: pixelBuffer, request: request, quality: recipe.quality,
+          ciContext: ciContext, width: width, height: height)
+      }
+      if let segmented {
+        segmentationSources[segmented.source, default: 0] += 1
+      }
+      let raw = segmented?.bytes ?? previousRaw ?? zeroMask
+      let rawHeld = segmented == nil
+      let flowBuffer = downscaleBuffer(
+        pixelBuffer, width: flowWidth, height: flowHeight, ciContext: ciContext)
+      var forwardFlow = zeroFlow
+      var backwardFlow = zeroFlow
+      var forwardValid = false
+      var backwardValid = false
+      if sampleCount > 0, let previousFlowBuffer, let flowBuffer {
+        if let flow = autoreleasepool({ computeFlow(
+          from: previousFlowBuffer, to: flowBuffer,
+          flowWidth: flowWidth, flowHeight: flowHeight,
+          displacementScaleX: Double(width) / Double(flowWidth),
+          displacementScaleY: Double(height) / Double(flowHeight)) })
+        {
+          forwardFlow = flow
+          forwardValid = true
+        }
+        if let flow = autoreleasepool({ computeFlow(
+          from: flowBuffer, to: previousFlowBuffer,
+          flowWidth: flowWidth, flowHeight: flowHeight,
+          displacementScaleX: Double(width) / Double(flowWidth),
+          displacementScaleY: Double(height) / Double(flowHeight)) })
+        {
+          backwardFlow = flow
+          backwardValid = true
+        }
+      }
+      let fbError = forwardValid && backwardValid
+        ? meanFbError(
+          forward: forwardFlow, backward: backwardFlow,
+          flowWidth: flowWidth, flowHeight: flowHeight,
+          width: width, height: height)
+        : 0
+      if due == 1 {
+        // Phase of this sample vs its nominal grid time, capped
+        // so one decode gap cannot drag the correction.
+        let cap = 1.0 / recipe.fps
+        phaseSum += min(cap, max(-cap, pts - Double(sampleCount) / recipe.fps))
+        phaseCount += 1
+      }
+      let area = maskArea(raw)
+      for slot in 0..<due {
+        if sampleCount > 0 {
+          let fwd = slot == 0 ? forwardFlow : zeroFlow
+          let bwd = slot == 0 ? backwardFlow : zeroFlow
+          guard fwdFlowWriter.append(fwd), bwdFlowWriter.append(bwd) else {
+            cleanupTemps()
+            return false
+          }
+          // Duplicate slots after a decode gap carry no measured
+          // motion: invalid flow, not "static".
+          fwdFlowValid.append(slot == 0 && forwardValid)
+          bwdFlowValid.append(slot == 0 && backwardValid)
+          intervalFbError.append(slot == 0 ? fbError : 0)
+        }
+        guard rawWriter.append(raw) != nil else {
+          cleanupTemps()
+          return false
+        }
+        areas.append(area)
+        heldFlags.append(rawHeld)
+        sampleCount += 1
+      }
+      previousRaw = raw
+      previousFlowBuffer = flowBuffer
+      report(Double(sampleCount) / Double(max(1, targetSamples)) * 0.55, "segmenting")
+      if sampleCount >= targetSamples && pts >= durationSeconds - 1.0 / recipe.fps {
+        break
+      }
+    }
+    // Pad a short tail (rounding/EOF) by holding the last mask;
+    // a take that decoded less than half is a failure, not a
+    // cache entry.
+    guard sampleCount >= max(1, targetSamples / 2), let lastRaw = previousRaw else {
+      cleanupTemps()
+      return false
+    }
+    while sampleCount < targetSamples {
+      guard fwdFlowWriter.append(zeroFlow), bwdFlowWriter.append(zeroFlow),
+        rawWriter.append(lastRaw) != nil
+      else {
+        cleanupTemps()
+        return false
+      }
+      areas.append(areas.last ?? 0)
+      heldFlags.append(true)
+      fwdFlowValid.append(false)
+      bwdFlowValid.append(false)
+      intervalFbError.append(0)
+      sampleCount += 1
+    }
+    rawWriter.close()
+    fwdFlowWriter.close()
+    bwdFlowWriter.close()
+    guard
+      let rawReader = MaskBlobReader(
+        url: rawBlobURL, offsets: rawWriter.offsets, lengths: rawWriter.lengths),
+      let fwdFlowReader = MaskFlowReader(
+        url: fwdFlowURL, recordBytes: flowWidth * flowHeight * 2),
+      let bwdFlowReader = MaskFlowReader(
+        url: bwdFlowURL, recordBytes: flowWidth * flowHeight * 2)
+    else {
+      cleanupTemps()
+      return false
+    }
+
+    let dropouts = classifyDropouts(areas: areas, held: heldFlags)
+    let samplePhaseSeconds: Double = {
+      guard phaseCount > 0 else { return 0 }
+      let cap = 0.5 / recipe.fps
+      return min(cap, max(-cap, phaseSum / Double(phaseCount)))
+    }()
+    /// Intervals (i -> i+1) where either EMA direction reset:
+    /// pass 3 bakes the post-cut side and the provider snaps.
+    var cutIntervals = [Bool](repeating: false, count: max(0, sampleCount - 1))
+
+    // Pass 2: stabilize. Forward + backward motion-compensated
+    // EMA over repaired/median-filtered samples; median-combined
+    // in pass 3, so directional EMA lag cancels.
+    report(0.55, "stabilizing", force: true)
+    guard
+      let fwdWriter = MaskBlobWriter(url: fwdBlobURL),
+      let bwdWriter = MaskBlobWriter(url: bwdBlobURL)
+    else {
+      cleanupTemps()
+      return false
+    }
+    var fwdOffsets = [Int](repeating: 0, count: sampleCount)
+    var fwdLengths = [Int](repeating: 0, count: sampleCount)
+    var bwdOffsets = [Int](repeating: 0, count: sampleCount)
+    var bwdLengths = [Int](repeating: 0, count: sampleCount)
+    for direction in 0..<2 {
+      var state: [UInt8]?
+      var previousArea: Double?
+      for step in 0..<sampleCount {
+        if box.isCancelled || Task.isCancelled {
+          cleanupTemps()
+          return false
+        }
+        let i = direction == 0 ? step : sampleCount - 1 - step
+        guard let median = repairedMedian(
+          rawReader: rawReader, index: i, sampleCount: sampleCount, dropouts: dropouts)
+        else {
+          cleanupTemps()
+          return false
+        }
+        // Interval this step crosses (nil at the first sample of
+        // each direction) and its flow, validity included: an
+        // invalid flow must not warp or smooth as if static.
+        let interval: Int? = direction == 0
+          ? (i > 0 ? i - 1 : nil)
+          : (i < sampleCount - 1 ? i : nil)
+        var flow: [Int8]?
+        var flowValid = false
+        if let interval {
+          if direction == 0 {
+            flowValid = interval < fwdFlowValid.count && fwdFlowValid[interval]
+            flow = flowValid ? fwdFlowReader.record(interval) : nil
+          } else {
+            flowValid = interval < bwdFlowValid.count && bwdFlowValid[interval]
+            flow = flowValid ? bwdFlowReader.record(interval) : nil
+          }
+          if flow == nil { flowValid = false }
+        }
+        let smoothed: [UInt8]
+        if let state {
+          // Cut detection against the WARPED history. Against
+          // the raw previous state (pre-v4), fast dance alone
+          // exceeded the threshold and reset the EMA exactly
+          // when smoothing mattered, in flicker bursts. Areas
+          // are dropout-effective so one dropout cannot reset
+          // the EMA twice (in and back out).
+          let warpedState = flowValid
+            ? warpMask(
+              state, flow: flow, scale: 1,
+              width: width, height: height, flowWidth: flowWidth, flowHeight: flowHeight)
+            : state
+          let cut = isSceneCut(
+            warpedMeanAbsDiff: meanAbsDiff(median, warpedState),
+            prevArea: previousArea ?? dropouts.effectiveAreas[i],
+            currArea: dropouts.effectiveAreas[i],
+            meanFbErrorPx: interval.map {
+              $0 < intervalFbError.count ? intervalFbError[$0] : 0
+            } ?? 0,
+            flowValid: flowValid)
+          if cut {
+            if let interval, interval < cutIntervals.count {
+              cutIntervals[interval] = true
+            }
+            smoothed = median
+          } else {
+            smoothed = warpEMA(
+              current: median, warpedState: warpedState, flow: flowValid ? flow : nil,
+              width: width, height: height, flowWidth: flowWidth, flowHeight: flowHeight)
+          }
+        } else {
+          smoothed = median
+        }
+        state = smoothed
+        previousArea = dropouts.effectiveAreas[i]
+        if direction == 0 {
+          guard let placed = fwdWriter.append(smoothed) else {
+            cleanupTemps()
+            return false
+          }
+          fwdOffsets[i] = placed.offset
+          fwdLengths[i] = placed.length
+        } else {
+          guard let placed = bwdWriter.append(smoothed) else {
+            cleanupTemps()
+            return false
+          }
+          bwdOffsets[i] = placed.offset
+          bwdLengths[i] = placed.length
+        }
+        report(0.55 + 0.20 * Double(direction * sampleCount + step + 1)
+          / Double(2 * sampleCount), "stabilizing")
+      }
+    }
+    fwdWriter.close()
+    bwdWriter.close()
+    guard
+      let fwdReader = MaskBlobReader(url: fwdBlobURL, offsets: fwdOffsets, lengths: fwdLengths),
+      let bwdReader = MaskBlobReader(url: bwdBlobURL, offsets: bwdOffsets, lengths: bwdLengths)
+    else {
+      cleanupTemps()
+      return false
+    }
+
+    // Pass 3: bake sample frames + flow-warped midpoints into an
+    // HEVC mask video at 2x the sample rate.
+    report(0.75, "baking", force: true)
+    let bakedFps = recipe.bakedFps
+    // ~0.11 bits/px/frame: at the old 0.055 the encoder starved
+    // on fast motion and edge sharpness pumped at the 1 s
+    // keyframe cadence (temporal crawl the EMA cannot fix).
+    // Masks are mostly flat, so easy takes stay far under this.
+    let bitrate = Int(min(Double(recipe.bitrateMax), max(Double(bitrateMin),
+      Double(width * height) * bakedFps * bitrateFactor)))
+    guard let writer = MaskVideoWriter(
+      url: maskTmpURL, width: width, height: height, fps: bakedFps, bitrate: bitrate)
+    else {
+      cleanupTemps()
+      return false
+    }
+    func stabilized(_ i: Int) -> [UInt8]? {
+      guard let fwd = fwdReader.frame(i, expectedBytes: width * height),
+        let bwd = bwdReader.frame(i, expectedBytes: width * height)
+      else { return nil }
+      // Median of forward EMA / backward EMA / current median
+      // mask: a one-sided lag ghost loses to the other two
+      // estimates instead of surviving at half strength (the
+      // plain average's double edge). Falls back to the average
+      // if the raw median cannot be re-read.
+      guard let current = repairedMedian(
+        rawReader: rawReader, index: i, sampleCount: sampleCount, dropouts: dropouts),
+        current.count == fwd.count
+      else { return averageMasks(fwd, bwd) }
+      return combineMasks(forward: fwd, backward: bwd, current: current)
+    }
+    /// Baked frame indices that begin a post-cut shot; the
+    /// provider snaps across these instead of dissolving.
+    var cutFrames: [Int] = []
+    var frameIndex = 0
+    // Per-baked-frame matte coverage (mean alpha), stored in the
+    // index for the no-person guard (masking critic P1-6): the
+    // stage degrades to the unmasked frame when coverage is
+    // sustained near-zero instead of erasing the performer.
+    // Measured here, where the bytes already are — zero render-
+    // thread cost, and a pure function of source time, so the
+    // guard decision is identical in preview and export.
+    var coverages: [Double] = []
+    var current = stabilized(0)
+    for i in 0..<sampleCount {
+      if box.isCancelled || Task.isCancelled {
+        cleanupTemps()
+        return false
+      }
+      guard let mask = current else {
+        cleanupTemps()
+        return false
+      }
+      guard await writer.append(bytes: mask, frameIndex: frameIndex) else {
+        cleanupTemps()
+        return false
+      }
+      coverages.append(Self.sampledCoverage(mask))
+      frameIndex += 1
+      if i < sampleCount - 1 {
+        guard let next = stabilized(i + 1) else {
+          cleanupTemps()
+          return false
+        }
+        current = next
+        let midpoint: [UInt8]
+        if i < cutIntervals.count, cutIntervals[i] {
+          // Scene cut inside this interval: bake the post-cut
+          // side, never a warped blend of two shots (a half-
+          // strength ghost person for one baked frame, repeated
+          // by the provider dissolve). The cut lands at most
+          // half a sample early; the provider snaps across it.
+          midpoint = next
+          cutFrames.append(frameIndex)
+        } else {
+          let fwdFlow = i < fwdFlowValid.count && fwdFlowValid[i]
+            ? fwdFlowReader.record(i) : nil
+          let bwdFlow = i < bwdFlowValid.count && bwdFlowValid[i]
+            ? bwdFlowReader.record(i) : nil
+          let forwardWarp = warpMask(
+            mask, flow: fwdFlow, scale: 0.5,
+            width: width, height: height, flowWidth: flowWidth, flowHeight: flowHeight)
+          let backwardWarp = warpMask(
+            next, flow: bwdFlow, scale: 0.5,
+            width: width, height: height, flowWidth: flowWidth, flowHeight: flowHeight)
+          // Confidence-weighted bidirectional warp blend; a
+          // missing flow side gets zero weight, both missing
+          // degrades to a plain alpha blend.
+          midpoint = midpointMask(
+            forwardWarp: forwardWarp, backwardWarp: backwardWarp,
+            forwardFlow: fwdFlow, backwardFlow: bwdFlow,
+            width: width, height: height, flowWidth: flowWidth, flowHeight: flowHeight)
+        }
+        guard await writer.append(bytes: midpoint, frameIndex: frameIndex) else {
+          cleanupTemps()
+          return false
+        }
+        coverages.append(Self.sampledCoverage(midpoint))
+        frameIndex += 1
+      }
+      report(0.75 + 0.25 * Double(i + 1) / Double(sampleCount), "baking")
+    }
+    guard await writer.finish() else {
+      cleanupTemps()
+      return false
+    }
+    // Mask video first, index last (index presence = complete).
+    try? FileManager.default.removeItem(at: maskFinalURL)
+    do {
+      try FileManager.default.moveItem(at: maskTmpURL, to: maskFinalURL)
+    } catch {
+      cleanupTemps()
+      return false
+    }
+    let index: [String: Any] = [
+      "version": recipeVersion,
+      "takeId": takeId,
+      "width": width,
+      "height": height,
+      "sampleFps": recipe.fps,
+      "bakedFps": bakedFps,
+      "quality": recipe.quality,
+      // Which ladder rung produced the samples (instance /
+      // instance+crowd-semantic / semantic / empty-verified…).
+      "segmentationSources": segmentationSources,
+      "durationSeconds": durationSeconds,
+      "sampleCount": sampleCount,
+      "frameCount": frameIndex,
+      // No-person guard input (see coverages above); absent in
+      // older caches — the provider then measures decoded frames.
+      "coverage": coverages.map { ($0 * 10000).rounded() / 10000 },
+      // Baked frames beginning a post-cut shot (provider snaps
+      // across them) + measured sampling phase (provider
+      // subtracts it; ~0 for aligned 30/60fps capture).
+      "cutFrames": cutFrames,
+      "samplePhaseSeconds": samplePhaseSeconds,
+      "startTimeSeconds": 0,
+      "codec": writer.codecName,
+    ]
+    do {
+      try personMaskJSONString(index).write(to: indexTmpURL, atomically: false, encoding: .utf8)
+      try? FileManager.default.removeItem(at: indexFinalURL)
+      try FileManager.default.moveItem(at: indexTmpURL, to: indexFinalURL)
+    } catch {
+      return false
+    }
+    cleanupTemps()
+    invalidateProviders(takeId: takeId)
+    return true
+  }
+
+  // -- Frame helpers --
+
+  /// One segmented sample: stored-size grayscale bytes plus
+  /// which ladder rung produced them (index diagnostics).
+  private struct SegmentedFrame {
+    var bytes: [UInt8]
+    var source: String
+  }
+
+  /// Vision on one raw frame → stored-size grayscale matte
+  /// (white = person, the ONE matte format every source —
+  /// instance, semantic, future chroma — must emit before
+  /// MaskEdgeRefiner). Nil only on total Vision/CI failure
+  /// (caller holds the last mask + marks it held for dropout
+  /// repair). An authoritative no-person frame returns a zero
+  /// matte, NOT nil: holding the previous matte would ghost a
+  /// performer who left, and the temporal pass + coverage
+  /// guard already distinguish a one-sample dropout (repaired)
+  /// from sustained absence (guard degrades to unmasked).
+  ///
+  /// Ladder for quality "auto" (docs/audits/ai-isolation-
+  /// segmentation.md), all on-device:
+  ///   iOS 17+  VNGeneratePersonInstanceMaskRequest, union of
+  ///            ALL instances (multi-person; generateScaledMask-
+  ///            ForImage at input resolution, not the low-res
+  ///            generateMask). No qualityLevel exists on this
+  ///            request — it is the HQ rung by construction.
+  ///            • 1–3 instances → instance matte alone.
+  ///            • 4 instances (the API cap; a 5th person may
+  ///              be truncated) → max(instance, semantic
+  ///              .accurate) so nobody is cut out of the union.
+  ///            • 0 instances → semantic .accurate verifies:
+  ///              real coverage wins (instance model missed),
+  ///              otherwise authoritative empty.
+  ///            • throw/no result → semantic .accurate.
+  ///   < iOS 17 semantic .accurate (request preconfigured).
+  /// Explicit accurate/balanced/fast skip the instance rung
+  /// and pin the semantic tier (live = fast, hq = accurate).
+  private static func segmentFrame(
+    pixelBuffer: CVPixelBuffer,
+    request: VNGeneratePersonSegmentationRequest,
+    quality: String,
+    ciContext: CIContext,
+    width: Int,
+    height: Int
+  ) -> SegmentedFrame? {
+    func semantic() -> [UInt8]? {
+      semanticMaskBytes(
+        pixelBuffer: pixelBuffer, request: request,
+        ciContext: ciContext, width: width, height: height)
+    }
+    if quality == "auto", #available(iOS 17.0, *) {
+      switch instanceMaskBytes(
+        pixelBuffer: pixelBuffer, ciContext: ciContext,
+        width: width, height: height)
+      {
+      case .mask(let bytes, let instanceCount):
+        if instanceCount >= 4, let verified = semantic() {
+          return SegmentedFrame(
+            bytes: unionMasks(bytes, verified), source: "instance+crowd-semantic")
+        }
+        return SegmentedFrame(bytes: bytes, source: "instance")
+      case .empty:
+        if let verified = semantic(), maskArea(verified) > 0.0005 {
+          return SegmentedFrame(bytes: verified, source: "semantic-verify-empty")
+        }
+        return SegmentedFrame(
+          bytes: [UInt8](repeating: 0, count: width * height),
+          source: "empty-verified")
+      case .failed:
+        break
+      }
+    }
+    guard let bytes = semantic() else { return nil }
+    return SegmentedFrame(
+      bytes: bytes,
+      source: quality == "auto" ? "semantic-accurate-fallback" : "semantic-\(quality)")
+  }
+
+  private enum InstanceOutcome {
+    case mask([UInt8], instanceCount: Int)
+    case empty
+    case failed
+  }
+
+  /// Person-instance union matte for one frame (iOS 17+).
+  /// The request is created per sample: storing an iOS-17-only
+  /// request type would need availability-boxing, and request
+  /// creation is negligible next to inference. (The semantic
+  /// request stays reused — its fast tier is stateful.)
+  @available(iOS 17.0, *)
+  private static func instanceMaskBytes(
+    pixelBuffer: CVPixelBuffer,
+    ciContext: CIContext,
+    width: Int,
+    height: Int
+  ) -> InstanceOutcome {
+    let request = VNGeneratePersonInstanceMaskRequest()
+    request.revision = VNGeneratePersonInstanceMaskRequestRevision1
+    let handler = VNImageRequestHandler(
+      cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
+    do {
+      try handler.perform([request])
+    } catch {
+      return .failed
+    }
+    guard let observation = request.results?.first else { return .failed }
+    let instances = observation.allInstances
+    if instances.isEmpty { return .empty }
+    // High-resolution scaled mask for the union of every
+    // instance (multi-person in one matte; per-person mattes
+    // are a future feature, not a different format).
+    guard
+      let maskBuffer = try? observation.generateScaledMaskForImage(
+        forInstances: instances, from: handler),
+      let bytes = maskBytes(
+        pixelBuffer: maskBuffer, ciContext: ciContext,
+        width: width, height: height)
+    else { return .failed }
+    return .mask(bytes, instanceCount: instances.count)
+  }
+
+  /// Semantic person matte for one frame via the reused,
+  /// preconfigured request (quality/revision set by caller).
+  private static func semanticMaskBytes(
+    pixelBuffer: CVPixelBuffer,
+    request: VNGeneratePersonSegmentationRequest,
+    ciContext: CIContext,
+    width: Int,
+    height: height
+  ) -> [UInt8]? {
+    let handler = VNImageRequestHandler(
+      cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
+    do {
+      try handler.perform([request])
+    } catch {
+      return nil
+    }
+    guard let observation = request.results?.first else { return nil }
+    return maskBytes(
+      pixelBuffer: observation.pixelBuffer, ciContext: ciContext,
+      width: width, height: height)
+  }
+
+  /// Any Vision matte buffer → stored-size L8 bytes. The
+  /// normalize kernel first collapses every convention
+  /// (opaque gray rgb=v, premultiplied white, transparent-
+  /// black alpha matte from generateScaledMaskForImage) to
+  /// rgb=alpha, a=1 — without it an alpha-only matte would
+  /// read as black and erase the subject.
+  private static func maskBytes(
+    pixelBuffer: CVPixelBuffer,
+    ciContext: CIContext,
+    width: Int,
+    height: Int
+  ) -> [UInt8]? {
+    let rawImage = CIImage(cvPixelBuffer: pixelBuffer)
+    let extent = rawImage.extent
+    guard extent.width > 0, extent.height > 0 else { return nil }
+    let maskImage = MaskEdgeKernels.normalizeMask?.apply(
+      extent: extent, roiCallback: { _, rect in rect }, arguments: [rawImage]
+    )?.cropped(to: extent) ?? rawImage
+    let scaled = maskImage.transformed(
+      by: CGAffineTransform(
+        scaleX: CGFloat(width) / extent.width,
+        y: CGFloat(height) / extent.height
+      )
+    )
+    guard
+      let gray = ciContext.createCGImage(
+        scaled,
+        from: CGRect(x: 0, y: 0, width: width, height: height),
+        format: .L8,
+        colorSpace: CGColorSpaceCreateDeviceGray()
+      ),
+      let data = gray.dataProvider?.data as Data?
+    else { return nil }
+    let bytesPerRow = gray.bytesPerRow
+    guard bytesPerRow >= width, data.count >= bytesPerRow * height else { return nil }
+    var bytes = [UInt8](repeating: 0, count: width * height)
+    data.withUnsafeBytes { (rawBuffer: UnsafeRawBufferPointer) in
+      guard let base = rawBuffer.baseAddress else { return }
+      bytes.withUnsafeMutableBytes { destination in
+        guard let destinationBase = destination.baseAddress else { return }
+        for row in 0..<height {
+          destinationBase.advanced(by: row * width)
+            .copyMemory(from: base.advanced(by: row * bytesPerRow), byteCount: width)
+        }
+      }
+    }
+    return bytes
+  }
+
+  /// Per-pixel max of two same-size mattes (crowd union).
+  private static func unionMasks(_ a: [UInt8], _ b: [UInt8]) -> [UInt8] {
+    guard a.count == b.count else { return a }
+    var out = [UInt8](repeating: 0, count: a.count)
+    for i in 0..<a.count { out[i] = max(a[i], b[i]) }
+    return out
+  }
+
+  private static func downscaleBuffer(
+    _ pixelBuffer: CVPixelBuffer, width: Int, height: Int, ciContext: CIContext
+  ) -> CVPixelBuffer? {
+    var created: CVPixelBuffer?
+    let attributes: [String: Any] = [
+      kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+    ]
+    let status = CVPixelBufferCreate(
+      nil, width, height, kCVPixelFormatType_32BGRA,
+      attributes as CFDictionary, &created)
+    guard status == kCVReturnSuccess, let buffer = created else { return nil }
+    let image = CIImage(cvPixelBuffer: pixelBuffer)
+    guard image.extent.width > 0, image.extent.height > 0 else { return nil }
+    let scaled = image.transformed(
+      by: CGAffineTransform(
+        scaleX: CGFloat(width) / image.extent.width,
+        y: CGFloat(height) / image.extent.height)
+    ).cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
+    ciContext.render(scaled, to: buffer)
+    return buffer
+  }
+
+  /// Optical flow from `source` to `target` at flow resolution,
+  /// quantized to Int8 mask-pixel displacements (dx, dy pairs).
+  /// Nil on any failure — callers fall back to alpha blending.
+  private static func computeFlow(
+    from source: CVPixelBuffer,
+    to target: CVPixelBuffer,
+    flowWidth: Int,
+    flowHeight: Int,
+    displacementScaleX: Double,
+    displacementScaleY: Double
+  ) -> [Int8]? {
+    // Targeted = source frame, handler = target frame (see the
+    // flow-direction note in the engine header).
+    let request = VNGenerateOpticalFlowRequest(
+      targetedCVPixelBuffer: source, options: [:])
+    request.computationAccuracy = .medium
+    // Default output is TwoComponent32Float; ask for half-float.
+    request.outputPixelFormat = kCVPixelFormatType_TwoComponent16Half
+    if #available(iOS 16.0, *) {
+      // Revision 2 (ML model) separates subject motion from a
+      // static background better than revision 1.
+      request.revision = 2
+    }
+    let handler = VNImageRequestHandler(cvPixelBuffer: target, options: [:])
+    do {
+      try handler.perform([request])
+    } catch {
+      return nil
+    }
+    guard let observation = request.results?.first else { return nil }
+    let buffer = observation.pixelBuffer
+    let bufferWidth = CVPixelBufferGetWidth(buffer)
+    let bufferHeight = CVPixelBufferGetHeight(buffer)
+    guard bufferWidth > 0, bufferHeight > 0,
+      CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_TwoComponent16Half
+    else { return nil }
+    CVPixelBufferLockBaseAddress(buffer, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+    guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+    let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+    var flow = [Int8](repeating: 0, count: flowWidth * flowHeight * 2)
+    for y in 0..<flowHeight {
+      let sourceY = min(bufferHeight - 1, y * bufferHeight / flowHeight)
+      let row = base.advanced(by: sourceY * bytesPerRow)
+        .assumingMemoryBound(to: Float16.self)
+      for x in 0..<flowWidth {
+        let sourceX = min(bufferWidth - 1, x * bufferWidth / flowWidth)
+        let dx = Double(Float(row[sourceX * 2])) * displacementScaleX
+        let dy = Double(Float(row[sourceX * 2 + 1])) * displacementScaleY
+        let offset = (y * flowWidth + x) * 2
+        flow[offset] = Int8(min(127, max(-127, Int(dx.rounded()))))
+        flow[offset + 1] = Int8(min(127, max(-127, Int(dy.rounded()))))
+      }
+    }
+    return flow
+  }
+
+  private static func maskArea(_ mask: [UInt8]) -> Double {
+    guard !mask.isEmpty else { return 0 }
+    var sum = 0
+    for value in mask { sum += Int(value) }
+    return Double(sum) / Double(mask.count * 255)
+  }
+
+  /// Matte coverage (mean alpha 0...1) sampled every 4th byte —
+  /// the no-person guard only needs near-zero vs present, and
+  /// stride sampling keeps bake/provider measurement cheap.
+  /// Deterministic for identical bytes.
+  static func sampledCoverage(_ mask: [UInt8]) -> Double {
+    guard !mask.isEmpty else { return 0 }
+    var sum = 0
+    var count = 0
+    var i = 0
+    while i < mask.count {
+      sum += Int(mask[i])
+      count += 1
+      i += 4
+    }
+    return Double(sum) / Double(count * 255)
+  }
+
+  private static func meanAbsDiff(_ a: [UInt8], _ b: [UInt8]) -> Double {
+    guard a.count == b.count, !a.isEmpty else { return 255 }
+    var sum = 0
+    for i in 0..<a.count { sum += abs(Int(a[i]) - Int(b[i])) }
+    return Double(sum) / Double(a.count)
+  }
+
+  /// Dropout classification for a whole take — mirrored in
+  /// src/lib/maskTemporal.ts (classifyMaskDropouts). Reference
+  /// area per side is the max of the two nearest samples, so a
+  /// two-sample dropout still sees the person on both sides
+  /// while a genuine entrance/exit/crouch (sustained on one
+  /// side) is untouched. Held frames are always dropouts.
+  struct DropoutInfo {
+    var dropout: [Bool]
+    var left: [Int]
+    var right: [Int]
+    var effectiveAreas: [Double]
+  }
+
+  private static func classifyDropouts(areas: [Double], held: [Bool]) -> DropoutInfo {
+    let n = areas.count
+    var dropout = [Bool](repeating: false, count: n)
+    for i in 0..<n {
+      if i < held.count, held[i] {
+        dropout[i] = true
+        continue
+      }
+      guard i > 0, i < n - 1 else { continue }
+      let leftRef = max(areas[i - 1], i >= 2 ? areas[i - 2] : 0)
+      let rightRef = max(areas[i + 1], i + 2 < n ? areas[i + 2] : 0)
+      let floor = min(leftRef, rightRef)
+      dropout[i] = floor > dropoutFloorArea && areas[i] < dropoutAreaRatio * floor
+    }
+    var left = [Int](repeating: -1, count: n)
+    var right = [Int](repeating: -1, count: n)
+    for i in 0..<n {
+      var j = i - 1
+      while j >= max(0, i - dropoutRepairReach) {
+        if !dropout[j] { left[i] = j; break }
+        j -= 1
+      }
+      j = i + 1
+      while j <= min(n - 1, i + dropoutRepairReach) {
+        if !dropout[j] { right[i] = j; break }
+        j += 1
+      }
+    }
+    let effectiveAreas = (0..<n).map { i -> Double in
+      guard dropout[i] else { return areas[i] }
+      let refs = [left[i], right[i]].filter { $0 >= 0 }
+      guard !refs.isEmpty else { return areas[i] }
+      return refs.reduce(0) { $0 + areas[$1] } / Double(refs.count)
+    }
+    return DropoutInfo(
+      dropout: dropout, left: left, right: right, effectiveAreas: effectiveAreas)
+  }
+
+  /// Scene-cut decision — mirrored in maskTemporal.ts
+  /// (isMaskSceneCut). `warpedMeanAbsDiff` is measured against
+  /// the motion-compensated history, never the raw previous
+  /// mask, so fast motion alone cannot reset the EMA.
+  private static func isSceneCut(
+    warpedMeanAbsDiff: Double, prevArea: Double, currArea: Double,
+    meanFbErrorPx: Double, flowValid: Bool
+  ) -> Bool {
+    let diff = warpedMeanAbsDiff.isFinite ? warpedMeanAbsDiff : 255
+    if diff > cutDiffThreshold { return true }
+    let prev = max(0, prevArea)
+    let curr = max(0, currArea)
+    let jump = abs(curr - prev) / max(prev, curr, 1e-9)
+    if diff > cutDiffWithAreaJump, jump > cutAreaJumpRatio, max(prev, curr) > 0.02 {
+      return true
+    }
+    if flowValid, meanFbErrorPx > cutFbErrorPx,
+      diff > cutDiffWithFlowInconsistency
+    {
+      return true
+    }
+    return false
+  }
+
+  /// Dropout repair + median-of-3 for sample `index`: a dropout
+  /// sample is replaced by the average of its nearest healthy
+  /// neighbours before the median, so bad frames never blink
+  /// the performer out; dropout neighbours are excluded from
+  /// the median window for the same reason.
+  private static func repairedMedian(
+    rawReader: MaskBlobReader, index: Int, sampleCount: Int, dropouts: DropoutInfo
+  ) -> [UInt8]? {
+    guard let current = rawReader.frame(index) else { return nil }
+    var center = current
+    if index < dropouts.dropout.count, dropouts.dropout[index] {
+      let leftFrame = dropouts.left[index] >= 0
+        ? rawReader.frame(dropouts.left[index]) : nil
+      let rightFrame = dropouts.right[index] >= 0
+        ? rawReader.frame(dropouts.right[index]) : nil
+      switch (leftFrame, rightFrame) {
+      case let (left?, right?) where left.count == current.count
+        && right.count == current.count:
+        center = averageMasks(left, right)
+      case let (left?, _) where left.count == current.count:
+        center = left
+      case let (_, right?) where right.count == current.count:
+        center = right
+      default:
+        break
+      }
+    }
+    func windowFrame(_ j: Int) -> [UInt8]? {
+      guard j >= 0, j < sampleCount else { return nil }
+      if j < dropouts.dropout.count, dropouts.dropout[j] { return center }
+      guard let frame = rawReader.frame(j), frame.count == current.count
+      else { return nil }
+      return frame
+    }
+    guard let previous = windowFrame(index - 1),
+      let next = windowFrame(index + 1)
+    else { return center }
+    var out = [UInt8](repeating: 0, count: current.count)
+    for i in 0..<current.count {
+      let a = previous[i]
+      let b = center[i]
+      let c = next[i]
+      out[i] = max(min(a, b), min(max(a, b), c))
+    }
+    return out
+  }
+
+  /// Median of forward EMA / backward EMA / current mask per
+  /// pixel (combineBidirectional in maskTemporal.ts).
+  private static func combineMasks(
+    forward: [UInt8], backward: [UInt8], current: [UInt8]
+  ) -> [UInt8] {
+    guard forward.count == backward.count, forward.count == current.count
+    else { return forward }
+    var out = [UInt8](repeating: 0, count: forward.count)
+    for i in 0..<forward.count {
+      let a = forward[i]
+      let b = backward[i]
+      let c = current[i]
+      out[i] = max(min(a, b), min(max(a, b), c))
+    }
+    return out
+  }
+
+  private static func averageMasks(_ a: [UInt8], _ b: [UInt8]) -> [UInt8] {
+    guard a.count == b.count else { return a }
+    var out = [UInt8](repeating: 0, count: a.count)
+    for i in 0..<a.count {
+      out[i] = UInt8((Int(a[i]) + Int(b[i]) + 1) / 2)
+    }
+    return out
+  }
+
+  /// Bilinear sample of a mask at fractional coordinates.
+  private static func sampleMask(
+    _ mask: [UInt8], width: Int, height: Int, x: Float, y: Float
+  ) -> Float {
+    let clampedX = min(Float(width - 1), max(0, x))
+    let clampedY = min(Float(height - 1), max(0, y))
+    let x0 = Int(clampedX)
+    let y0 = Int(clampedY)
+    let x1 = min(width - 1, x0 + 1)
+    let y1 = min(height - 1, y0 + 1)
+    let fx = clampedX - Float(x0)
+    let fy = clampedY - Float(y0)
+    let top = Float(mask[y0 * width + x0]) * (1 - fx) + Float(mask[y0 * width + x1]) * fx
+    let bottom = Float(mask[y1 * width + x0]) * (1 - fx) + Float(mask[y1 * width + x1]) * fx
+    return top * (1 - fy) + bottom * fy
+  }
+
+  /// Bilinear flow sample at a mask pixel. Nearest-cell sampling
+  /// (pre-v4) made the warp and the EMA alpha jump in 2px blocks
+  /// at flow-cell boundaries — visible as block crawl along
+  /// motion edges even when the mask itself was stable.
+  private static func flowAt(
+    _ flow: [Int8], x: Int, y: Int,
+    width: Int, height: Int, flowWidth: Int, flowHeight: Int
+  ) -> (Float, Float) {
+    guard flow.count >= flowWidth * flowHeight * 2, flowWidth > 0, flowHeight > 0
+    else { return (0, 0) }
+    let fx = min(
+      Float(flowWidth - 1),
+      max(0, (Float(x) + 0.5) * Float(flowWidth) / Float(max(1, width)) - 0.5))
+    let fy = min(
+      Float(flowHeight - 1),
+      max(0, (Float(y) + 0.5) * Float(flowHeight) / Float(max(1, height)) - 0.5))
+    let x0 = Int(fx)
+    let y0 = Int(fy)
+    let x1 = min(flowWidth - 1, x0 + 1)
+    let y1 = min(flowHeight - 1, y0 + 1)
+    let tx = fx - Float(x0)
+    let ty = fy - Float(y0)
+    func component(_ cx: Int, _ cy: Int, _ channel: Int) -> Float {
+      Float(flow[(cy * flowWidth + cx) * 2 + channel])
+    }
+    func bilinear(_ channel: Int) -> Float {
+      let top = component(x0, y0, channel) * (1 - tx) + component(x1, y0, channel) * tx
+      let bottom = component(x0, y1, channel) * (1 - tx) + component(x1, y1, channel) * tx
+      return top * (1 - ty) + bottom * ty
+    }
+    return (bilinear(0) * flowSign, bilinear(1) * flowSign * flowSignY)
+  }
+
+  /// Forward-backward consistency error (mask px) of the forward
+  /// flow at a flow cell: |fwd(x) + bwd(x + fwd(x))|. Zero for a
+  /// perfectly invertible field; large at occlusions and cuts.
+  private static func fbErrorAt(
+    forward: [Int8], backward: [Int8], cellX: Int, cellY: Int,
+    flowWidth: Int, flowHeight: Int, width: Int, height: Int
+  ) -> Float {
+    guard forward.count >= flowWidth * flowHeight * 2,
+      backward.count >= flowWidth * flowHeight * 2
+    else { return 0 }
+    let offset = (cellY * flowWidth + cellX) * 2
+    let dx = Float(forward[offset])
+    let dy = Float(forward[offset + 1])
+    // Displacement in flow cells (flow is stored in mask px).
+    let sampleX = min(
+      flowWidth - 1,
+      max(0, cellX + Int((dx * Float(flowWidth) / Float(max(1, width))).rounded())))
+    let sampleY = min(
+      flowHeight - 1,
+      max(0, cellY + Int((dy * Float(flowHeight) / Float(max(1, height))).rounded())))
+    let backOffset = (sampleY * flowWidth + sampleX) * 2
+    let ex = dx + Float(backward[backOffset])
+    let ey = dy + Float(backward[backOffset + 1])
+    return (ex * ex + ey * ey).squareRoot()
+  }
+
+  /// Mean FB error over the flow grid (stride 2), for cut
+  /// detection: garbage-everywhere flow is a cut signature.
+  private static func meanFbError(
+    forward: [Int8], backward: [Int8],
+    flowWidth: Int, flowHeight: Int, width: Int, height: Int
+  ) -> Double {
+    guard flowWidth > 0, flowHeight > 0 else { return 0 }
+    var sum = 0.0
+    var count = 0
+    var y = 0
+    while y < flowHeight {
+      var x = 0
+      while x < flowWidth {
+        sum += Double(fbErrorAt(
+          forward: forward, backward: backward, cellX: x, cellY: y,
+          flowWidth: flowWidth, flowHeight: flowHeight, width: width, height: height))
+        count += 1
+        x += 2
+      }
+      y += 2
+    }
+    return count > 0 ? sum / Double(count) : 0
+  }
+
+  /// Confidence in a flow warp from its FB error (maskTemporal.ts).
+  private static func flowConfidence(_ fbErrorPx: Float) -> Float {
+    1 / (1 + max(0, fbErrorPx) / 3)
+  }
+
+  /// Forward-warp weight in a midpoint (maskTemporal.ts
+  /// midpointForwardWeight): sharpens toward the consistent
+  /// warp where the two warps disagree.
+  private static func midpointForwardWeight(
+    fbErrorForward: Float, fbErrorBackward: Float, disagreement: Float
+  ) -> Float {
+    let confF = flowConfidence(fbErrorForward)
+    let confB = flowConfidence(fbErrorBackward)
+    let w = confF / (confF + confB)
+    let d = min(1, max(0, disagreement))
+    return min(0.95, max(0.05, 0.5 + (w - 0.5) * (1 + d)))
+  }
+
+  /// Confidence-weighted midpoint of the two directional warps.
+  /// A missing flow side gets zero weight; both missing is the
+  /// plain alpha-blend fallback.
+  private static func midpointMask(
+    forwardWarp: [UInt8], backwardWarp: [UInt8],
+    forwardFlow: [Int8]?, backwardFlow: [Int8]?,
+    width: Int, height: Int, flowWidth: Int, flowHeight: Int
+  ) -> [UInt8] {
+    guard forwardWarp.count == backwardWarp.count else { return forwardWarp }
+    guard let forwardFlow, let backwardFlow else {
+      if forwardFlow != nil { return forwardWarp }
+      if backwardFlow != nil { return backwardWarp }
+      return averageMasks(forwardWarp, backwardWarp)
+    }
+    // Per-cell FB error for both directions, computed once.
+    var errF = [Float](repeating: 0, count: flowWidth * flowHeight)
+    var errB = [Float](repeating: 0, count: flowWidth * flowHeight)
+    for cy in 0..<flowHeight {
+      for cx in 0..<flowWidth {
+        errF[cy * flowWidth + cx] = fbErrorAt(
+          forward: forwardFlow, backward: backwardFlow, cellX: cx, cellY: cy,
+          flowWidth: flowWidth, flowHeight: flowHeight, width: width, height: height)
+        errB[cy * flowWidth + cx] = fbErrorAt(
+          forward: backwardFlow, backward: forwardFlow, cellX: cx, cellY: cy,
+          flowWidth: flowWidth, flowHeight: flowHeight, width: width, height: height)
+      }
+    }
+    var out = [UInt8](repeating: 0, count: forwardWarp.count)
+    for y in 0..<height {
+      let cy = min(flowHeight - 1, y * flowHeight / max(1, height))
+      for x in 0..<width {
+        let cx = min(flowWidth - 1, x * flowWidth / max(1, width))
+        let index = y * width + x
+        let f = Float(forwardWarp[index])
+        let b = Float(backwardWarp[index])
+        let w = midpointForwardWeight(
+          fbErrorForward: errF[cy * flowWidth + cx],
+          fbErrorBackward: errB[cy * flowWidth + cx],
+          disagreement: abs(f - b) / 255)
+        out[index] = UInt8(min(255, max(0, Int((w * f + (1 - w) * b).rounded()))))
+      }
+    }
+    return out
+  }
+
+  /// Warp a mask along flow by `scale` (0.5 = midpoint):
+  /// out(x) = mask(x - scale * flow(x)), bilinear.
+  private static func warpMask(
+    _ mask: [UInt8], flow: [Int8]?, scale: Float,
+    width: Int, height: Int, flowWidth: Int, flowHeight: Int
+  ) -> [UInt8] {
+    guard let flow, flow.count >= flowWidth * flowHeight * 2 else { return mask }
+    var out = [UInt8](repeating: 0, count: mask.count)
+    for y in 0..<height {
+      for x in 0..<width {
+        let (dx, dy) = flowAt(
+          flow, x: x, y: y, width: width, height: height,
+          flowWidth: flowWidth, flowHeight: flowHeight)
+        let value = sampleMask(
+          mask, width: width, height: height,
+          x: Float(x) - scale * dx, y: Float(y) - scale * dy)
+        out[y * width + x] = UInt8(min(255, max(0, Int(value.rounded()))))
+      }
+    }
+    return out
+  }
+
+  /// Motion-adaptive, confidence-weighted EMA alpha for one
+  /// pixel (emaAlpha in maskTemporal.ts). Disagreement is
+  /// measured after median-of-3, so a large value is a sustained
+  /// change (occlusion reveal, hair whip), not boil.
+  private static func emaAlpha(
+    flowMagnitudePx: Float, flowValid: Bool, disagreement: Float
+  ) -> Float {
+    let base: Float
+    if flowValid {
+      let t = min(1, max(0, flowMagnitudePx) / 20)
+      base = Float(emaAlphaStill)
+        + Float(emaAlphaFast - emaAlphaStill) * (t * t * (3 - 2 * t))
+    } else {
+      // No warp to trust: lean on the current frame instead of
+      // ghosting unwarped history at still-alpha.
+      base = Float(emaAlphaNoFlow)
+    }
+    let d = min(1, max(0, disagreement))
+    guard d > 0.45 else { return base }
+    let t = min(1, (d - 0.45) / 0.4)
+    return base + (Float(emaAlphaDisagree) - base) * (t * t * (3 - 2 * t))
+  }
+
+  /// Motion-compensated EMA over a pre-warped state (the caller
+  /// warps once and reuses it for cut detection): blend with
+  /// motion-adaptive, confidence-weighted alpha — still regions
+  /// smooth hard, fast regions trust the current frame, and
+  /// pixels where warped history strongly disagrees with the
+  /// median-filtered current mask suppress the ghost.
+  private static func warpEMA(
+    current: [UInt8], warpedState: [UInt8], flow: [Int8]?,
+    width: Int, height: Int, flowWidth: Int, flowHeight: Int
+  ) -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: current.count)
+    let flowValid = flow != nil && (flow?.count ?? 0) >= flowWidth * flowHeight * 2
+    for y in 0..<height {
+      for x in 0..<width {
+        let index = y * width + x
+        var magnitude: Float = 0
+        if flowValid, let flow {
+          let (dx, dy) = flowAt(
+            flow, x: x, y: y, width: width, height: height,
+            flowWidth: flowWidth, flowHeight: flowHeight)
+          magnitude = (dx * dx + dy * dy).squareRoot()
+        }
+        let disagreement = abs(Float(current[index]) - Float(warpedState[index])) / 255
+        let alpha = emaAlpha(
+          flowMagnitudePx: magnitude, flowValid: flowValid, disagreement: disagreement)
+        let value = alpha * Float(current[index]) + (1 - alpha) * Float(warpedState[index])
+        out[index] = UInt8(min(255, max(0, Int(value.rounded()))))
+      }
+    }
+    return out
+  }
+
+  // -- Cache stats (diagnostics readout, QA P1-2) --
+
+  /// Read-only measured cache totals for the diagnostics UI:
+  /// entry count, valid-manifest count, total bytes. Never
+  /// deletes (pruneCache would evict invalid entries even
+  /// under the ceiling, so it must not double as a readout).
+  static func cacheStats() -> String {
+    guard let root = cacheRoot(),
+      let entries = try? FileManager.default.contentsOfDirectory(
+        at: root, includingPropertiesForKeys: nil)
+    else {
+      return personMaskJSONString(["entries": 0, "validEntries": 0, "totalBytes": 0])
+    }
+    var valid = 0
+    var total = 0
+    for entry in entries {
+      if let enumerator = FileManager.default.enumerator(
+        at: entry, includingPropertiesForKeys: [.fileSizeKey])
+      {
+        for case let file as URL in enumerator {
+          total += (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        }
+      }
+      if readIndex(directory: entry) != nil { valid += 1 }
+    }
+    return personMaskJSONString([
+      "entries": entries.count, "validEntries": valid, "totalBytes": total,
+    ])
+  }
+
+  // -- Cache pruning --
+
+  /// LRU-prune to `maxBytes`: stale-recipe/invalid entries first,
+  /// then oldest last-used. In-flight, export-pinned,
+  /// live-provider and `excluding` entries survive — the ceiling
+  /// is soft rather than deleting a matte in use (mirror:
+  /// planMatteEviction in src/lib/matteCache.ts).
+  /// Returns a stats JSON string.
+  @discardableResult
+  static func pruneCache(maxBytes: Int = cacheCeilingBytes, excluding: URL? = nil) -> String {
+    var removed = 0
+    var freed = 0
+    var remaining = 0
+    guard let root = cacheRoot(),
+      let entries = try? FileManager.default.contentsOfDirectory(
+        at: root, includingPropertiesForKeys: [.contentModificationDateKey])
+    else {
+      return personMaskJSONString(["removed": 0, "bytesFreed": 0, "bytesRemaining": 0])
+    }
+    let protected = inFlightDirectoryNames()
+      .union(pinnedDirectoryNames())
+      .union(providerDirectoryNames())
+    struct Entry { let url: URL; let bytes: Int; let modified: Date; let valid: Bool }
+    var sized: [Entry] = []
+    var total = 0
+    for entry in entries {
+      var bytes = 0
+      if let enumerator = FileManager.default.enumerator(
+        at: entry, includingPropertiesForKeys: [.fileSizeKey])
+      {
+        for case let file as URL in enumerator {
+          bytes += (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        }
+      }
+      let indexURL = entry.appendingPathComponent("index.json")
+      let modified = (try? FileManager.default.attributesOfItem(
+        atPath: indexURL.path))?[.modificationDate] as? Date
+        ?? (try? entry.resourceValues(forKeys: [.contentModificationDateKey]))?
+          .contentModificationDate
+        ?? Date.distantPast
+      sized.append(Entry(
+        url: entry, bytes: bytes, modified: modified,
+        valid: readIndex(directory: entry) != nil))
+      total += bytes
+    }
+    let evictable = sized.sorted {
+      if $0.valid != $1.valid { return !$0.valid }
+      return $0.modified < $1.modified
+    }
+    for entry in evictable {
+      if entry.valid && total <= maxBytes { break }
+      if entry.url == excluding { continue }
+      if protected.contains(entry.url.lastPathComponent) { continue }
+      if (try? FileManager.default.removeItem(at: entry.url)) != nil {
+        removed += 1
+        freed += entry.bytes
+        total -= entry.bytes
+      }
+    }
+    remaining = total
+    return personMaskJSONString([
+      "removed": removed, "bytesFreed": freed, "bytesRemaining": remaining,
+    ])
+  }
+
+  private static func sweepCache(excluding current: URL) {
+    _ = pruneCache(excluding: current)
+  }
+
+  // -- Runtime providers --
+
+  private static let providersLock = NSLock()
+  private static var providers: [String: PersonMaskProvider] = [:]
+  private static var providerOrder: [String] = []
+
+  private static func providerKey(takeUri: String, takeId: String, recipe: Recipe) -> String {
+    "\(takeId)|\(takeUri)|\(recipe.keyPart)"
+  }
+
+  private static func providerDirectoryNames() -> Set<String> {
+    providersLock.lock()
+    defer { providersLock.unlock() }
+    return Set(providers.values.map { $0.directoryName })
+  }
+
+  private static func invalidateProviders(takeId: String) {
+    providersLock.lock()
+    let keys = providers.keys.filter { $0.hasPrefix("\(takeId)|") }
+    for key in keys { providers.removeValue(forKey: key) }
+    providerOrder.removeAll { keys.contains($0) }
+    providersLock.unlock()
+  }
+
+  /// The cached-mask provider for a take+recipe, or nil when no
+  /// complete cache exists (compositor renders unmasked).
+  static func provider(
+    takeUri: String, takeId: String = "", fps: Double, quality: String,
+    maskShortEdge: Double = Double(PersonMaskEngine.maskShortEdge)
+  ) -> PersonMaskProvider? {
+    let recipe = recipe(fps: fps, quality: quality, maskShortEdge: maskShortEdge)
+    let key = providerKey(takeUri: takeUri, takeId: takeId, recipe: recipe)
+    providersLock.lock()
+    if let cached = providers[key] {
+      // LRU refresh: a provider read every frame must not be the
+      // eviction candidate, and its directory's last-used stamp
+      // must stay fresh (throttled — this runs per frame).
+      providerOrder.removeAll { $0 == key }
+      providerOrder.append(key)
+      providersLock.unlock()
+      if cached.shouldStampUsed() {
+        if let root = cacheRoot() {
+          stampUsed(
+            directory: root.appendingPathComponent(
+              cached.directoryName, isDirectory: true))
+        }
+      }
+      return cached
+    }
+    providersLock.unlock()
+    let url = PersonMaskEngineSupport.resolveURL(takeUri)
+    guard let cacheKey = cacheKey(for: url, takeId: takeId, recipe: recipe),
+      let directory = cacheDirectory(key: cacheKey, takeId: takeId, create: false),
+      let created = PersonMaskProvider(directory: directory)
+    else { return nil }
+    stampUsed(directory: directory)
+    providersLock.lock()
+    providers[key] = created
+    providerOrder.removeAll { $0 == key }
+    providerOrder.append(key)
+    while providerOrder.count > 8, let oldest = providerOrder.first {
+      providerOrder.removeFirst()
+      providers.removeValue(forKey: oldest)
+    }
+    providersLock.unlock()
+    return created
+  }
+
+  /// Memory-warning purge (AdaptivePreviewQuality observer):
+  /// drop every provider's decoded mask frames. Providers
+  /// themselves stay registered — frames re-decode lazily from
+  /// the on-disk mask video on next use.
+  static func purgeProviderFrameCaches() {
+    providersLock.lock()
+    let live = Array(providers.values)
+    providersLock.unlock()
+    live.forEach { $0.purgeFrameCache() }
+  }
+}
+
+// MARK: - Temp blob/flow storage (precompute only, deleted after)
+
+/// Sequential zlib-compressed L8 frames with an offset index.
+private final class MaskBlobWriter {
+  private let handle: FileHandle
+  private var offset = 0
+  private(set) var offsets: [Int] = []
+  private(set) var lengths: [Int] = []
+
+  init?(url: URL) {
+    try? FileManager.default.removeItem(at: url)
+    guard FileManager.default.createFile(atPath: url.path, contents: nil),
+      let handle = try? FileHandle(forWritingTo: url)
+    else { return nil }
+    self.handle = handle
+  }
+
+  @discardableResult
+  func append(_ bytes: [UInt8]) -> (offset: Int, length: Int)? {
+    guard let compressed = try? (Data(bytes) as NSData).compressed(using: .zlib)
+    else { return nil }
+    do {
+      try handle.write(contentsOf: compressed)
+    } catch {
+      return nil
+    }
+    let placed = (offset: offset, length: compressed.count)
+    offsets.append(placed.offset)
+    lengths.append(placed.length)
+    offset += compressed.count
+    return placed
+  }
+
+  func close() {
+    try? handle.close()
+  }
+}
+
+private final class MaskBlobReader {
+  private let data: Data
+  private let offsets: [Int]
+  private let lengths: [Int]
+
+  init?(url: URL, offsets: [Int], lengths: [Int]) {
+    guard offsets.count == lengths.count,
+      let data = try? Data(contentsOf: url, options: [.mappedIfSafe])
+    else { return nil }
+    self.data = data
+    self.offsets = offsets
+    self.lengths = lengths
+  }
+
+  func frame(_ index: Int, expectedBytes: Int? = nil) -> [UInt8]? {
+    guard index >= 0, index < offsets.count else { return nil }
+    let offset = offsets[index]
+    let length = lengths[index]
+    guard offset >= 0, length > 0, offset + length <= data.count,
+      let decompressed = try? (data.subdata(in: offset..<(offset + length)) as NSData)
+        .decompressed(using: .zlib)
+    else { return nil }
+    if let expectedBytes, decompressed.count != expectedBytes { return nil }
+    return [UInt8](decompressed)
+  }
+}
+
+/// Fixed-size Int8 flow records, sequential.
+private final class MaskFlowWriter {
+  private let handle: FileHandle
+
+  init?(url: URL) {
+    try? FileManager.default.removeItem(at: url)
+    guard FileManager.default.createFile(atPath: url.path, contents: nil),
+      let handle = try? FileHandle(forWritingTo: url)
+    else { return nil }
+    self.handle = handle
+  }
+
+  func append(_ flow: [Int8]) -> Bool {
+    let data = Data(flow.map { UInt8(bitPattern: $0) })
+    do {
+      try handle.write(contentsOf: data)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  func close() {
+    try? handle.close()
+  }
+}
+
+private final class MaskFlowReader {
+  private let data: Data
+  private let recordBytes: Int
+
+  init?(url: URL, recordBytes: Int) {
+    guard recordBytes > 0,
+      let data = try? Data(contentsOf: url, options: [.mappedIfSafe])
+    else { return nil }
+    self.data = data
+    self.recordBytes = recordBytes
+  }
+
+  func record(_ index: Int) -> [Int8]? {
+    let offset = index * recordBytes
+    guard index >= 0, offset + recordBytes <= data.count else { return nil }
+    return data.subdata(in: offset..<(offset + recordBytes))
+      .map { Int8(bitPattern: $0) }
+  }
+}
+
+// MARK: - HEVC mask video writer
+
+/// Writes the baked mask sequence as a grayscale HEVC .mov
+/// (H.264 fallback where HEVC encode is unavailable). No frame
+/// reordering and a 1 s keyframe interval keep scrub seeks exact
+/// and cheap; the bitrate targets ~1-4 MB per 30 s take.
+private final class MaskVideoWriter {
+  let codecName: String
+  private let writer: AVAssetWriter
+  private let input: AVAssetWriterInput
+  private let adaptor: AVAssetWriterInputPixelBufferAdaptor
+  private let width: Int
+  private let height: Int
+  private let fps: Double
+
+  init?(url: URL, width: Int, height: Int, fps: Double, bitrate: Int) {
+    try? FileManager.default.removeItem(at: url)
+    guard let writer = try? AVAssetWriter(outputURL: url, fileType: .mov) else { return nil }
+    func settings(codec: AVVideoCodecType) -> [String: Any] {
+      [
+        AVVideoCodecKey: codec,
+        AVVideoWidthKey: width,
+        AVVideoHeightKey: height,
+        AVVideoCompressionPropertiesKey: [
+          AVVideoAverageBitRateKey: bitrate,
+          AVVideoMaxKeyFrameIntervalKey: max(1, Int(fps.rounded())),
+          AVVideoAllowFrameReorderingKey: false,
+        ],
+      ]
+    }
+    var codec = AVVideoCodecType.hevc
+    var outputSettings = settings(codec: codec)
+    if !writer.canApply(outputSettings: outputSettings, forMediaType: .video) {
+      codec = .h264
+      outputSettings = settings(codec: codec)
+      guard writer.canApply(outputSettings: outputSettings, forMediaType: .video)
+      else { return nil }
+    }
+    let input = AVAssetWriterInput(mediaType: .video, outputSettings: outputSettings)
+    input.expectsMediaDataInRealTime = false
+    let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+      assetWriterInput: input,
+      sourcePixelBufferAttributes: [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        kCVPixelBufferWidthKey as String: width,
+        kCVPixelBufferHeightKey as String: height,
+      ])
+    guard writer.canAdd(input) else { return nil }
+    writer.add(input)
+    guard writer.startWriting() else { return nil }
+    writer.startSession(atSourceTime: .zero)
+    self.writer = writer
+    self.input = input
+    self.adaptor = adaptor
+    self.width = width
+    self.height = height
+    self.fps = fps
+    self.codecName = codec == .hevc ? "hevc" : "h264"
+  }
+
+  func append(bytes: [UInt8], frameIndex: Int) async -> Bool {
+    guard bytes.count == width * height else { return false }
+    var pixelBuffer: CVPixelBuffer?
+    if let pool = adaptor.pixelBufferPool {
+      CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixelBuffer)
+    }
+    if pixelBuffer == nil {
+      CVPixelBufferCreate(
+        nil, width, height, kCVPixelFormatType_32BGRA, nil, &pixelBuffer)
+    }
+    guard let buffer = pixelBuffer else { return false }
+    CVPixelBufferLockBaseAddress(buffer, [])
+    if let base = CVPixelBufferGetBaseAddress(buffer) {
+      let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+      let rows = base.assumingMemoryBound(to: UInt8.self)
+      for y in 0..<height {
+        let row = rows.advanced(by: y * bytesPerRow)
+        for x in 0..<width {
+          let value = bytes[y * width + x]
+          let pixel = row.advanced(by: x * 4)
+          pixel[0] = value
+          pixel[1] = value
+          pixel[2] = value
+          pixel[3] = 255
+        }
+      }
+    }
+    CVPixelBufferUnlockBaseAddress(buffer, [])
+    while !input.isReadyForMoreMediaData {
+      if writer.status == .failed || writer.status == .cancelled { return false }
+      try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+    let time = CMTime(seconds: Double(frameIndex) / fps, preferredTimescale: 600)
+    return adaptor.append(buffer, withPresentationTime: time)
+  }
+
+  func finish() async -> Bool {
+    input.markAsFinished()
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      writer.finishWriting {
+        continuation.resume()
+      }
+    }
+    return writer.status == .completed
+  }
+}
+
+// MARK: - Runtime mask provider
+
+/// Serves baked mask CIImages by TAKE-LOCAL SOURCE TIME from the
+/// HEVC mask video. Bracketing baked frames blend on the GPU
+/// (CIDissolveTransition) so slow-motion/60 fps fetches stay
+/// smooth; decodes are exact-frame (tolerance just under half a
+/// baked frame — only the requested frame can qualify, so the
+/// returned frame is unchanged, but the generator need not do a
+/// zero-tolerance seek on the render thread) and LRU-cached.
+/// Hardware decode, random access, tiny cache.
+final class PersonMaskProvider {
+  /// Cache directory name — prune protects live providers.
+  let directoryName: String
+  private var lastStampAt = Date()
+  let width: Int
+  let height: Int
+  let sampleFps: Double
+  let bakedFps: Double
+  let frameCount: Int
+  let durationSeconds: Double
+  private let generator: AVAssetImageGenerator
+  private let decodeLock = NSLock()
+  private let lock = NSLock()
+  private var frameCache: [Int: CIImage] = [:]
+  private var frameOrder: [Int] = []
+  /// Per-baked-frame coverage from the index (no-person guard);
+  /// empty for caches baked before it existed — coverage then
+  /// falls back to measuring decoded frames (frameCoverage).
+  private let bakedCoverage: [Double]
+  private var measuredCoverage: [Int: Double] = [:]
+  /// Baked frames beginning a post-cut shot: snap across them,
+  /// never dissolve two shots into a ghost person.
+  private let cutFrames: Set<Int>
+  /// Measured sampling phase (actual frame pts - nominal grid);
+  /// subtracted so a non-multiple source fps (24/25fps import)
+  /// does not bake a systematic mask lead. ~0 when aligned.
+  private let samplePhaseSeconds: Double
+
+  init?(directory: URL) {
+    guard
+      let data = try? Data(contentsOf: directory.appendingPathComponent("index.json")),
+      let value = try? JSONSerialization.jsonObject(with: data),
+      let dict = value as? [String: Any],
+      (dict["version"] as? NSNumber)?.intValue == PersonMaskEngine.recipeVersion,
+      let width = (dict["width"] as? NSNumber)?.intValue, width > 0,
+      let height = (dict["height"] as? NSNumber)?.intValue, height > 0,
+      let bakedFps = (dict["bakedFps"] as? NSNumber)?.doubleValue, bakedFps > 0,
+      let frameCount = (dict["frameCount"] as? NSNumber)?.intValue, frameCount > 0
+    else { return nil }
+    let videoURL = directory.appendingPathComponent("mask.mov")
+    guard FileManager.default.fileExists(atPath: videoURL.path) else { return nil }
+    self.directoryName = directory.lastPathComponent
+    self.width = width
+    self.height = height
+    self.sampleFps = (dict["sampleFps"] as? NSNumber)?.doubleValue ?? bakedFps / 2
+    self.bakedFps = bakedFps
+    self.frameCount = frameCount
+    self.durationSeconds = (dict["durationSeconds"] as? NSNumber)?.doubleValue
+      ?? Double(frameCount) / bakedFps
+    self.bakedCoverage =
+      (dict["coverage"] as? [Any])?.compactMap { ($0 as? NSNumber)?.doubleValue } ?? []
+    self.cutFrames = Set(
+      (dict["cutFrames"] as? [Any])?.compactMap { ($0 as? NSNumber)?.intValue } ?? [])
+    let phase = (dict["samplePhaseSeconds"] as? NSNumber)?.doubleValue ?? 0
+    self.samplePhaseSeconds = phase.isFinite ? phase : 0
+    let generator = AVAssetImageGenerator(asset: AVURLAsset(url: videoURL))
+    generator.appliesPreferredTrackTransform = false
+    // Just under half a baked frame: the requested frame is the
+    // only one inside the window, so exactness is preserved.
+    let tolerance = CMTime(seconds: 0.49 / bakedFps, preferredTimescale: 600)
+    generator.requestedTimeToleranceBefore = tolerance
+    generator.requestedTimeToleranceAfter = tolerance
+    generator.maximumSize = CGSize(width: width, height: height)
+    self.generator = generator
+  }
+
+  /// True at most once a minute: provider() runs per frame, the
+  /// LRU stamp only needs minute freshness.
+  func shouldStampUsed() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    guard Date().timeIntervalSince(lastStampAt) >= 60 else { return false }
+    lastStampAt = Date()
+    return true
+  }
+
+  /// Interpolated mask at a take-local source time (seconds into
+  /// the take file — never timeline/song time).
+  func maskImage(atSourceTime time: Double) -> CIImage? {
+    guard frameCount > 0, time.isFinite else { return nil }
+    let frameFloat = min(
+      Double(frameCount - 1), max(0, (time - samplePhaseSeconds) * bakedFps))
+    let lower = Int(frameFloat.rounded(.down))
+    let upper = min(lower + 1, frameCount - 1)
+    let fraction = frameFloat - Double(lower)
+    guard let lowerImage = frameImage(index: lower) else { return nil }
+    if upper == lower || fraction <= 0.001 { return lowerImage }
+    if cutFrames.contains(upper) {
+      // Interval crosses a baked scene cut: nearer side wins.
+      if fraction < 0.5 { return lowerImage }
+      return frameImage(index: upper) ?? lowerImage
+    }
+    guard let upperImage = frameImage(index: upper) else { return lowerImage }
+    if fraction >= 0.999 { return upperImage }
+    let blended = lowerImage.applyingFilter(
+      "CIDissolveTransition",
+      parameters: [
+        "inputTargetImage": upperImage,
+        "inputTime": fraction,
+      ]
+    )
+    return blended.cropped(to: lowerImage.extent)
+  }
+
+  /// Matte coverage at a source time for the no-person guard:
+  /// `current` interpolates the bracketing baked frames (matching
+  /// maskImage's blend); `smoothed` means coverage over ±0.2 s.
+  /// Both are pure functions of source time — the guard decision
+  /// cannot flicker with scrub direction or differ preview vs
+  /// export, and the smoothing window is the hysteresis: a
+  /// borderline matte must stay near-zero for ~0.4 s before the
+  /// stage degrades, and recover the same way. Older caches
+  /// without baked coverage measure the bracketing decoded
+  /// frames instead (smoothed = their mean; still deterministic).
+  func coverage(atSourceTime time: Double) -> (current: Double, smoothed: Double) {
+    guard frameCount > 0, time.isFinite else { return (1, 1) }
+    // Same phase-corrected bracketing as maskImage, so the
+    // guard reads the matte that is actually being shown.
+    let frameFloat = min(
+      Double(frameCount - 1), max(0, (time - samplePhaseSeconds) * bakedFps))
+    let lower = Int(frameFloat.rounded(.down))
+    let upper = min(lower + 1, frameCount - 1)
+    let fraction = frameFloat - Double(lower)
+    if bakedCoverage.count >= frameCount {
+      let current =
+        bakedCoverage[lower] * (1 - fraction) + bakedCoverage[upper] * fraction
+      let radius = max(1, Int((0.2 * bakedFps).rounded()))
+      let lo = max(0, lower - radius)
+      let hi = min(frameCount - 1, upper + radius)
+      var sum = 0.0
+      for i in lo...hi { sum += bakedCoverage[i] }
+      return (current, sum / Double(hi - lo + 1))
+    }
+    // Measured fallback: ensure bracketing frames are decoded
+    // (maskImage normally just did), then read their coverage.
+    _ = frameImage(index: lower)
+    if upper != lower { _ = frameImage(index: upper) }
+    lock.lock()
+    let lowerCoverage = measuredCoverage[lower] ?? 1
+    let upperCoverage = measuredCoverage[upper] ?? lowerCoverage
+    lock.unlock()
+    let current = lowerCoverage * (1 - fraction) + upperCoverage * fraction
+    return (current, (lowerCoverage + upperCoverage) / 2)
+  }
+
+  private func frameImage(index: Int) -> CIImage? {
+    lock.lock()
+    if let cached = frameCache[index] {
+      // LRU touch: a hit must not leave the frame first in line
+      // for eviction (re-decode churn while scrubbing a loop).
+      frameOrder.removeAll { $0 == index }
+      frameOrder.append(index)
+      lock.unlock()
+      return cached
+    }
+    lock.unlock()
+    guard index >= 0, index < frameCount else { return nil }
+    // Exact-frame decode; the generator is not thread-safe.
+    decodeLock.lock()
+    let time = CMTime(seconds: Double(index) / bakedFps, preferredTimescale: 600)
+    let decoded = try? generator.copyCGImage(at: time, actualTime: nil)
+    decodeLock.unlock()
+    guard let decoded,
+      let context = CGContext(
+        data: nil, width: width, height: height,
+        bitsPerComponent: 8, bytesPerRow: width,
+        space: CGColorSpaceCreateDeviceGray(),
+        bitmapInfo: CGImageAlphaInfo.none.rawValue)
+    else { return nil }
+    context.draw(decoded, in: CGRect(x: 0, y: 0, width: width, height: height))
+    // Coverage for old caches without baked values, measured on
+    // the gray bytes already in hand (stride-sampled).
+    var coverage: Double?
+    if bakedCoverage.count < frameCount, let data = context.data {
+      let bytes = data.assumingMemoryBound(to: UInt8.self)
+      var sum = 0
+      var count = 0
+      var i = 0
+      let total = width * height
+      while i < total {
+        sum += Int(bytes[i])
+        count += 1
+        i += 4
+      }
+      coverage = Double(sum) / Double(count * 255)
+    }
+    guard let gray = context.makeImage() else { return nil }
+    let image = CIImage(cgImage: gray)
+    lock.lock()
+    if let coverage { measuredCoverage[index] = coverage }
+    frameCache[index] = image
+    frameOrder.append(index)
+    while frameOrder.count > 6, let oldest = frameOrder.first {
+      frameOrder.removeFirst()
+      frameCache.removeValue(forKey: oldest)
+      measuredCoverage.removeValue(forKey: oldest)
+    }
+    lock.unlock()
+    return image
+  }
+
+  /// Drop decoded mask frames (memory warning). The 6-frame cap
+  /// bounds this cache at ~6 × 540×960 gray ≈ 3 MB per provider,
+  /// 8 providers ≈ 25 MB worst case; purging is still the
+  /// cheapest memory to hand back.
+  func purgeFrameCache() {
+    lock.lock()
+    frameCache.removeAll()
+    frameOrder.removeAll()
+    lock.unlock()
+  }
+}

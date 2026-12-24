@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { memo, useMemo, useState, type ReactNode } from 'react';
 import { StyleSheet, Text, View, type TextStyle, type ViewStyle } from 'react-native';
 import Svg, { Polygon } from 'react-native-svg';
 
@@ -8,6 +8,7 @@ import type {
   ResolvedLyricDecor,
   ResolvedLyricStyle,
 } from '../lib/compositor';
+import { lyricMaxLineWidth, safeAreaMetrics } from '../lib/framing';
 import { lyricFontByPostScriptName } from '../lib/lyricFonts';
 
 /**
@@ -23,7 +24,11 @@ import { lyricFontByPostScriptName } from '../lib/lyricFonts';
  * preview == export.
  *
  * Props: the composite lyrics payload, the playhead in composition
- * seconds, and the stage width (font size = sizeRatio × width).
+ * seconds, and the stage size. Font size = sizeRatio × the SHORT
+ * side (safe-area contract, src/lib/framing.ts): portrait/square
+ * is the historical sizeRatio × width exactly, landscape keeps
+ * its 1080p type size. Anchors/insets come from the same metrics
+ * the native burn-in reads — preview == export at every aspect.
  */
 
 const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
@@ -121,16 +126,22 @@ function OutlinedText({
   );
 }
 
-export function LyricsOverlay({
+/** Memoized: positionSeconds legitimately re-renders this at the
+ *  4Hz progress rate (word animation is position-driven), but
+ *  parent re-renders with an unchanged position now bail out. */
+export const LyricsOverlay = memo(function LyricsOverlay({
   lyrics,
   positionSeconds,
   width,
+  height,
 }: {
   lyrics: CompositeLyrics | null;
   /** Playhead, composition seconds. */
   positionSeconds: number;
   /** Stage width in points. */
   width: number;
+  /** Stage height in points; measured when omitted. */
+  height?: number;
 }) {
   const [lineSize, setLineSize] = useState({ w: 0, h: 0 });
   const [stageH, setStageH] = useState(0);
@@ -145,7 +156,11 @@ export function LyricsOverlay({
   const anim = style.animation;
   const decor: ResolvedLyricDecor | undefined = lyrics.decor;
   const lineIndex = lyrics.lines.indexOf(active);
-  const fontSize = Math.max(8, style.sizeRatio * width);
+  // Safe-area metrics for the stage shape. Height unknown (first
+  // frame, no prop) assumes portrait — the historical metrics.
+  const stageHeight = height && height > 0 ? height : stageH > 0 ? stageH : width * (16 / 9);
+  const safe = safeAreaMetrics({ width, height: stageHeight });
+  const fontSize = Math.max(8, style.sizeRatio * safe.ref);
   const font = lyricFontByPostScriptName(style.fontPostScriptName);
   const duration = Math.max(0.01, active.endSeconds - active.startSeconds);
   const tIn = positionSeconds - active.startSeconds;
@@ -304,9 +319,25 @@ export function LyricsOverlay({
         // Comic-burst emphasis: a flagged word stays 25% larger.
         const emphasis = isEmphasisWord(i) ? 1.25 : 1;
         if (positionSeconds < start) unit = { opacity: 0.45, transform: [] };
-        else if (positionSeconds < end)
-          unit = { opacity: 1, transform: [{ scale: anim.emphasisScale * emphasis }] };
-        else unit = { opacity: 1, transform: emphasis === 1 ? [] : [{ scale: emphasis }] };
+        else if (positionSeconds < end) {
+          // Karaoke sweep (Motion-2): the highlight ramps in/out over
+          // 120ms at the word's edges instead of jumping — the native
+          // burn-in interpolates its highlight scale with a CA
+          // animation, so the ramp moves preview closer to export,
+          // not away from it. Same endpoints (0.45 dim, emphasis
+          // scale while sung, full opacity after), just swept.
+          const rampIn = easeOutCubic(clamp01((positionSeconds - start) / 0.12));
+          const scaleRamp = Math.min(
+            rampIn,
+            easeOutCubic(clamp01((end - positionSeconds) / 0.12)),
+          );
+          unit = {
+            // Opacity sweeps up once and stays sung-bright; only the
+            // emphasis scale eases back down at the word's end.
+            opacity: lerp(0.45, 1, rampIn),
+            transform: [{ scale: lerp(1, anim.emphasisScale, scaleRamp) * emphasis }],
+          };
+        } else unit = { opacity: 1, transform: emphasis === 1 ? [] : [{ scale: emphasis }] };
       } else {
         // typewriter
         const start = word.start ?? active.startSeconds + (duration * i) / Math.max(1, words.length);
@@ -371,7 +402,7 @@ export function LyricsOverlay({
       );
   }
 
-  // Emoji row (Extra Styles): the line's stored emoji above the
+  // Emoji row (template decor): the line's stored emoji above the
   // text, inside the line's own animated unit. The 0.25 × font
   // size gap under the emoji matches the native burn-in (Stage 4
   // parity audit — the old preview glued the emoji to the text).
@@ -394,7 +425,7 @@ export function LyricsOverlay({
     </View>
   );
 
-  // Ghost trail (Extra Styles — Echo): a faded copy of the line,
+  // Ghost trail (template decor — Echo): a faded copy of the line,
   // offset down-right behind the live text. The copy shares the
   // line's own animated unit, so it moves with the line exactly
   // like the native burn-in's ghost layers.
@@ -410,7 +441,7 @@ export function LyricsOverlay({
     );
   }
 
-  // Decor frames around the line (Extra Styles). Background shapes
+  // Decor frames around the line (template decor). Background shapes
   // are absolute layers behind the text; the bubble tail and the
   // comic "POW" label hang off the frame.
   if (decor?.kind === 'chat-bubble') {
@@ -423,7 +454,7 @@ export function LyricsOverlay({
           borderRadius: fontSize * 0.5,
           paddingHorizontal: fontSize * 0.55,
           paddingVertical: fontSize * 0.22,
-          transform: [{ translateX: (isSender ? 1 : -1) * width * 0.06 }],
+          transform: [{ translateX: (isSender ? 1 : -1) * safe.ref * 0.06 }],
         }}>
         {content}
         <View
@@ -650,7 +681,7 @@ export function LyricsOverlay({
           borderRadius: fontSize * 0.5,
           paddingHorizontal: fontSize * 0.55,
           paddingVertical: fontSize * 0.22,
-          transform: [{ translateX: (isSender ? 1 : -1) * width * 0.06 }],
+          transform: [{ translateX: (isSender ? 1 : -1) * safe.ref * 0.06 }],
         }}>
         {content}
         <View
@@ -700,9 +731,9 @@ export function LyricsOverlay({
         {
           justifyContent:
             effectivePosition === 'top' ? 'flex-start' : effectivePosition === 'center' ? 'center' : 'flex-end',
-          paddingTop: effectivePosition === 'top' ? width * 0.16 : 0,
-          paddingBottom: effectivePosition === 'bottom' ? width * 0.2 : 0,
-          paddingHorizontal: width * 0.04,
+          paddingTop: effectivePosition === 'top' ? safe.lyricTopInset : 0,
+          paddingBottom: effectivePosition === 'bottom' ? safe.lyricBottomInset : 0,
+          paddingHorizontal: safe.insetX,
           // Fine vertical nudge: fraction of the stage height,
           // positive = up (screen space is y-down) — mirrors the
           // native burn-in's placement exactly.
@@ -717,7 +748,7 @@ export function LyricsOverlay({
           styles.lineBox,
           pillStyle,
           {
-            maxWidth: width * (style.maxWidthRatio ?? 0.88),
+            maxWidth: lyricMaxLineWidth({ width, height: stageHeight }, style.maxWidthRatio ?? 0.88),
             alignItems,
             alignSelf: alignItems,
             // Static rotation (Graffiti decor): on the line box,
@@ -734,7 +765,7 @@ export function LyricsOverlay({
       </View>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   anchor: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, alignItems: 'center' },

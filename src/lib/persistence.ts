@@ -1,6 +1,19 @@
 import { Directory, File, Paths } from 'expo-file-system';
 
-import type { Project, SongLibraryEntry } from '../types';
+import { sanitizeTakeBackground, sanitizeTakeEffectsFields } from './backgrounds';
+import { ASPECT_OPTIONS, sanitizeFraming, sanitizePersonTransform } from './framing';
+import { sanitizeTransitionIn, type Edl } from './edl';
+import { sanitizeKeyframeTracks } from './keyframes';
+import { defaultLyricStyle } from './lyrics';
+import type {
+  AudioTrack,
+  LyricLine,
+  LyricStyle,
+  Project,
+  ProjectLyrics,
+  SongLibraryEntry,
+  Take,
+} from '../types';
 
 /**
  * Project persistence — one JSON file in the app's documents folder.
@@ -15,6 +28,20 @@ import type { Project, SongLibraryEntry } from '../types';
  *
  * All functions are failure-tolerant: persistence must never crash the
  * studio. Callers get null/false and the app keeps running in-memory.
+ *
+ * Hydration is SANITISED, not trusted (docs/audits/error-fallbacks.md):
+ * the file is user-device state written by older builds, interrupted
+ * writes, and future migrations — `JSON.parse(...) as PersistedProjects`
+ * only ever checked `version` + `projects` being an array, so one
+ * malformed project (takes not an array, lyrics.lines a string, an EDL
+ * segment with NaN frames…) sailed through and crashed the first
+ * screen that touched it, on every launch, forever. The sanitiser
+ * below repairs field-by-field: a bad optional field is dropped, a
+ * bad EDL/lyrics object is dropped (the project and its takes survive
+ * and can be re-shuffled / re-detected), and only a project with no
+ * usable id is dropped whole. Valid data passes through untouched —
+ * including manual sync calibration (`syncAdjustFrames`) and unknown
+ * extra keys (legacy-field stripping stays StudioContext's job).
  */
 
 export interface PersistedProjects {
@@ -24,39 +51,507 @@ export interface PersistedProjects {
   /** Song library (songs + their fixed lyrics). Optional: files
    * written before the library existed simply omit it. */
   songLibrary?: SongLibraryEntry[];
-  /** Extra Styles 2.0 recently used style ids, per device, most
-   *  recent first (max 5). Optional: older files omit it. */
-  recentExtraStyleIds?: string[];
+  /** App-level prefs that must survive launches (the other global
+   * prefs are session-only useState in StudioContext). Optional:
+   * older files omit it and defaults apply. `haptics` is the
+   * Settings > Feedback toggle, default ON when absent.
+   * `previewQuality` is Settings > Preview quality, default
+   * 'auto' when absent (preview only; exports always full). */
+  prefs?: { haptics?: boolean; previewQuality?: 'auto' | 'performance' | 'quality' };
 }
 
 const DIR_NAME = 'mvmt';
 const FILE_NAME = 'projects.json';
+const BACKUP_NAME = 'projects.json.bak';
+const TMP_NAME = 'projects.json.tmp';
 
-function projectsFile(): File {
+function projectsDir(): Directory {
   const dir = new Directory(Paths.document, DIR_NAME);
   if (!dir.exists) dir.create({ intermediates: true });
-  return new File(dir, FILE_NAME);
+  return dir;
+}
+
+type LoadAttempt =
+  | { kind: 'ok'; state: PersistedProjects; rawProjectCount: number }
+  | { kind: 'missing' }
+  | { kind: 'corrupt' };
+
+/** Read + parse + sanitise one candidate file. Never throws. */
+async function tryLoadFile(file: File): Promise<LoadAttempt> {
+  try {
+    if (!file.exists) return { kind: 'missing' };
+    const raw = await file.text();
+    if (raw.trim().length === 0) return { kind: 'corrupt' };
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw) as unknown;
+    } catch {
+      return { kind: 'corrupt' };
+    }
+    const state = sanitizePersistedProjects(parsed);
+    if (!state) return { kind: 'corrupt' };
+    const rawProjectCount =
+      isObj(parsed) && Array.isArray(parsed.projects) ? parsed.projects.length : 0;
+    return { kind: 'ok', state, rawProjectCount };
+  } catch {
+    return { kind: 'corrupt' };
+  }
+}
+
+/**
+ * An attempt is usable when it parsed AND didn't silently lose every
+ * project to the sanitiser (raw had projects, none survived — that
+ * file is as good as corrupt; the backup may still hold real data).
+ */
+function isUsable(attempt: LoadAttempt): attempt is Extract<LoadAttempt, { kind: 'ok' }> {
+  return (
+    attempt.kind === 'ok' &&
+    !(attempt.rawProjectCount > 0 && attempt.state.projects.length === 0)
+  );
+}
+
+/**
+ * Preserve an unusable file under a timestamped name before anything
+ * overwrites it, so the data stays recoverable by hand. Best-effort.
+ */
+async function quarantine(file: File, label: string): Promise<void> {
+  try {
+    if (!file.exists) return;
+    const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    await file.copy(new File(projectsDir(), `${label}.corrupt-${stamp}.json`));
+  } catch {
+    /* best-effort; starting fresh still beats crashing */
+  }
 }
 
 export async function loadProjects(): Promise<PersistedProjects | null> {
   try {
-    const file = projectsFile();
-    if (!file.exists) return null;
-    const raw = await file.text();
-    const parsed = JSON.parse(raw) as PersistedProjects;
-    if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.projects)) return null;
-    return parsed;
+    const dir = projectsDir();
+    const main = new File(dir, FILE_NAME);
+    const backup = new File(dir, BACKUP_NAME);
+
+    const mainAttempt = await tryLoadFile(main);
+    // Captured before the isUsable guard narrows the attempt type:
+    // a parsed-but-emptied envelope is still the last resort below.
+    const mainParsed = mainAttempt.kind === 'ok' ? mainAttempt.state : null;
+    if (isUsable(mainAttempt)) return mainAttempt.state;
+
+    // Main is missing/corrupt/emptied-by-sanitiser: fall back to the
+    // last-good backup written by saveProjects. Quarantine the bad
+    // main first — the caller's first debounced save must not
+    // overwrite the only (possibly hand-recoverable) copy.
+    if (mainAttempt.kind !== 'missing') await quarantine(main, 'projects');
+    const backupAttempt = await tryLoadFile(backup);
+    const backupParsed = backupAttempt.kind === 'ok' ? backupAttempt.state : null;
+    if (isUsable(backupAttempt)) return backupAttempt.state;
+    if (backupAttempt.kind === 'corrupt') await quarantine(backup, 'projects.bak');
+
+    // Neither usable: return whichever at least parsed (an empty but
+    // valid envelope), else null and the caller starts fresh — with
+    // both bad files quarantined, that fresh save destroys nothing.
+    return mainParsed ?? backupParsed;
   } catch {
     return null;
   }
 }
 
-export async function saveProjects(state: PersistedProjects): Promise<boolean> {
+/** Saves are serialised: overlapping debounced saves must not race
+ * on the shared .tmp file. */
+let saveChain: Promise<unknown> = Promise.resolve();
+
+export function saveProjects(state: PersistedProjects): Promise<boolean> {
+  const run = saveChain.then(() => saveProjectsNow(state));
+  // The chain itself never rejects, whatever one save does.
+  saveChain = run.catch(() => {});
+  return run;
+}
+
+/**
+ * Atomic save: write the full JSON to projects.json.tmp, verify it
+ * parses back, rename it over projects.json, then refresh
+ * projects.json.bak from the new main. A kill/crash/disk-full at any
+ * point leaves either the old main, the new main, or a good .bak —
+ * never a truncated only-copy. (The previous in-place write could
+ * truncate the sole file mid-write, and didn't even await the
+ * write, so failures were invisible and unhandled.)
+ */
+async function saveProjectsNow(state: PersistedProjects): Promise<boolean> {
+  let tmp: File | null = null;
   try {
-    const file = projectsFile();
-    file.write(JSON.stringify(state));
+    const dir = projectsDir();
+    const main = new File(dir, FILE_NAME);
+    tmp = new File(dir, TMP_NAME);
+    await tmp.write(JSON.stringify(state));
+    // Verify before replacing anything: what landed on disk must
+    // parse and sanitise, or the old main stays untouched.
+    const verify = await tryLoadFile(tmp);
+    if (!isUsable(verify) && state.projects.length > 0) {
+      throw new Error('Written projects file failed verification');
+    }
+    if (verify.kind !== 'ok') throw new Error('Written projects file failed verification');
+    await tmp.move(main, { overwrite: true });
+    tmp = null; // renamed away — nothing to clean up
+    // Refresh the last-good backup from the file just landed. A
+    // failure here does not fail the save: main is already good and
+    // the previous .bak is still a valid (older) fallback.
+    try {
+      await main.copy(new File(dir, BACKUP_NAME), { overwrite: true });
+    } catch (error) {
+      console.error('[persistence] backup refresh failed', error);
+    }
     return true;
-  } catch {
+  } catch (error) {
+    console.error('[persistence] save failed', error);
+    if (tmp) {
+      try {
+        if (tmp.exists) tmp.delete();
+      } catch {
+        /* best effort */
+      }
+    }
     return false;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Hydration sanitiser — pure, exported for tests. Every helper treats its
+// input as `unknown`: nothing from disk is trusted to match its type.
+// ---------------------------------------------------------------------------
+
+type Obj = Record<string, unknown>;
+
+const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
+const isStr = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
+const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const numOr = (v: unknown, fallback: number): number => (isNum(v) ? v : fallback);
+
+/** Keep `key` only when it is a finite number; delete it otherwise. */
+function keepNum(obj: Obj, key: string): void {
+  if (!isNum(obj[key])) delete obj[key];
+}
+function keepBool(obj: Obj, key: string): void {
+  if (typeof obj[key] !== 'boolean') delete obj[key];
+}
+
+function sanitizeTrack(raw: unknown): AudioTrack | null {
+  if (!isObj(raw) || !isStr(raw.uri) || typeof raw.name !== 'string') return null;
+  const track: Obj = { ...raw };
+  if (!isNum(track.durationSeconds) || (track.durationSeconds as number) <= 0) {
+    delete track.durationSeconds;
+  }
+  return track as unknown as AudioTrack;
+}
+
+function sanitizeTake(raw: unknown): Take | null {
+  if (!isObj(raw) || !isStr(raw.id) || !isStr(raw.uri)) return null;
+  const take: Obj = { ...raw };
+  take.createdAt = numOr(raw.createdAt, 0);
+  take.facing = raw.facing === 'front' ? 'front' : 'back';
+  take.trackOffsetSeconds = numOr(raw.trackOffsetSeconds, 0);
+  if (raw.source !== 'recorded' && raw.source !== 'imported') delete take.source;
+  if (
+    raw.syncSource !== 'playerSample' &&
+    raw.syncSource !== 'fileCorrelation' &&
+    raw.syncSource !== 'nativeCapture'
+  ) {
+    delete take.syncSource;
+  }
+  // Optional measured fields: finite numbers pass through EXACTLY
+  // (syncAdjustFrames is Jaizon's manual calibration — never rescale,
+  // round, or drop a valid value); anything else is dropped.
+  for (const key of [
+    'durationSeconds',
+    'width',
+    'height',
+    'fileSizeBytes',
+    'energy',
+    'syncOffsetSeconds',
+    'syncAdjustFrames',
+    'syncConfidence',
+    'syncDriftSeconds',
+    'seq',
+  ]) {
+    keepNum(take, key);
+  }
+  if (typeof take.displayName !== 'string') delete take.displayName;
+  // Person-masking background: malformed = dropped (None), numbers
+  // clamped — see sanitizeTakeBackground.
+  const background = sanitizeTakeBackground(raw.background);
+  if (background) take.background = background;
+  else delete take.background;
+  // Per-take person placement: malformed = dropped (project
+  // framing applies), numbers clamped — sanitizePersonTransform.
+  const personTransform = sanitizePersonTransform(raw.personTransform);
+  if (personTransform) take.personTransform = personTransform;
+  else delete take.personTransform;
+  // Per-take effects stack owners (mask / personEffect /
+  // personEffectLayers / look): each malformed field drops to
+  // absent — the background's embedded mirror, the legacy single
+  // personEffect, or the project look applies instead — and valid
+  // values are clamped, so junk can never be re-saved forever.
+  // (sanitizeTake spreads the raw take above; without this the
+  // stack fields would hydrate exactly as stored.)
+  const effects = sanitizeTakeEffectsFields(raw);
+  if (effects.mask) take.mask = effects.mask;
+  else delete take.mask;
+  if (effects.personEffect) take.personEffect = effects.personEffect;
+  else delete take.personEffect;
+  if (effects.personEffectLayers) take.personEffectLayers = effects.personEffectLayers;
+  else delete take.personEffectLayers;
+  if (effects.look) take.look = effects.look;
+  else delete take.look;
+  return take as unknown as Take;
+}
+
+function sanitizeEdl(raw: unknown): Edl | null {
+  if (!isObj(raw) || raw.version !== 1) return null;
+  if (!isNum(raw.fps) || raw.fps <= 0) return null;
+  if (!isObj(raw.canvas) || !isNum(raw.canvas.width) || !isNum(raw.canvas.height)) return null;
+  if (raw.canvas.width <= 0 || raw.canvas.height <= 0) return null;
+  if (!Array.isArray(raw.segments) || !isNum(raw.totalFrames)) return null;
+  if (!isObj(raw.audio) || !isNum(raw.audio.regionStartFrame) || !isNum(raw.audio.volume)) {
+    return null;
+  }
+  if (raw.audio.uri !== null && !isStr(raw.audio.uri)) return null;
+  const segments: Obj[] = [];
+  for (const [index, seg] of raw.segments.entries()) {
+    if (!isObj(seg) || !isStr(seg.id) || !isStr(seg.takeId)) return null;
+    if (!isNum(seg.timelineStartFrame) || !isNum(seg.sourceStartFrame)) return null;
+    if (!isNum(seg.durationFrames) || seg.durationFrames <= 0) return null;
+    // speed is sanitised at read time by edl.ts (segmentSpeed).
+    // transitionIn is sanitised HERE, at hydration: legacy
+    // dip/crossfade objects pass through unchanged, catalog kinds
+    // and boundary settings (intensity / direction / auto /
+    // background continuity / location jump-cut) are clamped to
+    // known values, unknown kinds drop to a hard cut, and the
+    // first segment's (boundary-less) transition is stripped —
+    // a malformed stored transition can never reach the editor,
+    // the inspector or the render.
+    const segment: Obj = { ...seg };
+    const transitionIn =
+      index === 0
+        ? undefined
+        : sanitizeTransitionIn(seg.transitionIn as Parameters<typeof sanitizeTransitionIn>[0]);
+    if (transitionIn) segment.transitionIn = transitionIn;
+    else delete segment.transitionIn;
+    // Per-clip person placement: malformed = dropped (take /
+    // project framing applies), numbers clamped.
+    const personTransform = sanitizePersonTransform(seg.personTransform);
+    if (personTransform) segment.personTransform = personTransform;
+    else delete segment.personTransform;
+    segments.push(segment);
+  }
+  const edl: Obj = { ...raw, segments };
+  // Aspect mode: unknown = dropped (reads as 9:16, the historical
+  // canvas behaviour); a known mode passes through and the
+  // request builder pins the canvas to its export resolution.
+  if (!ASPECT_OPTIONS.some((o) => o.id === raw.aspect)) delete edl.aspect;
+  return edl as unknown as Edl;
+}
+
+function sanitizeLyricLine(raw: unknown): LyricLine | null {
+  if (!isObj(raw) || !isStr(raw.id) || typeof raw.text !== 'string') return null;
+  if (!isNum(raw.startFrame) || !isNum(raw.endFrame)) return null;
+  const line: Obj = { ...raw };
+  line.startFrame = Math.max(0, raw.startFrame);
+  line.endFrame = Math.max((line.startFrame as number) + 1, raw.endFrame);
+  if (Array.isArray(raw.words)) {
+    const words = raw.words.filter(
+      (w) => isObj(w) && typeof w.text === 'string' && isNum(w.startFrame) && isNum(w.endFrame),
+    );
+    if (words.length > 0) line.words = words;
+    else delete line.words;
+  } else {
+    delete line.words;
+  }
+  if (!isObj(line.decor)) delete line.decor;
+  return line as unknown as LyricLine;
+}
+
+function sanitizeLyricStyle(raw: unknown): LyricStyle {
+  // A malformed style must not cost the user their lines: fall back
+  // field-by-field to the default style.
+  const fallback = defaultLyricStyle();
+  if (!isObj(raw)) return fallback;
+  const style: Obj = { ...fallback, ...raw };
+  if (!isStr(style.fontId)) style.fontId = fallback.fontId;
+  if (!isNum(style.sizeRatio) || style.sizeRatio <= 0) style.sizeRatio = fallback.sizeRatio;
+  if (!isStr(style.color)) style.color = fallback.color;
+  if (style.background !== 'none' && style.background !== 'pill') {
+    style.background = fallback.background;
+  }
+  if (style.position !== 'top' && style.position !== 'center' && style.position !== 'bottom') {
+    style.position = fallback.position;
+  }
+  if (!isStr(style.animationId)) style.animationId = fallback.animationId;
+  if (typeof style.bold !== 'boolean') style.bold = fallback.bold;
+  for (const key of ['strokeWidthRatio', 'verticalOffsetRatio', 'maxWidthRatio']) {
+    keepNum(style, key);
+  }
+  if (!isStr(style.strokeColor)) delete style.strokeColor;
+  if (!isStr(style.backgroundColor)) delete style.backgroundColor;
+  return style as unknown as LyricStyle;
+}
+
+function sanitizeLyrics(raw: unknown): ProjectLyrics | undefined {
+  if (!isObj(raw) || !Array.isArray(raw.lines)) return undefined;
+  const lines = raw.lines
+    .map(sanitizeLyricLine)
+    .filter((l): l is LyricLine => l !== null);
+  const lyrics: Obj = { ...raw, lines, style: sanitizeLyricStyle(raw.style) };
+  for (const key of ['favoriteFontIds', 'favoriteAnimationIds']) {
+    if (Array.isArray(lyrics[key])) {
+      lyrics[key] = (lyrics[key] as unknown[]).filter(isStr);
+    } else {
+      delete lyrics[key];
+    }
+  }
+  keepNum(lyrics, 'offsetFrames');
+  return lyrics as unknown as ProjectLyrics;
+}
+
+function sanitizeProject(raw: unknown): Project | null {
+  if (!isObj(raw) || !isStr(raw.id)) return null;
+  const project: Obj = { ...raw };
+  project.name = isStr(raw.name) ? raw.name : 'Untitled project';
+  project.createdAt = numOr(raw.createdAt, 0);
+  project.updatedAt = numOr(raw.updatedAt, project.createdAt as number);
+  project.track = sanitizeTrack(raw.track);
+  project.trackRegion =
+    isObj(raw.trackRegion) && isNum(raw.trackRegion.startSeconds)
+      ? {
+          startSeconds: Math.max(0, raw.trackRegion.startSeconds),
+          durationSeconds:
+            isNum(raw.trackRegion.durationSeconds) && raw.trackRegion.durationSeconds > 0
+              ? raw.trackRegion.durationSeconds
+              : null,
+        }
+      : { startSeconds: 0, durationSeconds: null };
+  project.takes = Array.isArray(raw.takes)
+    ? raw.takes.map(sanitizeTake).filter((t): t is Take => t !== null)
+    : [];
+  // A structurally bad EDL is dropped, not repaired: guessing at
+  // frames would produce a wrong cut, while null just means
+  // "shuffle again" with takes/track intact.
+  project.edl = sanitizeEdl(raw.edl);
+  project.lastShuffleSequence =
+    Array.isArray(raw.lastShuffleSequence) && raw.lastShuffleSequence.every(isStr)
+      ? raw.lastShuffleSequence
+      : null;
+  project.shuffleFrequency =
+    raw.shuffleFrequency === 'chill' ||
+    raw.shuffleFrequency === 'fast' ||
+    raw.shuffleFrequency === 'rapid'
+      ? raw.shuffleFrequency
+      : 'normal';
+  for (const key of [
+    'watermarkEnabled',
+    'lyricsEnabled',
+    'autoEqEnabled',
+    'mixMasterEnabled',
+  ]) {
+    keepBool(project, key);
+  }
+  const lyrics = sanitizeLyrics(raw.lyrics);
+  if (lyrics) project.lyrics = lyrics;
+  else delete project.lyrics;
+  if (isObj(raw.look) && isStr(raw.look.presetId)) {
+    const look: Obj = { ...raw.look, intensity: numOr(raw.look.intensity, 1) };
+    if (isObj(raw.look.overrides)) {
+      const overrides: Obj = {};
+      for (const [k, v] of Object.entries(raw.look.overrides)) {
+        if (isNum(v)) overrides[k] = v;
+      }
+      look.overrides = overrides;
+    } else {
+      delete look.overrides;
+    }
+    project.look = look;
+  } else {
+    delete project.look;
+  }
+  // mixMasterStages is resolved/sanitised at read time
+  // (resolveMixMasterStageSettings) — only its container shape matters.
+  if (!isObj(project.mixMasterStages)) delete project.mixMasterStages;
+  if (
+    !isObj(raw.mixMasterSource) ||
+    !isStr(raw.mixMasterSource.uri) ||
+    typeof raw.mixMasterSource.name !== 'string'
+  ) {
+    delete project.mixMasterSource;
+  }
+  // Framing: repaired field-by-field (bad aspect → 9:16, numbers
+  // clamped); absent stays absent so old projects keep defaults.
+  if (raw.framing !== undefined) project.framing = sanitizeFraming(raw.framing);
+  // Keyframes: sparse song-frame tracks; malformed/empty drops to
+  // absent (= static), so pre-keyframe projects hydrate unchanged.
+  const keyframes = sanitizeKeyframeTracks(raw.keyframes);
+  if (keyframes) project.keyframes = keyframes;
+  else delete project.keyframes;
+  keepNum(project, 'exportedAt');
+  return project as unknown as Project;
+}
+
+function sanitizeLibraryEntry(raw: unknown): SongLibraryEntry | null {
+  if (!isObj(raw) || !isStr(raw.key) || !isStr(raw.uri)) return null;
+  const lyrics = sanitizeLyrics(raw.lyrics);
+  if (!lyrics) return null;
+  const entry: Obj = { ...raw, lyrics };
+  entry.name = typeof raw.name === 'string' ? raw.name : '';
+  entry.updatedAt = numOr(raw.updatedAt, 0);
+  if (!isNum(entry.durationSeconds) || (entry.durationSeconds as number) <= 0) {
+    delete entry.durationSeconds;
+  }
+  return entry as unknown as SongLibraryEntry;
+}
+
+/**
+ * Validate/repair a parsed projects file. Returns null only when the
+ * envelope itself is unusable (not an object, wrong version, projects
+ * not an array) — the caller then starts fresh in-memory. Individual
+ * bad projects/entries are dropped or repaired, never fatal.
+ */
+export function sanitizePersistedProjects(raw: unknown): PersistedProjects | null {
+  if (!isObj(raw) || raw.version !== 1 || !Array.isArray(raw.projects)) return null;
+  const seen = new Set<string>();
+  const projects: Project[] = [];
+  for (const entry of raw.projects) {
+    const project = sanitizeProject(entry);
+    // Duplicate ids would break list keys and active-project lookup.
+    if (!project || seen.has(project.id)) continue;
+    seen.add(project.id);
+    projects.push(project);
+  }
+  const songLibrary = Array.isArray(raw.songLibrary)
+    ? raw.songLibrary
+        .map(sanitizeLibraryEntry)
+        .filter((e): e is SongLibraryEntry => e !== null)
+    : undefined;
+  // App prefs: only real values survive; anything else drops to
+  // the default (haptics ON, preview quality auto) rather than
+  // failing hydration.
+  const prefs = isObj(raw.prefs)
+    ? {
+        ...(typeof raw.prefs.haptics === 'boolean'
+          ? { haptics: raw.prefs.haptics }
+          : {}),
+        ...(raw.prefs.previewQuality === 'auto' ||
+        raw.prefs.previewQuality === 'performance' ||
+        raw.prefs.previewQuality === 'quality'
+          ? {
+              previewQuality: raw.prefs.previewQuality as
+                | 'auto'
+                | 'performance'
+                | 'quality',
+            }
+          : {}),
+      }
+    : undefined;
+  return {
+    version: 1,
+    projects,
+    activeProjectId: isStr(raw.activeProjectId) ? raw.activeProjectId : null,
+    ...(songLibrary ? { songLibrary } : {}),
+    ...(prefs ? { prefs } : {}),
+  };
 }

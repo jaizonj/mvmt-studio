@@ -1,0 +1,1281 @@
+/**
+ * Person render effects (Editor → Background → Person).
+ *
+ * How the masked person themselves is rendered over the replacement
+ * background (poster, location, photo or video plate):
+ *
+ *   'normal'       — the person as filmed (light-matched). Default;
+ *                    stored config omits `render` entirely, and the
+ *                    bridge payload omits it too (byte-identical to
+ *                    the pre-feature shape).
+ *   'silhouette'   — one solid colour (the colour picker value),
+ *                    shape only. No facial/clothing detail at all.
+ *   'stencil'      — high-contrast posterize: foreground luminance is
+ *                    contrasted around `threshold` and quantised into
+ *                    `levels` flat bands (2 = pure two-tone stencil),
+ *                    each band mapped shadow → highlight colour.
+ *   'duotone'      — smooth version: luminance through a gentle
+ *                    S-curve, mapped shadow → highlight colour.
+ *   'halftone'     — newsprint dots: luminance → ink coverage, dots
+ *                    of `halftoneInkColor` on `halftonePaperColor`
+ *                    inside the matte (dot grid `halftoneDotSize` px
+ *                    at 1080 canvas width, rotated `halftoneAngle`°).
+ *   'neon-outline' — person as filmed, ringed by a `neonColor`
+ *                    outline (`neonOutlineWidth`) with an outer glow
+ *                    (`neonGlowRadius` / `neonGlowIntensity`).
+ *   'rgb-split'    — person as filmed with the red/blue channels
+ *                    shifted ±`rgbOffset` px (at 1080w) along
+ *                    `rgbAngle`° (green stays put) — chromatic fringe.
+ *   'posterize'    — luminance quantised into `levels` bands, each
+ *                    band a flat `posterizePalette` colour (bands
+ *                    sample the palette stops, darkest → lightest).
+ *   'ink-splatter' — person as filmed, matte edge dissolving into
+ *                    deterministic `splatterColor` ink droplets:
+ *                    `splatterAmount` = how far the erosion eats in /
+ *                    how far droplets scatter, `splatterScale` =
+ *                    droplet size multiplier. No randomness / time —
+ *                    a fixed hash of position, so preview == export.
+ *   'sticker'      — person as filmed with a die-cut outline ring
+ *                    (`stickerOutlineColor`, `stickerOutlineWidth` px
+ *                    at 1080w) hugging the matte.
+ *   'echo-clone'   — `echoCount` solid `echoColor` silhouette clones
+ *                    trailing behind the person as filmed, each step
+ *                    offset (`echoOffsetX`, `echoOffsetY`) px at 1080w
+ *                    from the previous, fading from `echoOpacity`.
+ *
+ * This file is the shared spec: config shape, defaults, hydration
+ * guard, colour presets for the picker, and the exact tone math.
+ * The native record uses different mode ids / field names —
+ * personRenderPayload (below) is the single JS→native translation
+ * point; never send this config shape across the bridge as-is.
+ * The native renderer (modules/mvmt-compositor/ios/
+ * PosterStencil.swift) implements the same math and composites
+ * through the refined core/soft matte (MaskEdgeQuality.swift), so
+ * preview and export are pixel-identical for the same frame/config —
+ * the math here exists for UI previews (swatch gradients) and tests.
+ * Keep the two in sync. All px sizes are at a 1080-wide canvas;
+ * native scales by canvasWidth/1080 so the look is resolution-
+ * independent and preview/export agree at any render size.
+ *
+ * NO-BLEED INVARIANT (native side): for the synthesised-colour modes
+ * (silhouette/stencil/duotone/halftone/posterize, echo clones)
+ * subject colour comes from luminance only (or a constant) —
+ * foreground chroma never reaches the output, so the old room cannot
+ * fringe through. The matte core is solid (alpha exactly 1 inside
+ * the body), so the background contributes nothing there; only the
+ * anti-aliased edge band mixes subject colour with the NEW
+ * background. Photo modes (neon-outline/rgb-split/ink-splatter/
+ * sticker/echo-clone subject) keep the filmed person inside the
+ * matte core exactly like 'normal' — their added graphics (outline,
+ * glow, droplets, clones) are synthesised constants outside it.
+ */
+
+export type PersonRenderMode =
+  | 'normal'
+  | 'silhouette'
+  | 'stencil'
+  | 'duotone'
+  | 'halftone'
+  | 'neon-outline'
+  | 'rgb-split'
+  | 'posterize'
+  | 'ink-splatter'
+  | 'sticker'
+  | 'echo-clone';
+
+/** Every mode that actually restyles the person ('normal' = off). */
+export type PersonEffectMode = Exclude<PersonRenderMode, 'normal'>;
+
+export interface PersonRenderConfig {
+  mode: PersonRenderMode;
+  /** Silhouette fill colour, #RRGGBB (colour picker). */
+  color: string;
+  /** Stencil/duotone colour for the darkest band / shadows. */
+  shadowColor: string;
+  /** Stencil/duotone colour for the lightest band / highlights. */
+  highlightColor: string;
+  /** Luminance pivot 0..1 the contrast curve turns around
+   *  (stencil/duotone/halftone/posterize). */
+  threshold: number;
+  /** Contrast multiplier around the threshold (0.25..4). Stencil
+   *  defaults high (hard bands), duotone gentle. */
+  contrast: number;
+  /** Band count for stencil/posterize, 2..8 (stencil 2 = two-tone). */
+  levels: number;
+  /** Band/dot-edge anti-aliasing width, fraction of one band
+   *  (0..0.5). 0 = razor-hard, higher = softer steps. */
+  softness: number;
+  /** Swap shadow/highlight (negative stencil); halftone/posterize
+   *  invert their tone/palette order the same way. */
+  invert: boolean;
+  /** Subject opacity over the plate, 0..1 (ghost silhouette < 1). */
+  opacity: number;
+  /** Halftone dot ink, #RRGGBB. */
+  halftoneInkColor: string;
+  /** Halftone paper (light areas inside the matte), #RRGGBB. */
+  halftonePaperColor: string;
+  /** Halftone dot grid pitch, px at 1080 canvas width (4..48). */
+  halftoneDotSize: number;
+  /** Halftone screen angle, degrees (-90..90; 45 = classic). */
+  halftoneAngle: number;
+  /** Neon outline + glow colour, #RRGGBB. */
+  neonColor: string;
+  /** Neon outline ring width, px at 1080w (1..24). */
+  neonOutlineWidth: number;
+  /** Neon outer-glow falloff radius, px at 1080w (0..80; 0 = none). */
+  neonGlowRadius: number;
+  /** Neon glow strength at the outline, 0..1. */
+  neonGlowIntensity: number;
+  /** RGB-split channel shift, px at 1080w (0..48; R +offset, B −offset). */
+  rgbOffset: number;
+  /** RGB-split axis angle, degrees (-180..180; 0 = horizontal). */
+  rgbAngle: number;
+  /** Posterize palette stops, darkest → lightest, #RRGGBB each
+   *  (2..8 stops). Bands sample the nearest stop, so changing
+   *  `levels` never destroys the palette; applying a palette preset
+   *  sets levels = stops for exact flat bands. */
+  posterizePalette: string[];
+  /** Ink-splatter droplet colour, #RRGGBB. */
+  splatterColor: string;
+  /** Ink-splatter edge erosion / scatter amount, 0..1. */
+  splatterAmount: number;
+  /** Ink-splatter droplet size multiplier, 0.25..3. */
+  splatterScale: number;
+  /** Sticker die-cut outline colour, #RRGGBB. */
+  stickerOutlineColor: string;
+  /** Sticker outline width, px at 1080w (0..48; 0 = no outline). */
+  stickerOutlineWidth: number;
+  /** Echo clone count behind the subject, 1..6. */
+  echoCount: number;
+  /** Echo per-step x offset, px at 1080w (-120..120, +right). */
+  echoOffsetX: number;
+  /** Echo per-step y offset, px at 1080w (-120..120, +down). */
+  echoOffsetY: number;
+  /** Echo nearest-clone opacity, 0..1 (farther clones fade ×0.65/step). */
+  echoOpacity: number;
+  /** Echo clone silhouette colour, #RRGGBB. */
+  echoColor: string;
+}
+
+export const PERSON_RENDER_MODES: readonly PersonRenderMode[] = [
+  'normal',
+  'silhouette',
+  'stencil',
+  'duotone',
+  'halftone',
+  'neon-outline',
+  'rgb-split',
+  'posterize',
+  'ink-splatter',
+  'sticker',
+  'echo-clone',
+];
+
+export const PERSON_EFFECT_MODES: readonly PersonEffectMode[] = [
+  'silhouette',
+  'stencil',
+  'duotone',
+  'halftone',
+  'neon-outline',
+  'rgb-split',
+  'posterize',
+  'ink-splatter',
+  'sticker',
+  'echo-clone',
+];
+
+export function isPersonEffectMode(value: unknown): value is PersonEffectMode {
+  return (
+    typeof value === 'string' &&
+    (PERSON_EFFECT_MODES as readonly string[]).includes(value)
+  );
+}
+
+export interface PersonRenderModeMeta {
+  mode: PersonRenderMode;
+  label: string;
+  blurb: string;
+}
+
+/** Picker labels/order — Natural first, then the ten effects. */
+export const PERSON_RENDER_MODE_META: readonly PersonRenderModeMeta[] = [
+  { mode: 'normal', label: 'Natural', blurb: 'Person as filmed' },
+  { mode: 'silhouette', label: 'Silhouette', blurb: 'One solid colour, shape only' },
+  { mode: 'stencil', label: 'Stencil', blurb: 'Hard two-tone poster bands' },
+  { mode: 'duotone', label: 'Duotone', blurb: 'Smooth shadow-to-highlight wash' },
+  { mode: 'halftone', label: 'Halftone', blurb: 'Newsprint ink dots on paper' },
+  { mode: 'neon-outline', label: 'Neon', blurb: 'Glowing outline around you' },
+  { mode: 'rgb-split', label: 'RGB Split', blurb: 'Chromatic channel fringe' },
+  { mode: 'posterize', label: 'Posterize', blurb: 'Flat multi-colour palette bands' },
+  { mode: 'ink-splatter', label: 'Splatter', blurb: 'Edges dissolve into ink' },
+  { mode: 'sticker', label: 'Sticker', blurb: 'Die-cut outline, peel-and-stick' },
+  { mode: 'echo-clone', label: 'Echo', blurb: 'Shadow clones trailing behind' },
+];
+
+/** Default posterize palette — black/red/orange/cream poster ramp. */
+export const DEFAULT_POSTERIZE_PALETTE: readonly string[] = [
+  '#101014',
+  '#6E1423',
+  '#E63946',
+  '#F2994A',
+  '#F4E9D8',
+];
+
+/**
+ * Shared base every mode starts from; per-mode defaults override the
+ * fields that mode actually uses. A resolved config always carries
+ * every field, so switching modes keeps the other modes' tweaks and
+ * the bridge payload is one uniform fully-resolved block.
+ */
+const BASE_DEFAULTS: PersonRenderConfig = {
+  mode: 'normal',
+  color: '#101014',
+  shadowColor: '#0A0A0C',
+  highlightColor: '#F4E9D8',
+  threshold: 0.5,
+  contrast: 1,
+  levels: 2,
+  softness: 0.15,
+  invert: false,
+  opacity: 1,
+  halftoneInkColor: '#101014',
+  halftonePaperColor: '#F4E9D8',
+  halftoneDotSize: 14,
+  halftoneAngle: 45,
+  neonColor: '#FF2E88',
+  neonOutlineWidth: 6,
+  neonGlowRadius: 28,
+  neonGlowIntensity: 0.85,
+  rgbOffset: 14,
+  rgbAngle: 0,
+  posterizePalette: [...DEFAULT_POSTERIZE_PALETTE],
+  splatterColor: '#E63946',
+  splatterAmount: 0.55,
+  splatterScale: 1,
+  stickerOutlineColor: '#FFFFFF',
+  stickerOutlineWidth: 14,
+  echoCount: 3,
+  echoOffsetX: -36,
+  echoOffsetY: 18,
+  echoOpacity: 0.45,
+  echoColor: '#2D1B4E',
+};
+
+const withMode = (
+  mode: PersonRenderMode,
+  patch: Partial<PersonRenderConfig>,
+): PersonRenderConfig => ({
+  ...BASE_DEFAULTS,
+  posterizePalette: [...BASE_DEFAULTS.posterizePalette],
+  ...patch,
+  mode,
+});
+
+/** Defaults per mode — what selecting the mode in the UI starts from.
+ *  Tuned to the reference vibe: hard black/cream stencil, red ink
+ *  splatter + halftone dots, black silhouette over neon colour. */
+export const PERSON_RENDER_DEFAULTS: Record<PersonRenderMode, PersonRenderConfig> = {
+  normal: withMode('normal', {}),
+  silhouette: withMode('silhouette', {}),
+  stencil: withMode('stencil', { contrast: 2.2, softness: 0.12 }),
+  duotone: withMode('duotone', {
+    shadowColor: '#2D1B4E',
+    highlightColor: '#FFD9A0',
+    contrast: 1.15,
+  }),
+  halftone: withMode('halftone', { contrast: 1.35, softness: 0.2 }),
+  'neon-outline': withMode('neon-outline', {}),
+  'rgb-split': withMode('rgb-split', {}),
+  posterize: withMode('posterize', { contrast: 1.25, levels: 5, softness: 0.08 }),
+  'ink-splatter': withMode('ink-splatter', {}),
+  sticker: withMode('sticker', {}),
+  'echo-clone': withMode('echo-clone', {}),
+};
+
+/** Silhouette colour-picker swatches (free hex still allowed). */
+export const SILHOUETTE_COLORS: readonly string[] = [
+  '#101014', '#F4E9D8', '#FF2E88', '#00C2D1', '#FF7E3D',
+  '#C9F36B', '#6E1423', '#1B2A6B', '#FFFFFF', '#000000',
+];
+
+/** Neon outline/glow swatches. */
+export const NEON_COLORS: readonly string[] = [
+  '#FF2E88', '#00E5FF', '#C9F36B', '#FF7E3D', '#B26BFF',
+  '#FFE93D', '#FF3B30', '#3DFF88', '#FFFFFF',
+];
+
+/** Sticker outline swatches (white first — the classic die-cut). */
+export const STICKER_OUTLINE_COLORS: readonly string[] = [
+  '#FFFFFF', '#101014', '#F4E9D8', '#FF2E88', '#00C2D1',
+  '#C9F36B', '#FF7E3D', '#FFE93D',
+];
+
+export interface DuotonePreset {
+  id: string;
+  label: string;
+  shadowColor: string;
+  highlightColor: string;
+}
+
+/** Shadow/highlight pairs for stencil + duotone (picker presets). */
+export const DUOTONE_PRESETS: readonly DuotonePreset[] = [
+  { id: 'noir', label: 'Noir', shadowColor: '#0A0A0C', highlightColor: '#F4E9D8' },
+  { id: 'sunset', label: 'Sunset', shadowColor: '#2D1B4E', highlightColor: '#FFD9A0' },
+  { id: 'teal-pop', label: 'Teal Pop', shadowColor: '#00333A', highlightColor: '#FF7E3D' },
+  { id: 'rose', label: 'Rose', shadowColor: '#6E1423', highlightColor: '#F7A8B8' },
+  { id: 'acid', label: 'Acid', shadowColor: '#101408', highlightColor: '#C9F36B' },
+  { id: 'blueprint', label: 'Blueprint', shadowColor: '#0B1E4B', highlightColor: '#BFE3FF' },
+  { id: 'newsprint', label: 'Newsprint', shadowColor: '#1A1A1A', highlightColor: '#EDE6D6' },
+  { id: 'neon', label: 'Neon', shadowColor: '#12002E', highlightColor: '#FF2E88' },
+];
+
+export interface HalftonePreset {
+  id: string;
+  label: string;
+  halftoneInkColor: string;
+  halftonePaperColor: string;
+  halftoneDotSize: number;
+  halftoneAngle: number;
+}
+
+export const HALFTONE_PRESETS: readonly HalftonePreset[] = [
+  { id: 'newsprint', label: 'Newsprint', halftoneInkColor: '#101014', halftonePaperColor: '#F4E9D8', halftoneDotSize: 14, halftoneAngle: 45 },
+  { id: 'red-ink', label: 'Red Ink', halftoneInkColor: '#E63946', halftonePaperColor: '#FFFFFF', halftoneDotSize: 16, halftoneAngle: 30 },
+  { id: 'cyan-pop', label: 'Cyan Pop', halftoneInkColor: '#00A0AF', halftonePaperColor: '#FFF3D6', halftoneDotSize: 18, halftoneAngle: 15 },
+  { id: 'fine', label: 'Fine', halftoneInkColor: '#1A1A1A', halftonePaperColor: '#EDE6D6', halftoneDotSize: 8, halftoneAngle: 45 },
+  { id: 'chunky', label: 'Chunky', halftoneInkColor: '#101014', halftonePaperColor: '#FFD9A0', halftoneDotSize: 26, halftoneAngle: 45 },
+  { id: 'acid-dots', label: 'Acid Dots', halftoneInkColor: '#101408', halftonePaperColor: '#C9F36B', halftoneDotSize: 16, halftoneAngle: 60 },
+];
+
+export interface NeonPreset {
+  id: string;
+  label: string;
+  neonColor: string;
+  neonOutlineWidth: number;
+  neonGlowRadius: number;
+  neonGlowIntensity: number;
+}
+
+export const NEON_PRESETS: readonly NeonPreset[] = [
+  { id: 'hot-pink', label: 'Hot Pink', neonColor: '#FF2E88', neonOutlineWidth: 6, neonGlowRadius: 28, neonGlowIntensity: 0.85 },
+  { id: 'cyan-sign', label: 'Cyan Sign', neonColor: '#00E5FF', neonOutlineWidth: 5, neonGlowRadius: 34, neonGlowIntensity: 0.9 },
+  { id: 'acid-glow', label: 'Acid Glow', neonColor: '#C9F36B', neonOutlineWidth: 6, neonGlowRadius: 24, neonGlowIntensity: 0.8 },
+  { id: 'violet', label: 'Violet', neonColor: '#B26BFF', neonOutlineWidth: 7, neonGlowRadius: 40, neonGlowIntensity: 0.95 },
+  { id: 'thin-line', label: 'Thin Line', neonColor: '#FFFFFF', neonOutlineWidth: 3, neonGlowRadius: 12, neonGlowIntensity: 0.55 },
+];
+
+export interface RgbSplitPreset {
+  id: string;
+  label: string;
+  rgbOffset: number;
+  rgbAngle: number;
+}
+
+export const RGB_SPLIT_PRESETS: readonly RgbSplitPreset[] = [
+  { id: 'classic', label: 'Classic', rgbOffset: 14, rgbAngle: 0 },
+  { id: 'subtle', label: 'Subtle', rgbOffset: 6, rgbAngle: 0 },
+  { id: 'glitch', label: 'Glitch', rgbOffset: 28, rgbAngle: 0 },
+  { id: 'diagonal', label: 'Diagonal', rgbOffset: 18, rgbAngle: -30 },
+  { id: 'vertical', label: 'Vertical', rgbOffset: 16, rgbAngle: 90 },
+];
+
+export interface PosterizePalettePreset {
+  id: string;
+  label: string;
+  /** Applying a palette also sets levels = palette.length. */
+  posterizePalette: string[];
+}
+
+export const POSTERIZE_PALETTES: readonly PosterizePalettePreset[] = [
+  { id: 'poster-red', label: 'Poster Red', posterizePalette: [...DEFAULT_POSTERIZE_PALETTE] },
+  { id: 'newsprint', label: 'Newsprint', posterizePalette: ['#0A0A0C', '#5A5A5E', '#A8A29A', '#F4E9D8'] },
+  { id: 'sunset', label: 'Sunset', posterizePalette: ['#2D1B4E', '#6E1423', '#E63946', '#FF7E3D', '#FFD9A0'] },
+  { id: 'acid', label: 'Acid', posterizePalette: ['#101408', '#3E6212', '#84CC16', '#C9F36B'] },
+  { id: 'blueprint', label: 'Blueprint', posterizePalette: ['#0B1E4B', '#155E9C', '#00C2D1', '#BFE3FF'] },
+  { id: 'candy', label: 'Candy', posterizePalette: ['#12002E', '#FF2E88', '#FF7E3D', '#FFE93D', '#FFFFFF'] },
+  { id: 'teal-pop', label: 'Teal Pop', posterizePalette: ['#00333A', '#00A0AF', '#7FE7DC', '#FF7E3D', '#FFF3D6'] },
+];
+
+export interface SplatterPreset {
+  id: string;
+  label: string;
+  splatterColor: string;
+  splatterAmount: number;
+  splatterScale: number;
+}
+
+export const SPLATTER_PRESETS: readonly SplatterPreset[] = [
+  { id: 'red-ink', label: 'Red Ink', splatterColor: '#E63946', splatterAmount: 0.55, splatterScale: 1 },
+  { id: 'black-ink', label: 'Black Ink', splatterColor: '#101014', splatterAmount: 0.6, splatterScale: 1.1 },
+  { id: 'light-dust', label: 'Light Dust', splatterColor: '#101014', splatterAmount: 0.3, splatterScale: 0.6 },
+  { id: 'heavy', label: 'Heavy', splatterColor: '#6E1423', splatterAmount: 0.85, splatterScale: 1.6 },
+  { id: 'cyan-spray', label: 'Cyan Spray', splatterColor: '#00A0AF', splatterAmount: 0.5, splatterScale: 0.8 },
+];
+
+export interface StickerPreset {
+  id: string;
+  label: string;
+  stickerOutlineColor: string;
+  stickerOutlineWidth: number;
+}
+
+export const STICKER_PRESETS: readonly StickerPreset[] = [
+  { id: 'classic', label: 'Classic', stickerOutlineColor: '#FFFFFF', stickerOutlineWidth: 14 },
+  { id: 'bold', label: 'Bold', stickerOutlineColor: '#FFFFFF', stickerOutlineWidth: 24 },
+  { id: 'thin', label: 'Thin', stickerOutlineColor: '#FFFFFF', stickerOutlineWidth: 7 },
+  { id: 'black-edge', label: 'Black Edge', stickerOutlineColor: '#101014', stickerOutlineWidth: 12 },
+  { id: 'pink-pop', label: 'Pink Pop', stickerOutlineColor: '#FF2E88', stickerOutlineWidth: 16 },
+];
+
+export interface EchoPreset {
+  id: string;
+  label: string;
+  echoColor: string;
+  echoCount: number;
+  echoOffsetX: number;
+  echoOffsetY: number;
+  echoOpacity: number;
+}
+
+export const ECHO_PRESETS: readonly EchoPreset[] = [
+  { id: 'violet-trail', label: 'Violet Trail', echoColor: '#2D1B4E', echoCount: 3, echoOffsetX: -36, echoOffsetY: 18, echoOpacity: 0.45 },
+  { id: 'pink-echo', label: 'Pink Echo', echoColor: '#FF2E88', echoCount: 3, echoOffsetX: -40, echoOffsetY: 0, echoOpacity: 0.4 },
+  { id: 'cyan-echo', label: 'Cyan Echo', echoColor: '#00C2D1', echoCount: 4, echoOffsetX: 34, echoOffsetY: 14, echoOpacity: 0.38 },
+  { id: 'ghost-stack', label: 'Ghost Stack', echoColor: '#101014', echoCount: 5, echoOffsetX: -22, echoOffsetY: -16, echoOpacity: 0.32 },
+  { id: 'single-shadow', label: 'Single Shadow', echoColor: '#101014', echoCount: 1, echoOffsetX: -28, echoOffsetY: 24, echoOpacity: 0.55 },
+];
+
+const HEX = /^#[0-9a-fA-F]{6}$/;
+
+export function isHexColor(value: unknown): value is string {
+  return typeof value === 'string' && HEX.test(value);
+}
+
+const clamp = (v: unknown, fallback: number, lo: number, hi: number): number =>
+  typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : fallback;
+
+const clampInt = (v: unknown, fallback: number, lo: number, hi: number): number =>
+  Math.round(clamp(v, fallback, lo, hi));
+
+const hexOr = (v: unknown, fallback: string): string =>
+  isHexColor(v) ? v.toUpperCase() : fallback;
+
+export function hexToRgb(hex: string): { r: number; g: number; b: number } {
+  const n = Number.parseInt(hex.slice(1), 16);
+  return { r: ((n >> 16) & 0xff) / 255, g: ((n >> 8) & 0xff) / 255, b: (n & 0xff) / 255 };
+}
+
+const clamp01 = (v: number): number => Math.min(1, Math.max(0, v));
+
+export function rgbToHex(r: number, g: number, b: number): string {
+  const channel = (v: number): string =>
+    Math.round(clamp01(v) * 255)
+      .toString(16)
+      .padStart(2, '0')
+      .toUpperCase();
+  return `#${channel(r)}${channel(g)}${channel(b)}`;
+}
+
+/**
+ * Resolve stored posterize palette stops: valid hex entries kept
+ * (uppercased, capped at 8); a single stop duplicates to a pair;
+ * nothing usable falls back to the default palette. Stops are
+ * independent of `levels` — bands sample them (paletteColorForBand)
+ * so the levels slider never destroys a chosen palette. Idempotent.
+ */
+export function resolvePosterizePalette(raw: unknown): string[] {
+  const valid = Array.isArray(raw)
+    ? raw.filter(isHexColor).map((c) => c.toUpperCase()).slice(0, 8)
+    : [];
+  if (valid.length === 0) return [...DEFAULT_POSTERIZE_PALETTE];
+  if (valid.length === 1) return [valid[0], valid[0]];
+  return valid;
+}
+
+/** Palette colour for band `band` of `levels`: nearest stop along
+ *  the darkest→lightest ramp (exact stop when stops === levels). */
+export function paletteColorForBand(
+  palette: readonly string[],
+  band: number,
+  levels: number,
+): string {
+  const stops = resolvePosterizePalette(palette);
+  const bands = Math.max(2, Math.round(levels));
+  const clampedBand = Math.min(bands - 1, Math.max(0, Math.round(band)));
+  const idx = Math.round((clampedBand / (bands - 1)) * (stops.length - 1));
+  return stops[idx];
+}
+
+/**
+ * Hydration guard: malformed stored render config is dropped
+ * (undefined = normal person), never trusted. A valid config comes
+ * back fully resolved — every field present, numbers clamped,
+ * colours validated against the mode defaults, palette stops
+ * validated to 2..8 hex colours. 'normal'/absent/unknown resolves
+ * to undefined so stored
+ * projects and bridge requests stay byte-identical to the
+ * pre-feature shape when the feature is off.
+ */
+export function sanitizePersonRender(raw: unknown): PersonRenderConfig | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  if (!isPersonEffectMode(r.mode)) return undefined;
+  const mode = r.mode;
+  const d = PERSON_RENDER_DEFAULTS[mode];
+  const levels = clampInt(r.levels, d.levels, 2, 8);
+  return {
+    mode,
+    color: hexOr(r.color, d.color),
+    shadowColor: hexOr(r.shadowColor, d.shadowColor),
+    highlightColor: hexOr(r.highlightColor, d.highlightColor),
+    threshold: clamp(r.threshold, d.threshold, 0, 1),
+    contrast: clamp(r.contrast, d.contrast, 0.25, 4),
+    levels,
+    softness: clamp(r.softness, d.softness, 0, 0.5),
+    invert: typeof r.invert === 'boolean' ? r.invert : d.invert,
+    opacity: clamp(r.opacity, d.opacity, 0, 1),
+    halftoneInkColor: hexOr(r.halftoneInkColor, d.halftoneInkColor),
+    halftonePaperColor: hexOr(r.halftonePaperColor, d.halftonePaperColor),
+    halftoneDotSize: clamp(r.halftoneDotSize, d.halftoneDotSize, 4, 48),
+    halftoneAngle: clamp(r.halftoneAngle, d.halftoneAngle, -90, 90),
+    neonColor: hexOr(r.neonColor, d.neonColor),
+    neonOutlineWidth: clamp(r.neonOutlineWidth, d.neonOutlineWidth, 1, 24),
+    neonGlowRadius: clamp(r.neonGlowRadius, d.neonGlowRadius, 0, 80),
+    neonGlowIntensity: clamp(r.neonGlowIntensity, d.neonGlowIntensity, 0, 1),
+    rgbOffset: clamp(r.rgbOffset, d.rgbOffset, 0, 48),
+    rgbAngle: clamp(r.rgbAngle, d.rgbAngle, -180, 180),
+    posterizePalette: resolvePosterizePalette(r.posterizePalette),
+    splatterColor: hexOr(r.splatterColor, d.splatterColor),
+    splatterAmount: clamp(r.splatterAmount, d.splatterAmount, 0, 1),
+    splatterScale: clamp(r.splatterScale, d.splatterScale, 0.25, 3),
+    stickerOutlineColor: hexOr(r.stickerOutlineColor, d.stickerOutlineColor),
+    stickerOutlineWidth: clamp(r.stickerOutlineWidth, d.stickerOutlineWidth, 0, 48),
+    echoCount: clampInt(r.echoCount, d.echoCount, 1, 6),
+    echoOffsetX: clamp(r.echoOffsetX, d.echoOffsetX, -120, 120),
+    echoOffsetY: clamp(r.echoOffsetY, d.echoOffsetY, -120, 120),
+    echoOpacity: clamp(r.echoOpacity, d.echoOpacity, 0, 1),
+    echoColor: hexOr(r.echoColor, d.echoColor),
+  };
+}
+
+// MARK: JS config → native bridge payload (THE translation point)
+//
+// The stored/UI config above and the native record
+// (PersonRenderRecord in PosterStencil.swift, mirrored by
+// CompositePersonRender in modules/mvmt-compositor/src/index.ts)
+// deliberately use different vocabularies: JS ids are descriptive
+// ('neon-outline', 'ink-splatter', 'echo-clone') with per-mode
+// prefixed fields; native ids are short ('neon', 'splatter',
+// 'echo') with generic fields. personRenderPayload below is the
+// ONLY place the two meet — backgroundRequestForTake
+// (src/lib/backgrounds.ts) sends exactly what it returns, for
+// preview and export alike. Never spread a PersonRenderConfig
+// into a bridge request: native would silently ignore the
+// mismatched fields and treat unknown mode ids as 'normal'
+// (the P0 seam this section exists to close; the bridge-contract
+// test in tests/poster-stencil.test.cjs pins payload keys/mode
+// ids against the Swift record + bridge type so it cannot
+// regress silently).
+//
+// Semantic alignment choice (per mode, QA 2026-12-24): the
+// PICKER promise wins — native was extended to match this file,
+// not the other way round, wherever the gap was cheap to close:
+//   neon-outline  filmed person + outside ring (native gained
+//                 `filmedSubject`; dark/hollow interior remains
+//                 available to hand-built payloads only)
+//   ink-splatter  filmed person, dissolving edge (`filmedSubject`;
+//                 native stencil-ramp subject is now opt-in only)
+//   halftone      paper inside the matte (`paperFill: true`)
+//   posterize     exact per-band palette (native gained
+//                 `palette`; shadow/mid/highlight still sent as
+//                 nearest stops for the 3-stop fallback ramp)
+//   echo-clone    exact count 1..6, offset magnitude/angle, and
+//                 nearest-clone opacity (native gained
+//                 `echoOpacity` + a 6th clone slot; decay is the
+//                 JS fade factor 0.65/step)
+//   sticker       no drop shadow (`shadowStrength: 0`); outline
+//                 width 0..48 exact (native clamp widened)
+//   silhouette / stencil / duotone / rgb-split were already
+//                 semantically identical on both sides.
+//
+// Remaining lossy / approximate conversions (documented, tested):
+//   glowStrength  legacy single-knob approximation of
+//                 neonGlowRadius+neonGlowIntensity for older
+//                 native binaries: clamp01(intensity × radius/40)
+//                 (40px radius = full strength). New native reads
+//                 the exact `glowRadius`/`glowIntensity` fields
+//                 and ignores glowStrength when they are present.
+//   splatterScale JS droplet-size multiplier 0.25..3 → native
+//                 noise-cell px: clamp(18 × scale, 4, 64), where
+//                 18px is the native default cell (scale 1).
+//                 The droplet PATTERN is native's seeded hash
+//                 (seed fixed at 7), not splatterHash01 below —
+//                 same look family, different exact specks.
+//   echoDecay     exact JS fade (0.65) for new native; an older
+//                 binary without `echoOpacity` would render
+//                 nearest-clone alpha ≈ 0.9 × 0.65 = 0.585
+//                 regardless of echoOpacity (approximation).
+//   halftone dot radius: native 0.56·cell·√coverage vs JS spec
+//                 0.5·pitch·√coverage (kernel detail, ~12% fatter
+//                 dots natively; payload values are exact).
+
+/** Native mode ids (PersonRenderRecord.mode / CompositePersonRender). */
+export type NativePersonRenderMode =
+  | 'silhouette'
+  | 'stencil'
+  | 'duotone'
+  | 'posterize'
+  | 'halftone'
+  | 'neon'
+  | 'rgb-split'
+  | 'splatter'
+  | 'sticker'
+  | 'echo';
+
+/** JS effect mode → native mode id. Identity except the three
+ *  descriptive JS ids. */
+export const NATIVE_PERSON_RENDER_MODE: Record<
+  PersonEffectMode,
+  NativePersonRenderMode
+> = {
+  silhouette: 'silhouette',
+  stencil: 'stencil',
+  duotone: 'duotone',
+  halftone: 'halftone',
+  'neon-outline': 'neon',
+  'rgb-split': 'rgb-split',
+  posterize: 'posterize',
+  'ink-splatter': 'splatter',
+  sticker: 'sticker',
+  'echo-clone': 'echo',
+};
+
+/**
+ * Exact bridge payload — field-for-field mirror of
+ * CompositePersonRender (modules/mvmt-compositor/src/index.ts)
+ * and PersonRenderRecord (PosterStencil.swift). Every field is
+ * always sent fully resolved (uniform block, like the stored
+ * config), so native record defaults are never load-bearing for
+ * app payloads; they exist only for hand-built/legacy requests.
+ * backgrounds.ts assigns this to CompositeClipBackground['render']
+ * with a typed binding, so drift between this interface and the
+ * bridge type fails typecheck.
+ */
+export interface NativePersonRenderPayload {
+  mode: NativePersonRenderMode;
+  /** Primary effect colour: silhouette fill, halftone ink, neon
+   *  line/glow, splatter droplets, sticker outline, echo clones
+   *  (per-mode source field — see personRenderPayload). */
+  color: string;
+  /** Ramp shadow; posterize = darkest palette stop. */
+  shadowColor: string;
+  /** Posterize 3-stop-ramp mid = palette stop nearest 0.5. */
+  midColor: string;
+  /** Ramp highlight; halftone paper; posterize = lightest stop. */
+  highlightColor: string;
+  /** Exact posterize palette stops, darkest → lightest (2..8).
+   *  Native reads it only in posterize mode. */
+  palette: string[];
+  threshold: number;
+  contrast: number;
+  levels: number;
+  softness: number;
+  invert: boolean;
+  opacity: number;
+  /** Halftone dot cell px @1080w (= halftoneDotSize). */
+  halftoneScale: number;
+  halftoneAngle: number;
+  /** True in halftone mode (JS paper always fills the matte). */
+  paperFill: boolean;
+  /** Neon ring / sticker outline px @1080w, 0..48. */
+  outlineWidth: number;
+  /** Legacy glow approximation — see header. 0..1. */
+  glowStrength: number;
+  /** Exact neon glow falloff radius px @1080w, 0..80. */
+  glowRadius: number;
+  /** Exact neon glow strength at the ring, 0..1. */
+  glowIntensity: number;
+  /** Neon transparent interior — never from JS (filmed instead). */
+  hollow: boolean;
+  /** Neon/splatter subject is the filmed person (picker promise). */
+  filmedSubject: boolean;
+  /** RGB-split channel offset px @1080w (= rgbOffset). */
+  splitAmount: number;
+  /** RGB-split axis degrees (= rgbAngle). */
+  splitAngle: number;
+  /** Splatter noise cell px @1080w (= clamp(18 × JS scale)). */
+  splatterScale: number;
+  splatterAmount: number;
+  /** Splatter hash seed — fixed 7 (JS pattern is unseeded). */
+  seed: number;
+  echoCount: number;
+  /** Echo per-step offset magnitude px @1080w, 0..~170. */
+  echoOffset: number;
+  /** Echo direction degrees, screen-space (+down = positive). */
+  echoAngle: number;
+  /** Echo opacity fade per step — the JS factor, 0.65. */
+  echoDecay: number;
+  /** Echo nearest-clone opacity, exact (= echoOpacity). */
+  echoOpacity: number;
+  /** Sticker drop shadow — 0 from JS (no shadow in the spec). */
+  shadowStrength: number;
+}
+
+/** JS echo fade factor per clone step (echoCloneLayers). */
+export const ECHO_FADE_PER_STEP = 0.65;
+/** Native splatter cell px at JS splatterScale 1. */
+export const SPLATTER_CELL_PX_AT_SCALE_1 = 18;
+/** Fixed native splatter hash seed for app payloads. */
+export const SPLATTER_SEED = 7;
+
+/**
+ * Bridge payload block for a stored render config: the resolved
+ * config TRANSLATED into the native record shape (see the MARK
+ * header above for the full mapping + lossy conversions), or
+ * undefined when the effect is off — the caller omits the
+ * `render` key entirely then, keeping off payloads
+ * byte-identical. Preview and export both build through
+ * backgroundRequestForTake, so this one block is what both send.
+ */
+export function personRenderPayload(
+  raw: unknown,
+): NativePersonRenderPayload | undefined {
+  const c = sanitizePersonRender(raw);
+  if (!c) return undefined;
+  const mode = NATIVE_PERSON_RENDER_MODE[c.mode as PersonEffectMode];
+  const palette = [...c.posterizePalette];
+  // Posterize truth is the palette; shadow/mid/highlight carry
+  // the nearest stops (darkest / nearest-0.5 / lightest) so the
+  // native 3-stop fallback ramp approximates the same palette.
+  const paletteMid =
+    palette[Math.round(((palette.length - 1) / 2))];
+  const primaryColor =
+    c.mode === 'halftone'
+      ? c.halftoneInkColor
+      : c.mode === 'neon-outline'
+        ? c.neonColor
+        : c.mode === 'ink-splatter'
+          ? c.splatterColor
+          : c.mode === 'sticker'
+            ? c.stickerOutlineColor
+            : c.mode === 'echo-clone'
+              ? c.echoColor
+              : c.color; // silhouette fill; unused by stencil/duotone/rgb/posterize
+  const echoOffset = Math.hypot(c.echoOffsetX, c.echoOffsetY);
+  return {
+    mode,
+    color: primaryColor,
+    shadowColor: c.mode === 'posterize' ? palette[0] : c.shadowColor,
+    midColor: paletteMid,
+    highlightColor:
+      c.mode === 'halftone'
+        ? c.halftonePaperColor
+        : c.mode === 'posterize'
+          ? palette[palette.length - 1]
+          : c.highlightColor,
+    palette,
+    threshold: c.threshold,
+    contrast: c.contrast,
+    levels: c.levels,
+    softness: c.softness,
+    invert: c.invert,
+    opacity: c.opacity,
+    halftoneScale: c.halftoneDotSize,
+    halftoneAngle: c.halftoneAngle,
+    paperFill: c.mode === 'halftone',
+    outlineWidth:
+      c.mode === 'sticker' ? c.stickerOutlineWidth : c.neonOutlineWidth,
+    // Legacy approximation; exact fields below win on new native.
+    glowStrength: clamp01(c.neonGlowIntensity * (c.neonGlowRadius / 40)),
+    glowRadius: c.neonGlowRadius,
+    glowIntensity: c.neonGlowIntensity,
+    hollow: false,
+    filmedSubject: c.mode === 'neon-outline' || c.mode === 'ink-splatter',
+    splitAmount: c.rgbOffset,
+    splitAngle: c.rgbAngle,
+    splatterScale: Math.min(
+      64,
+      Math.max(4, SPLATTER_CELL_PX_AT_SCALE_1 * c.splatterScale),
+    ),
+    splatterAmount: c.splatterAmount,
+    seed: SPLATTER_SEED,
+    echoCount: c.echoCount,
+    echoOffset,
+    // Screen-space degrees (+x right, +y down) — matches native.
+    // Zero offset has no direction; 0 keeps the payload stable.
+    echoAngle:
+      echoOffset === 0
+        ? 0
+        : (Math.atan2(c.echoOffsetY, c.echoOffsetX) * 180) / Math.PI,
+    echoDecay: ECHO_FADE_PER_STEP,
+    echoOpacity: c.echoOpacity,
+    shadowStrength: 0,
+  };
+}
+
+// MARK: Tone math — mirrored exactly in PosterStencil.swift
+
+/** Rec.709 luma of an sRGB triple (0..1 each), as the kernel reads it. */
+export function luma709(r: number, g: number, b: number): number {
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/** Contrast around the threshold pivot: t = clamp((l − thr)·c + ½). */
+export function toneValue(luma: number, threshold: number, contrast: number): number {
+  return clamp01((luma - threshold) * contrast + 0.5);
+}
+
+/**
+ * Posterize t into `levels` flat bands spanning 0..1, with the last
+ * `softness` fraction of each band ramping into the next (band-edge
+ * anti-aliasing; softness 0 = hard threshold). Band centres land on
+ * i/(levels−1), so 2 levels is exactly {0, 1} away from the edge.
+ */
+export function posterizeValue(t: number, levels: number, softness: number): number {
+  const bands = Math.max(2, Math.round(levels));
+  // Band centres sit on i/(bands-1) (2 bands = {0,1} split at the
+  // t=0.5 threshold pivot), boundaries midway between centres.
+  const x = clamp01(t) * (bands - 1) + 0.5;
+  const i = Math.min(bands - 1, Math.floor(x));
+  const f = x - Math.floor(x);
+  const s = clamp(softness, 0, 0, 0.5);
+  let g = 0;
+  if (s > 0 && f > 1 - s) {
+    const u = (f - (1 - s)) / s;
+    g = u * u * (3 - 2 * u);
+  }
+  return clamp01((i + g) / (bands - 1));
+}
+
+/** Hard band index (0..levels−1) for a tone value — posterize palette
+ *  lookup and UI band previews. Boundaries match posterizeValue. */
+export function posterizeBandIndex(t: number, levels: number): number {
+  const bands = Math.max(2, Math.round(levels));
+  const x = clamp01(t) * (bands - 1) + 0.5;
+  return Math.min(bands - 1, Math.max(0, Math.floor(x)));
+}
+
+/** Duotone curve: halfway between linear and smoothstep S-curve. */
+export function duotoneValue(t: number): number {
+  const x = clamp01(t);
+  return clamp01(x + 0.5 * (x * x * (3 - 2 * x) - x));
+}
+
+/**
+ * Shadow→highlight mix factor for one foreground pixel under a
+ * config. Silhouette/normal and the photo modes (neon-outline,
+ * rgb-split, ink-splatter, sticker, echo-clone — person as filmed,
+ * graphics added around them) return 0; halftone returns ink
+ * coverage (paper→ink), posterize its band value. Invert flips it.
+ */
+export function subjectMixFactor(
+  config: PersonRenderConfig,
+  r: number,
+  g: number,
+  b: number,
+): number {
+  switch (config.mode) {
+    case 'stencil':
+    case 'duotone':
+    case 'halftone':
+    case 'posterize': {
+      const t = toneValue(luma709(r, g, b), config.threshold, config.contrast);
+      const v =
+        config.mode === 'stencil' || config.mode === 'posterize'
+          ? posterizeValue(t, config.levels, config.softness)
+          : config.mode === 'duotone'
+            ? duotoneValue(t)
+            : 1 - t; // halftone ink coverage: dark pixel → full ink
+      return config.invert ? 1 - v : v;
+    }
+    default:
+      return 0;
+  }
+}
+
+/** Subject colour for one pixel, #RRGGBB — for UI swatch previews.
+ *  Photo modes return the filmed pixel itself. */
+export function subjectColorHex(
+  config: PersonRenderConfig,
+  r: number,
+  g: number,
+  b: number,
+): string {
+  switch (config.mode) {
+    case 'silhouette':
+      return config.color;
+    case 'halftone': {
+      // Average ink/paper mix at this coverage (dots average out).
+      const coverage = subjectMixFactor(config, r, g, b);
+      const paper = hexToRgb(config.halftonePaperColor);
+      const ink = hexToRgb(config.halftoneInkColor);
+      return rgbToHex(
+        paper.r + (ink.r - paper.r) * coverage,
+        paper.g + (ink.g - paper.g) * coverage,
+        paper.b + (ink.b - paper.b) * coverage,
+      );
+    }
+    case 'posterize': {
+      const t = toneValue(luma709(r, g, b), config.threshold, config.contrast);
+      const band = posterizeBandIndex(config.invert ? 1 - t : t, config.levels);
+      return paletteColorForBand(config.posterizePalette, band, config.levels);
+    }
+    case 'stencil':
+    case 'duotone': {
+      const v = subjectMixFactor(config, r, g, b);
+      const shadow = hexToRgb(config.shadowColor);
+      const highlight = hexToRgb(config.highlightColor);
+      return rgbToHex(
+        shadow.r + (highlight.r - shadow.r) * v,
+        shadow.g + (highlight.g - shadow.g) * v,
+        shadow.b + (highlight.b - shadow.b) * v,
+      );
+    }
+    default:
+      return rgbToHex(r, g, b);
+  }
+}
+
+// MARK: Effect geometry — mirrored in PosterStencil.swift
+
+/** Halftone ink coverage 0..1 for one pixel (dark → 1). */
+export function halftoneCoverage(
+  config: PersonRenderConfig,
+  r: number,
+  g: number,
+  b: number,
+): number {
+  const t = toneValue(luma709(r, g, b), config.threshold, config.contrast);
+  return config.invert ? t : 1 - t;
+}
+
+/**
+ * Halftone dot radius in px (at 1080w) for a coverage: dot area ∝
+ * coverage, so radius = ½·pitch·√coverage — full black dots touch
+ * (radius = half the pitch), white has no dot.
+ */
+export function halftoneDotRadius(coverage: number, dotSize: number): number {
+  return 0.5 * Math.max(0, dotSize) * Math.sqrt(clamp01(coverage));
+}
+
+/** Per-channel sample offsets (px at 1080w) for rgb-split: red
+ *  shifts +offset along the axis, blue −offset, green stays. */
+export function rgbSplitOffsets(config: PersonRenderConfig): {
+  r: { x: number; y: number };
+  g: { x: number; y: number };
+  b: { x: number; y: number };
+} {
+  const rad = (config.rgbAngle * Math.PI) / 180;
+  const x = config.rgbOffset * Math.cos(rad);
+  const y = config.rgbOffset * Math.sin(rad);
+  const pos = (v: number): number => (v === 0 ? 0 : v); // no -0
+  return {
+    r: { x: pos(x), y: pos(y) },
+    g: { x: 0, y: 0 },
+    b: { x: pos(-x), y: pos(-y) },
+  };
+}
+
+/** Neon glow alpha at `distancePx` (1080w) outside the outline:
+ *  gaussian falloff, intensity at the ring, ~0 by the radius. */
+export function neonGlowAlpha(
+  distancePx: number,
+  glowRadius: number,
+  glowIntensity: number,
+): number {
+  if (glowRadius <= 0 || glowIntensity <= 0) return 0;
+  const u = Math.max(0, distancePx) / glowRadius;
+  return clamp01(glowIntensity) * Math.exp(-u * u * 2.5);
+}
+
+/** Outline ring alpha at `distancePx` (1080w) outside the matte for
+ *  a ring `widthPx` wide: solid inside the ring, 1px AA at its edge.
+ *  Shared by sticker + neon outline. */
+export function outlineAlphaAt(distancePx: number, widthPx: number): number {
+  if (widthPx <= 0) return 0;
+  return clamp01(widthPx + 0.5 - Math.max(0, distancePx));
+}
+
+export interface EchoCloneLayer {
+  /** 1 = nearest clone behind the subject, count = farthest. */
+  index: number;
+  /** Offset from the subject, px at 1080w. */
+  offsetX: number;
+  offsetY: number;
+  /** Layer opacity: echoOpacity × 0.65^(index−1). */
+  opacity: number;
+}
+
+/** Echo clone layers in compositing order (farthest first, so the
+ *  nearest clone paints over the farther ones, subject last). */
+export function echoCloneLayers(config: PersonRenderConfig): EchoCloneLayer[] {
+  const count = clampInt(config.echoCount, 1, 1, 6);
+  const layers: EchoCloneLayer[] = [];
+  for (let index = count; index >= 1; index -= 1) {
+    layers.push({
+      index,
+      offsetX: config.echoOffsetX * index,
+      offsetY: config.echoOffsetY * index,
+      opacity:
+        clamp01(config.echoOpacity) * Math.pow(ECHO_FADE_PER_STEP, index - 1),
+    });
+  }
+  return layers;
+}
+
+/**
+ * Deterministic 0..1 hash of an integer lattice point — the
+ * ink-splatter droplet field. Fixed formula (no seed, no time) so
+ * native can mirror it exactly and preview == export frame-for-frame.
+ */
+export function splatterHash01(x: number, y: number): number {
+  let h = (Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+/**
+ * Ink-splatter keep factor 0..1 for a pixel whose signed distance
+ * from the matte edge is `edgeDistance01` (−1 deep inside …
+ * 0 at the edge … +1 far outside, normalised by the scatter reach):
+ * inside, erosion eats pixels whose hash exceeds the keep threshold
+ * (more amount → deeper bite); outside, only sparse high-hash
+ * droplets survive, thinning with distance. Amount 0 keeps the
+ * matte exactly (inside 1, outside 0).
+ */
+export function splatterKeepFactor(
+  edgeDistance01: number,
+  hash01: number,
+  amount: number,
+): number {
+  const a = clamp01(amount);
+  if (a === 0) return edgeDistance01 <= 0 ? 1 : 0;
+  const d = Math.max(-1, Math.min(1, edgeDistance01));
+  // Threshold the hash must beat to survive: 0 at d = −amount
+  // (everything kept deeper than the erosion reach), ½ at the edge,
+  // 1 at d = +amount (no droplets scatter farther). Amount is the
+  // reach, in the same normalised units as the edge distance.
+  const threshold = clamp01(0.5 + d / (2 * a));
+  return hash01 >= threshold ? 1 : 0;
+}
+
+// MARK: Layered person effects (stack of <= 3)
+//
+// A stack of person-effect layers over one background plate,
+// bottom first: each layer is a full PersonRenderConfig plus a
+// layer opacity and blend mode. Native (Transitions.swift stage +
+// PosterStencilRenderer) renders each layer's premultiplied subject
+// through the same matte and blends it over the accumulated frame
+// (normal/screen/multiply/overlay, alpha-weighted so the plate
+// outside the person is never blended). Preview == export: one
+// chain, one request builder.
+//
+// MIGRATION / BYTE-IDENTICAL LEGACY: the single-effect config
+// (TakeBackground.render) is untouched. renderLayers is absent on
+// every pre-layer project, sanitize keeps it absent, and the
+// payload builder emits exactly the legacy `render` block. A stack
+// that is equivalent to a single effect (one layer, opacity 1,
+// blend 'normal') ALSO collapses to the legacy `render` payload —
+// only a real stack (2-3 layers, or opacity/blend on one) emits
+// `renderLayers`. When a stack is stored, `render` mirrors the
+// BOTTOM layer so older builds still show an effect instead of
+// dropping to natural.
+
+export type PersonEffectBlend = 'normal' | 'screen' | 'multiply' | 'overlay';
+
+export const PERSON_EFFECT_BLENDS: readonly PersonEffectBlend[] = [
+  'normal',
+  'screen',
+  'multiply',
+  'overlay',
+];
+
+export const MAX_PERSON_EFFECT_LAYERS = 3;
+
+export interface PersonEffectLayer {
+  render: PersonRenderConfig;
+  /** Layer opacity 0..1, multiplies the subject alpha. */
+  opacity: number;
+  blend: PersonEffectBlend;
+}
+
+export function isPersonEffectBlend(value: unknown): value is PersonEffectBlend {
+  return (
+    typeof value === 'string' &&
+    (PERSON_EFFECT_BLENDS as readonly string[]).includes(value)
+  );
+}
+
+/**
+ * Hydration guard for a stored stack: invalid layers dropped
+ * (a layer whose render sanitises to absent/'normal' is not a
+ * layer), opacity clamped, unknown blend -> 'normal', capped at
+ * MAX_PERSON_EFFECT_LAYERS (extra layers beyond the cap drop —
+ * the cap is a render-cost contract, not a suggestion).
+ * Undefined when nothing usable remains.
+ */
+export function sanitizePersonEffectLayers(
+  raw: unknown,
+): PersonEffectLayer[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const layers: PersonEffectLayer[] = [];
+  for (const entry of raw) {
+    if (layers.length >= MAX_PERSON_EFFECT_LAYERS) break;
+    if (!entry || typeof entry !== 'object') continue;
+    const l = entry as Record<string, unknown>;
+    const render = sanitizePersonRender(l.render);
+    if (!render) continue;
+    layers.push({
+      render,
+      opacity: clamp(l.opacity, 1, 0, 1),
+      blend: isPersonEffectBlend(l.blend) ? l.blend : 'normal',
+    });
+  }
+  return layers.length > 0 ? layers : undefined;
+}
+
+/** True when the stack renders exactly as its single legacy
+ *  `render` config — the payload then stays byte-identical. */
+export function isLegacyEquivalentStack(
+  layers: readonly PersonEffectLayer[] | undefined,
+): boolean {
+  return (
+    !!layers &&
+    layers.length === 1 &&
+    layers[0].opacity === 1 &&
+    layers[0].blend === 'normal'
+  );
+}
+
+/** The effective stack for UI/native: stored layers when present,
+ *  else the legacy single render as a one-layer stack, else []. */
+export function effectivePersonEffectLayers(
+  render: unknown,
+  renderLayers: unknown,
+): PersonEffectLayer[] {
+  const layers = sanitizePersonEffectLayers(renderLayers);
+  if (layers) return layers;
+  const single = sanitizePersonRender(render);
+  return single ? [{ render: single, opacity: 1, blend: 'normal' }] : [];
+}
+
+/** Native bridge form of one layer. The render block goes through
+ *  personRenderPayload — THE translation point — so a layer can
+ *  never drift from the single-effect payload shape. */
+export interface NativePersonEffectLayerPayload {
+  render: NativePersonRenderPayload;
+  opacity: number;
+  blend: PersonEffectBlend;
+}
+
+/**
+ * Payload decision for a background's person effect, in one place:
+ *  - no effect            -> {} (keys omitted, byte-identical)
+ *  - legacy single / equivalent stack -> { render } (byte-identical
+ *    to the pre-layer payload)
+ *  - real stack           -> { renderLayers } (render omitted; the
+ *    native chain is authoritative, no double-apply)
+ */
+export function personEffectPayload(
+  render: unknown,
+  renderLayers: unknown,
+): {
+  render?: NativePersonRenderPayload;
+  renderLayers?: NativePersonEffectLayerPayload[];
+} {
+  const layers = sanitizePersonEffectLayers(renderLayers);
+  if (!layers) {
+    const single = personRenderPayload(render);
+    return single ? { render: single } : {};
+  }
+  if (isLegacyEquivalentStack(layers)) {
+    const single = personRenderPayload(layers[0].render);
+    return single ? { render: single } : {};
+  }
+  const payloadLayers: NativePersonEffectLayerPayload[] = [];
+  for (const layer of layers) {
+    const translated = personRenderPayload(layer.render);
+    if (translated) {
+      payloadLayers.push({
+        render: translated,
+        opacity: layer.opacity,
+        blend: layer.blend,
+      });
+    }
+  }
+  return payloadLayers.length > 0 ? { renderLayers: payloadLayers } : {};
+}
+
+// Pure stack edits (UI layer list). All return a NEW sanitised
+// stack or undefined (= no effect / back to legacy-absent); the
+// caller stores renderLayers + mirrors render = bottom layer.
+
+export function withAddedPersonEffectLayer(
+  layers: readonly PersonEffectLayer[],
+  layer: PersonEffectLayer,
+): PersonEffectLayer[] {
+  return (
+    sanitizePersonEffectLayers([...layers, layer]) ??
+    sanitizePersonEffectLayers([layer]) ??
+    []
+  );
+}
+
+export function withoutPersonEffectLayer(
+  layers: readonly PersonEffectLayer[],
+  index: number,
+): PersonEffectLayer[] | undefined {
+  return sanitizePersonEffectLayers(layers.filter((_, i) => i !== index));
+}
+
+/** Move a layer one step toward the top (+1) or bottom (-1).
+ *  Out-of-range moves return the stack unchanged (sanitised). */
+export function withMovedPersonEffectLayer(
+  layers: readonly PersonEffectLayer[],
+  index: number,
+  direction: 1 | -1,
+): PersonEffectLayer[] | undefined {
+  const next = [...layers];
+  const target = index + direction;
+  if (index < 0 || index >= next.length || target < 0 || target >= next.length) {
+    return sanitizePersonEffectLayers(next);
+  }
+  const [moved] = next.splice(index, 1);
+  next.splice(target, 0, moved);
+  return sanitizePersonEffectLayers(next);
+}
+
+export function withPatchedPersonEffectLayer(
+  layers: readonly PersonEffectLayer[],
+  index: number,
+  patch: Partial<PersonEffectLayer>,
+): PersonEffectLayer[] | undefined {
+  return sanitizePersonEffectLayers(
+    layers.map((layer, i) => (i === index ? { ...layer, ...patch } : layer)),
+  );
+}
+
+/** Blend math spec (mirrored in PosterStencil.swift blend kernel):
+ *  blended colour for one channel, base = accumulated frame,
+ *  top = layer subject colour (unpremultiplied), both 0..1. The
+ *  kernel mixes base -> blended by subjectAlpha * layerOpacity,
+ *  so outside the matte the plate is untouched for every mode. */
+export function blendChannel(
+  blend: PersonEffectBlend,
+  base: number,
+  top: number,
+): number {
+  const b = clamp01(base);
+  const t = clamp01(top);
+  switch (blend) {
+    case 'screen':
+      return 1 - (1 - b) * (1 - t);
+    case 'multiply':
+      return b * t;
+    case 'overlay':
+      return b < 0.5 ? 2 * b * t : 1 - 2 * (1 - b) * (1 - t);
+    case 'normal':
+    default:
+      return t;
+  }
+}

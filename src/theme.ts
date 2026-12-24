@@ -1,45 +1,56 @@
 /**
- * MVMT Studio design tokens — Overhaul design system (2026-11-08).
+ * MVMT Studio design tokens — dark pro-editor system (2026-12-24).
  *
- * Identity: a premium, music-first creative studio.
- * - Deep graphite surfaces (#101114 family), warm-white text (#F4F1E9),
- *   ONE accent: acid lime (#C9F36B). No competing accent colours, no
- *   decorative gradients on surfaces (the record ring keeps a subtle
- *   lime ramp — the single sanctioned gradient).
+ * Identity: traditional native-iOS dark editor (Lightroom / GoPro Quik
+ * reference): pure-black background, media dominant on top, a dark
+ * tool panel below. ONE accent: teal (#00C2D1) — sliders, selected
+ * outlines, primary pill, record centre. Text is white / system gray;
+ * dividers are hairlines. No decorative gradients on surfaces — the
+ * record button is a flat white ring around a flat teal centre.
  * - System font only (SF Pro on iOS by default — no fontFamily anywhere).
- * - Restrained borders, consistent radii, generous spacing, large
- *   cinematic media areas. References: Apple Camera (capture clarity),
- *   Final Cut Pro (editor gravity), CapCut (approachability) — with a
- *   distinct MVMT voice, not a copy of any of them.
+ * - Small gray tabs, selected = white + white underline; thin sliders
+ *   with a round white thumb; generous negative space, few elements.
  *
- * Token NAMES are stable across the overhaul so screens can be
- * redesigned one at a time against the same surface.
+ * Token NAMES are stable from the previous graphite/acid-lime system
+ * so every screen compiles unchanged against the new palette.
  */
 export const colors = {
-  base: '#101114',
-  groupedBackground: '#101114',
-  card: '#17181D',
-  cardPressed: '#1F2026',
-  elevated: '#1D1E24',
-  separator: 'rgba(244,241,233,0.10)',
+  base: '#000000',
+  groupedBackground: '#000000',
+  /** Bottom tool panel / grouped surface. */
+  card: '#1C1C1E',
+  cardPressed: '#2C2C2E',
+  elevated: '#2C2C2E',
+  separator: 'rgba(255,255,255,0.08)',
 
-  label: '#F4F1E9',
-  labelSecondary: 'rgba(244,241,233,0.68)',
-  labelTertiary: 'rgba(244,241,233,0.42)',
+  label: '#FFFFFF',
+  labelSecondary: '#98989F',
+  labelTertiary: 'rgba(152,152,159,0.55)',
 
   // Translucent materials over the camera, so the picture shows through.
-  material: 'rgba(16,17,20,0.78)',
-  materialBorder: 'rgba(244,241,233,0.22)',
+  material: 'rgba(28,28,30,0.78)',
+  materialBorder: 'rgba(255,255,255,0.14)',
 
-  accent: '#C9F36B', // acid lime — the single accent colour
-  accentDim: 'rgba(201,243,107,0.16)',
-  /** Text/icons drawn ON the accent colour. */
-  onAccent: '#14160C',
+  accent: '#00C2D1', // teal — the single accent colour
+  accentDim: 'rgba(0,194,209,0.16)',
+  /** Text/icons drawn ON the accent colour: black on teal (ref01/09). */
+  onAccent: '#000000',
   danger: '#FF453A', // iOS system red
-  success: '#7BD88F',
+  success: '#30D158', // iOS system green
 
-  /** The one sanctioned gradient (record ring / key selected states). */
-  iridescent: ['#E9FFA8', '#C9F36B', '#A8E04A', '#C9F36B'] as const,
+  /** Slider / switch unfilled track (= elevated). */
+  track: '#2C2C2E',
+  /** Waveform bars outside the selected region. */
+  waveformDim: 'rgba(255,255,255,0.28)',
+
+  // Additive aliases for the pro-editor vocabulary (same values as the
+  // legacy names above; prefer these in new panel/tab code).
+  /** Bottom tool panel surface (= card). */
+  panel: '#1C1C1E',
+  /** Hairline divider (= separator). */
+  hairline: 'rgba(255,255,255,0.08)',
+  /** Record-button centre teal (= accent). */
+  record: '#00C2D1',
 };
 
 export const spacing = {

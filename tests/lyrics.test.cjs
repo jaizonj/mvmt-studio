@@ -1008,20 +1008,17 @@ test('catalog: unknown font ids fall back to the default font', () => {
   assert.equal(lyricFontById('not-a-font').id, 'avenir-next');
 });
 
-// ── Extra Styles v1 templates — RETIRED 2026-11-13 ───────────────
-// The 30 v1 templates (src/lib/lyricTemplates.ts) are deleted: no
-// template is selectable or applied any more. The tests that asserted
-// the v1 contract were deleted with them; what remains below is the
-// classic payload contract, and the 2.0 migration contract lives in
-// tests/extra-styles.test.cjs. Lyric intelligence (analyzeLyricLine)
-// still exists — the 2.0 scenes read it directly.
+// ── Extra Styles — REMOVED 2026-12-24 ────────────────────────────
+// No template/scene is selectable or applied any more; what remains
+// below is the classic payload contract. Lyric intelligence
+// (analyzeLyricLine) still exists on stored lines but is never
+// emitted in the payload.
 const { analyzeLyricLine } = require('./.build-lyrics/src/lib/lyrics.js');
 
 test('payload: a classic project emits no decor and no line intelligence', () => {
-  // v1 templates are retired (2026-11-13): the payload builder is
-  // classic-only now. A line may still carry stored intelligence
-  // (analyzeLyricLine), but the payload never emits it and never
-  // carries decor — the 2.0 scenes read intelligence directly.
+  // Extra Styles are removed: the payload builder is classic-only.
+  // A line may still carry stored intelligence (analyzeLyricLine),
+  // but the payload never emits it and never carries decor.
   // A stale stored templateId is ignored the same way.
   const line = {
     id: 'a',
@@ -1193,7 +1190,11 @@ test('parity: the audited geometry constants agree between the two renderers', (
     ['burst/rain flight 2.2', /fontSize \* 2\.2/, /font\.pointSize \* 2\.2/],
     ['wave amplitude 0.35', /fontSize \* 0\.35/, /font\.pointSize \* 0\.35/],
     ['bounce wobble 0.3', /0\.3 \* Math\.sin/, /0\.3 \* sin/],
-    ['chat translate 0.06', /width \* 0\.06/, /renderSize\.width \* 0\.06/],
+    // Chat translate keys off the SHORT side (safe.ref) on both
+    // sides since aspect framing: 9:16 ref == width, so the
+    // historical width * 0.06 value is unchanged; landscape
+    // ref == height, so the shift does not balloon with width.
+    ['chat translate 0.06', /safe\.ref \* 0\.06/, /safe\.ref \* 0\.06/],
     ['chat bubble radius 0.5', /borderRadius: fontSize \* 0\.5/, /cornerRadius: fontSize \* 0\.5/],
     ['chat tail stick-out 0.22', /bottom: -fontSize \* 0\.22/, /tailH = fontSize \* 0\.22/],
     ['comic pad 0.7', /paddingHorizontal: fontSize \* 0\.7/, /decorPadX = font\.pointSize \* 0\.7/],

@@ -1,24 +1,46 @@
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { Image } from 'expo-image';
 import { LinearGradient } from 'expo-linear-gradient';
 import { router } from 'expo-router';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react';
 import {
   ActivityIndicator,
   Alert,
-  Animated,
-  Easing,
   Pressable,
   ScrollView,
   StyleSheet,
   Switch,
   Text,
   View,
+  type ScrollViewInstance,
   useWindowDimensions,
+  type LayoutChangeEvent,
 } from 'react-native';
+import Animated, {
+  Easing,
+  interpolateColor,
+  runOnJS,
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withSequence,
+  withSpring,
+  withTiming,
+} from 'react-native-reanimated';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { CollapsibleSection } from '../../components/CollapsibleSection';
+import { AspectPanel, FramingGuides } from '../../components/AspectPanel';
+import { BackgroundPanel } from '../../components/BackgroundPanel';
+import { KeyframePanel } from '../../components/KeyframePanel';
 import { DropdownPicker } from '../../components/DropdownPicker';
 import { LookPanel } from '../../components/LookPanel';
 import { LyricsOverlay } from '../../components/LyricsOverlay';
@@ -27,29 +49,65 @@ import { NativePreview, type NativePreviewHandle } from '../../components/Native
 import { useLyricFonts } from '../../components/useLyricFonts';
 import { WatermarkOverlay } from '../../components/WatermarkOverlay';
 import { SegmentedControl } from '../../components/SegmentedControl';
+import { TransitionInspector } from '../../components/TransitionInspector';
 import {
   TimelineStrip,
   type TimelineStripClip,
+  type TimelineTransitionDragEvent,
   type TimelineTrimDragEvent,
 } from '../../components/TimelineStrip';
+import {
+  AnimatedPressable,
+  SHEET_SPRING,
+  TAB_SPRING,
+  usePressFeedback,
+} from '../../components/ui/motion';
 import { effectiveRegion, estimateTakeEnergies } from '../../lib/analysis';
+import {
+  backgroundRequestForTake,
+  prepareBundledBackgroundAssets,
+  resolveTakeEffects,
+  useBundledBackgroundAssetsVersion,
+  usePosterAnimationMorph,
+  withBeatPulseTiming,
+  withPerTakeLooks,
+} from '../../lib/backgrounds';
+import { previewSizeForAspect, renderCanvasForAspect } from '../../lib/framing';
+import { announce } from '../../lib/announce';
+import { hapticImpact, hapticSelection, hapticShuffle, hapticSnap, hapticTick, hapticWarning } from '../../lib/haptics';
+import {
+  PREVIEW_COMPARE_OFF,
+  clampSplitX,
+  effectivePreviewCompare,
+  type PreviewCompareState,
+} from '../../lib/previewCompare';
+import {
+  getPersonMaskState,
+  preparePersonMasksForTakeIds,
+  subscribePersonMaskStates,
+  usePersonMaskStates,
+} from '../../lib/personMasks';
 import { useEqSongUri } from '../../lib/autoEq';
-import { useExtraStyleScene } from '../../lib/extra-styles/useExtraStyleScene';
 import { useMixMasterSongUri } from '../../lib/mixMaster';
 import { inspectAsset, isCompositorAvailable, type PreviewStatus } from '../../lib/compositor';
 import {
   DEFAULT_FPS,
   edlDurationSeconds,
   canvasForTakes,
-  DEFAULT_TRANSITION_DURATION_FRAMES,
-  edlToCompositeRequest,
+  MAX_TRANSITION_DURATION_FRAMES,
+  MIN_TRANSITION_DURATION_FRAMES,
+  edlWithKeyframeSpeeds,
   edlWithTakeCanvas,
+  tryEdlToCompositeRequest,
   framesToSeconds,
   layoutSegments,
+  maskRequiredTakeIds,
   reanchorSegments as reanchorSegmentsPure,
   secondsToFrames,
   segmentAtFrame,
   segmentSpeed,
+  resolvedTransitionKind,
+  sanitizeTransitionIn,
   segmentTimelineDurationFrames,
   sourceFrameForTimelineFrame,
   takeSyncOffsetSeconds,
@@ -59,8 +117,9 @@ import {
   type EdlSegment,
   type EdlSegmentTransition,
   type EdlValidation,
-  type TransitionKind,
 } from '../../lib/edl';
+import { getTransition, transitionSeedForBoundary } from '../../lib/transitions';
+import { useTransitionAuto } from '../../lib/useTransitionAuto';
 import {
   REPEAT_MODE,
   RHYTHM_MODES,
@@ -68,6 +127,7 @@ import {
   applyFastCuts,
   applyFastSlowFast,
   applyRepeat,
+  repeatClippedFrames,
   type RhythmModeId,
 } from '../../lib/editModes';
 import { lookPresetById, resolveLookParams } from '../../lib/looks';
@@ -75,6 +135,7 @@ import { buildCompositeLyrics } from '../../lib/lyrics';
 import { getCachedThumbnail, loadThumbnails } from '../../lib/thumbnails';
 import { buildEdlFromShuffle, buildEdlFromSingleTake, validateAgainstAssets } from '../../lib/shuffleEdl';
 import { useStudio } from '../../store/StudioContext';
+import { TickStore, useTickValue } from '../../lib/tickStore';
 import type { ShuffleFrequency, Take } from '../../types';
 import { colors, formatTime, radius, spacing, type as typeScale } from '../../theme';
 
@@ -90,18 +151,23 @@ import { colors, formatTime, radius, spacing, type as typeScale } from '../../th
  * invariant there), validates against measured asset durations and
  * records an undo snapshot.
  *
- * Layout (Edit mode): a FIXED header, then ONE vertical ScrollView
- * holding the preview, transport, timeline, selected-cut panel and
- * shuffle section — every control is reachable by scrolling on any
- * iPhone (the previous fixed-flex layout clipped the lower panels on
- * real devices).
+ * Layout (Edit mode, dark redesign 2026-12-24): a compact FIXED
+ * header, then ONE vertical ScrollView holding the media-dominant
+ * preview, slim transport, timeline, selected-cut panel and a
+ * #1C1C1E bottom panel whose scrollable tab row (Shuffle / Modes /
+ * Look / Lyrics / Frame / Scene at spec 17pt, gray → white
+ * underline, all closed by default) holds the tools. The watermark
+ * toggle lives in the Look tab; project rename lives in the header
+ * overflow menu — nothing sits in an accordion below the panel.
  *
- * 2026-11-09 (Jaizon): the screen has two faces over the same logic.
- * It OPENS on a clean shuffle landing — a preview of the
- * already-shuffled cut plus Reshuffle / Edit / Continue and nothing
- * else (auto-shuffling on open when no edit exists yet) — and the
- * editing layout above is Edit mode, one tap deeper. The watermark
- * toggle sits at the bottom of Edit mode's scroll content.
+ * Three faces over the same logic (refs 05–07): Takes (preview one
+ * take against the song, take strip, Shuffle primary), Shuffle
+ * (the dealt cut, Reshuffle, Edit / Export, cut pace) and Edit
+ * (the layout above). With takes but NO cut yet the screen opens
+ * on Takes and waits for the Shuffle tap — it no longer
+ * auto-shuffles on open (QA P1-1); a project with an existing cut
+ * opens on Shuffle as before. A Takes | Shuffle | Edit segmented
+ * row on the two landings moves between faces.
  *
  * Preview is the native composition (NativePreview) built from the
  * SAME edlToCompositeRequest the exporter consumes — what plays here
@@ -117,6 +183,53 @@ const MIN_CUT_FRAMES = 3;
 const CHIP_THUMB_SECONDS = 0.5;
 /** Minimum interval between preview seeks while scrubbing the ruler. */
 const SCRUB_SEEK_INTERVAL_MS = 120;
+
+/**
+ * Static option lists (perf audit 2026-12-24): hoisted to module
+ * scope so playback ticks / scrub moves — which re-render this
+ * screen — do not rebuild option arrays/objects for the pickers and
+ * segmented control below, and so memoized pickers can bail out.
+ */
+const SPEED_DROPDOWN_OPTIONS = [0.25, 0.5, 1, 1.5, 2].map((speed) => ({
+  value: speed,
+  label: speed === 1 ? '1×' : `${speed}×`,
+  description:
+    speed === 1
+      ? 'Normal speed'
+      : speed < 1
+        ? 'Slow motion — this cut stretches'
+        : 'Fast — this cut compresses',
+}));
+const EDITOR_TABS = [
+  { id: 'shuffle', label: 'Shuffle' },
+  { id: 'modes', label: 'Modes' },
+  { id: 'look', label: 'Look' },
+  { id: 'lyrics', label: 'Lyrics' },
+  { id: 'frame', label: 'Frame' },
+  { id: 'background', label: 'Scene' },
+] as const;
+const SHUFFLE_FREQUENCY_OPTIONS: { value: ShuffleFrequency; label: string }[] = [
+  { value: 'chill', label: 'Chill' },
+  { value: 'normal', label: 'Normal' },
+  { value: 'fast', label: 'Fast' },
+  { value: 'rapid', label: 'Rapid' },
+];
+const WATERMARK_TRACK_COLOR = { true: colors.accent, false: colors.elevated } as const;
+
+/**
+ * Dark pro-editor palette (redesign 2026-12-24, refs 05–07):
+ * black stage, media dominant on top, #1C1C1E bottom panel,
+ * gray tabs → white + underline, teal primary/selected. TEAL/PANEL
+ * alias the shared theme tokens (colors.accent / colors.panel), same
+ * source child components (TimelineStrip, LookPanel sliders) use.
+ */
+const TEAL = colors.accent;
+const TEAL_DIM = colors.accentDim;
+const PANEL = colors.panel;
+const PANEL_RAISED = colors.elevated;
+const WHITE = '#FFFFFF';
+const GRAY = '#8E8E93';
+const HAIRLINE = 'rgba(255,255,255,0.12)';
 
 /** A fresh random seed per shuffle tap (successive cuts must differ). */
 function randomSeed(): number {
@@ -137,6 +250,7 @@ function partialOf(s: EdlSegment): {
   speed?: number;
   fixedSource?: boolean;
   transitionIn?: EdlSegmentTransition;
+  personTransform?: EdlSegment['personTransform'];
 } {
   return {
     id: s.id,
@@ -146,35 +260,261 @@ function partialOf(s: EdlSegment): {
     ...(s.speed !== undefined ? { speed: s.speed } : {}),
     ...(s.fixedSource ? { fixedSource: true } : {}),
     ...(s.transitionIn ? { transitionIn: s.transitionIn } : {}),
+    ...(s.personTransform ? { personTransform: s.personTransform } : {}),
   };
 }
 
+/** One-line boundary summary for the selected-cut panel row:
+ *  "Auto · Whip Pan · 9f · Stable location" / "Cut · Jump on beat". */
+function transitionSummary(segment: EdlSegment, fps: number): string {
+  const t = sanitizeTransitionIn(segment.transitionIn);
+  if (!t) return 'Cut — hard cut';
+  const resolved = resolvedTransitionKind(t, `${segment.id}:${segment.takeId}`);
+  const parts: string[] = [];
+  if (resolved === 'none') parts.push(t.auto ? 'Auto · Cut' : 'Cut');
+  else {
+    const def = getTransition(resolved);
+    // Display the clamped width the window actually renders
+    // (legacy Auto durations can exceed the resolved kind's max).
+    const frames = Math.min(def.maxDurationFrames, Math.max(def.minDurationFrames, t.durationFrames));
+    parts.push(`${t.auto ? 'Auto · ' : ''}${def.name}`);
+    parts.push(`${frames}f · ${(frames / fps).toFixed(2)}s`);
+  }
+  if (t.backgroundMode === 'continuity') parts.push('Stable location');
+  if (t.locationJumpCutOnBeat) parts.push('Location jump on beat');
+  return parts.join(' · ');
+}
+
 /**
- * The one decorative animation in the product (design system §4): a
- * single lime sweep across the preview frame when a new cut lands,
- * ~800ms, ease-out, never looped.
+ * Motion-2 (2026-12-24) — editor motion, all Reanimated on the UI
+ * thread, all honouring Reduce Motion (instant final state), none
+ * touching shuffle/sync/EDL logic:
+ * - a new cut lands with a subtle preview pulse (scale 1.015, spring
+ *   back) instead of the old teal SweepOverlay gradient — the cuts
+ *   themselves re-deal in the timeline (ShuffleSettle, musicMotion);
+ * - the bottom-panel tab underline slides between tabs (TAB_SPRING)
+ *   and the panel body height springs open/closed/between tabs
+ *   (PanelAccordion, SHEET_SPRING) while the preview shrinks to
+ *   84% to make room, springing back when the panel closes;
+ * - a Look preset change crossfades the preview frame's opacity
+ *   (dip to 0.45 and back) so the native grade rebuild reads as a
+ *   morph, not a pop. A true dual-preview crossfade would need two
+ *   native player items alive at once — not worth the crash risk
+ *   for a grade swap; slider/intensity drags do not fade (they are
+ *   continuous, the rebuild already tracks the finger).
  */
-function SweepOverlay({ width }: { width: number }) {
-  const [x] = useState(() => new Animated.Value(-width));
+
+/**
+ * Height-springing accordion body: measures its content's natural
+ * height and springs the clipped container to it, so opening,
+ * closing and switching tabs all move as one panel instead of
+ * teleporting the scroll content. Closing keeps the last content
+ * mounted (frozen, non-interactive) until the spring lands, then
+ * unmounts. Content that grows while open (a disclosure inside a
+ * panel) re-springs to the new height. Reduce Motion: instant.
+ */
+function PanelAccordion({ open, children }: { open: boolean; children: ReactNode }) {
+  const reducedMotion = useReducedMotion();
+  const height = useSharedValue(0);
+  const measured = useSharedValue(0);
+  // Sheet pattern: mount for the entrance during render; the last
+  // open content is kept (frozen) so the close spring has something
+  // to shrink, then unmounts when the spring lands.
+  const [rendered, setRendered] = useState(open);
+  const [prevOpen, setPrevOpen] = useState(open);
+  const [lastOpenNode, setLastOpenNode] = useState<ReactNode>(open ? children : null);
+  if (open !== prevOpen) {
+    setPrevOpen(open);
+    if (open) setRendered(true);
+  }
+  if (open && lastOpenNode !== children) setLastOpenNode(children);
+
+  // Defined before the effect below: react-hooks/immutability
+  // forbids mutating shared values captured by an effect from a
+  // handler created after it. Reanimated shared values are the
+  // sanctioned mutable channel here (same pattern as Sheet).
+  const onContentLayout = (e: LayoutChangeEvent) => {
+    const h = e.nativeEvent.layout.height;
+    if (Math.abs(h - measured.value) < 0.5) return;
+    measured.value = h;
+    if (open) {
+      height.value = reducedMotion ? h : withSpring(h, SHEET_SPRING);
+    }
+  };
+
   useEffect(() => {
-    const anim = Animated.timing(x, {
-      toValue: width,
-      duration: 800,
-      easing: Easing.out(Easing.cubic),
-      useNativeDriver: true,
-    });
-    anim.start();
-    return () => anim.stop();
-  }, [width, x]);
+    if (open) {
+      if (measured.value > 0) {
+        height.value = reducedMotion ? measured.value : withSpring(measured.value, SHEET_SPRING);
+      }
+    } else if (rendered) {
+      if (reducedMotion) {
+        height.value = withTiming(0, { duration: 1 }, (finished) => {
+          if (finished) runOnJS(setRendered)(false);
+        });
+      } else {
+        height.value = withSpring(0, SHEET_SPRING, (finished) => {
+          if (finished) runOnJS(setRendered)(false);
+        });
+      }
+    }
+  }, [open, rendered, reducedMotion, height, measured]);
+
+  const containerStyle = useAnimatedStyle(() => ({ height: height.value }));
+  const node = open ? children : rendered ? lastOpenNode : null;
+  if (!node) return null;
   return (
-    <Animated.View style={[StyleSheet.absoluteFill, { transform: [{ translateX: x }], opacity: 0.4 }]} pointerEvents="none">
-      <LinearGradient
-        colors={[...colors.iridescent]}
-        start={{ x: 0, y: 0 }}
-        end={{ x: 1, y: 0 }}
-        style={{ width: Math.max(1, width * 0.9), height: '100%' }}
-      />
+    <Animated.View style={[styles.accordionClip, containerStyle]} pointerEvents={open ? 'auto' : 'none'}>
+      <View onLayout={onContentLayout}>{node}</View>
     </Animated.View>
+  );
+}
+
+/** One bottom-panel tab: gray label cross-fading to white on the
+ *  shared tab spring; the underline itself is a single sliding bar
+ *  owned by the row (see EditorWorkspace). */
+function EditorTab({
+  label,
+  active,
+  onPress,
+  onLayout,
+}: {
+  label: string;
+  active: boolean;
+  onPress: () => void;
+  onLayout: (x: number, width: number) => void;
+}) {
+  const reducedMotion = useReducedMotion();
+  const press = usePressFeedback({ pressedScale: 1 });
+  const selection = useSharedValue(active ? 1 : 0);
+  useEffect(() => {
+    selection.value = reducedMotion ? (active ? 1 : 0) : withSpring(active ? 1 : 0, TAB_SPRING);
+  }, [active, reducedMotion, selection]);
+  const labelStyle = useAnimatedStyle(() => ({
+    color: interpolateColor(selection.value, [0, 1], [GRAY, WHITE]),
+  }));
+  return (
+    <AnimatedPressable
+      onPress={onPress}
+      onPressIn={press.onPressIn}
+      onPressOut={press.onPressOut}
+      accessibilityRole="tab"
+      accessibilityState={{ selected: active }}
+      accessibilityLabel={`${label} tab`}
+      onLayout={(e) => onLayout(e.nativeEvent.layout.x, e.nativeEvent.layout.width)}
+      style={[styles.tab, press.style]}>
+      <Animated.Text style={[styles.tabText, active && styles.tabTextActive, labelStyle]}>
+        {label}
+      </Animated.Text>
+    </AnimatedPressable>
+  );
+}
+
+/**
+ * Playhead leaves (perf audit 2026-12-24, P0): the native preview
+ * reports position at 4Hz. That tick used to be useState at the top
+ * of EditorWorkspace, re-rendering the whole ~1,900-line screen
+ * (preview, timeline, panels, lyrics) four times a second. Now the
+ * position lives in a TickStore and only these leaves subscribe:
+ * the transport readout/bar, the lyrics overlay, the timeline's
+ * playhead layers (inside TimelineStrip) and the rhythm-mode
+ * picker's disabled state. Everything else renders only for real
+ * edits. Display only — the engine owns playback/sync as before.
+ */
+function TransportBar({
+  positionStore,
+  totalSeconds,
+  paused,
+  disabled,
+  onToggle,
+}: {
+  positionStore: TickStore<number>;
+  totalSeconds: number;
+  paused: boolean;
+  disabled: boolean;
+  onToggle: () => void;
+}) {
+  const positionSeconds = useTickValue(positionStore);
+  return (
+    <View style={styles.transport}>
+      <Pressable
+        onPress={onToggle}
+        disabled={disabled}
+        hitSlop={6}
+        accessibilityRole="button"
+        accessibilityLabel={paused ? 'Play preview' : 'Pause preview'}
+        accessibilityState={{ disabled }}
+        style={[styles.playButton, disabled && styles.historyButtonDisabled]}>
+        <Ionicons name={paused ? 'play' : 'pause'} size={20} color={WHITE} />
+      </Pressable>
+      <Text style={styles.transportTime}>{formatTime(Math.min(positionSeconds, totalSeconds))}</Text>
+      <View style={styles.progressTrack}>
+        <View
+          style={[
+            styles.progressFill,
+            { width: `${totalSeconds > 0 ? Math.min(100, Math.max(0, (positionSeconds / totalSeconds) * 100)) : 0}%` },
+          ]}
+        />
+      </View>
+      <Text style={styles.transportTime}>{formatTime(totalSeconds)}</Text>
+    </View>
+  );
+}
+
+function LiveLyricsOverlay({
+  positionStore,
+  lyrics,
+  width,
+  height,
+}: {
+  positionStore: TickStore<number>;
+  lyrics: React.ComponentProps<typeof LyricsOverlay>['lyrics'];
+  width: number;
+  height?: number;
+}) {
+  const positionSeconds = useTickValue(positionStore);
+  return (
+    <LyricsOverlay lyrics={lyrics} positionSeconds={positionSeconds} width={width} height={height} />
+  );
+}
+
+/** Rhythm-mode picker: subscribes to the playhead only to know
+ *  whether a cut sits under it (Repeat/Stutter disabled state). */
+function RhythmModePicker({
+  positionStore,
+  edl,
+  selected,
+  takesLength,
+  onApply,
+}: {
+  positionStore: TickStore<number>;
+  edl: Edl | null;
+  selected: EdlSegment | null;
+  takesLength: number;
+  onApply: (modeId: RhythmModeId) => void;
+}) {
+  const positionSeconds = useTickValue(positionStore);
+  const hasModeTarget =
+    !!selected ||
+    !!(edl && segmentAtFrame(edl, secondsToFrames(positionSeconds, edl.fps)));
+  const options = useMemo(
+    () =>
+      RHYTHM_MODES.map((mode) => ({
+        value: mode.id,
+        label: mode.name,
+        description: mode.description,
+        disabled: (mode.needsTwoTakes && takesLength < 2) || (mode.needsTarget && !hasModeTarget),
+      })),
+    [takesLength, hasModeTarget],
+  );
+  return (
+    <DropdownPicker<RhythmModeId>
+      value={null}
+      placeholder="Choose a pattern…"
+      options={options}
+      onChange={onApply}
+      accessibilityLabel="Edit mode pattern"
+    />
   );
 }
 
@@ -186,23 +526,69 @@ export default function EditorScreen() {
   return <EditorWorkspace key={studio.activeProjectId ?? 'none'} />;
 }
 
+/**
+ * Non-blocking "preparing person masks" chip over the preview.
+ * While a required mask (background or masked transition) is
+ * still preparing, preview renders the interim live matte; the
+ * chip says so instead of letting it pass as final, and the
+ * preview rebuilds onto the precomputed matte when ready
+ * (maskStatusKey in the preview key). Own subscription so
+ * progress ticks re-render only this chip, not the editor.
+ */
+function MaskPreparingChip({ takeIds }: { takeIds: readonly string[] }) {
+  const states = usePersonMaskStates(takeIds);
+  const preparing = states.filter((s) => s.status === 'preparing');
+  if (preparing.length === 0) return null;
+  const progress = Math.min(...preparing.map((s) => s.progress));
+  const pausedThermal = preparing.some((s) => s.stage === 'paused-thermal');
+  return (
+    <View style={styles.maskPreparingChip} pointerEvents="none">
+      <ActivityIndicator size="small" color={WHITE} />
+      <Text style={styles.maskPreparingText}>
+        {pausedThermal
+          ? 'Mask prep paused to cool · preview is interim'
+          : `Preparing masks ${Math.round(progress * 100)}% · preview is interim`}
+      </Text>
+    </View>
+  );
+}
+
 function EditorWorkspace() {
   const insets = useSafeAreaInsets();
   const studio = useStudio();
-  const { activeProject, track, takes, trackSections } = studio;
+  const { activeProject, track, takes, trackSections, applyEdl } = studio;
   const storedEdl = studio.edl;
   const { width: winW, height: winH } = useWindowDimensions();
 
-  // Two faces, one workspace (Jaizon, 2026-11-09): the screen OPENS
-  // on the shuffle landing — preview of the already-shuffled cut,
-  // Reshuffle, Edit, Continue, nothing else — and the full editing
-  // surface lives one tap deeper in 'edit'. All state/logic below is
-  // shared; only the presentation branches.
-  const [mode, setMode] = useState<'shuffle' | 'edit'>('shuffle');
+  // Three faces, one workspace (refs 05–07, QA P1-1): 'takes'
+  // previews the recorded takes and deals the first cut on the
+  // Shuffle tap, 'shuffle' is the dealt-cut landing, 'edit' is the
+  // full editing surface. Opens on Takes when there is no cut yet
+  // (arriving from Record — no more auto-shuffle on open); a
+  // project with an existing cut opens on Shuffle, unchanged.
+  // All state/logic below is shared; only presentation branches.
+  const [mode, setMode] = useState<'takes' | 'shuffle' | 'edit'>(() =>
+    studio.edl && studio.edl.segments.length > 0 ? 'shuffle' : 'takes',
+  );
+  /** Take previewed on the Takes face; null = latest take. */
+  const [selectedTakeId, setSelectedTakeId] = useState<string | null>(null);
   const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(null);
+  /** Segment whose entry-transition marker is selected on the strip
+   *  (tapping the marker also selects that cut, so the panel below
+   *  shows its transition controls; tapping a cut body clears it). */
+  const [selectedTransitionId, setSelectedTransitionId] = useState<string | null>(null);
+  /** Transition inspector sheet (tap a boundary marker). The sheet
+   *  edits the boundary into `selectedTransitionId`'s segment. */
+  const [transitionInspectorOpen, setTransitionInspectorOpen] = useState(false);
   const [paused, setPaused] = useState(true);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [positionSeconds, setPositionSeconds] = useState(0);
+  // Playhead position: a tick store, NOT state (see TransportBar).
+  // setPositionSeconds keeps its name so every existing call site
+  // (shuffle reset, select, scrub, lyrics seek) is unchanged — it
+  // now notifies only the subscribing leaves.
+  const [positionStore] = useState(() => new TickStore(0));
+  const setPositionSeconds = positionStore.set;
+  const isPlayingRef = useRef(false);
   const [previewStatus, setPreviewStatus] = useState<PreviewStatus | null>(null);
   const [previewNonce, setPreviewNonce] = useState(0);
   const [justShuffled, setJustShuffled] = useState(false);
@@ -215,11 +601,115 @@ function EditorWorkspace() {
   // Edit consolidation (2026-11-13): the controls below the timeline
   // live in collapsible sections — one open at a time, all closed by
   // default, so the preview + timeline stay the hero.
-  const [openSection, setOpenSection] = useState<'modes' | 'shuffle' | 'look' | 'lyrics' | 'project' | 'extra-styles' | null>(
+  const [openSection, setOpenSection] = useState<'modes' | 'shuffle' | 'look' | 'lyrics' | 'frame' | 'background' | null>(
     null,
   );
-  const toggleSection = (section: 'modes' | 'shuffle' | 'look' | 'lyrics' | 'project' | 'extra-styles') =>
-    setOpenSection((current) => (current === section ? null : section));
+  const toggleSection = useCallback(
+    (section: 'modes' | 'shuffle' | 'look' | 'lyrics' | 'frame' | 'background') => {
+      hapticSelection();
+      setOpenSection((current) => (current === section ? null : section));
+    },
+    [],
+  );
+  // Frame tab: uncommitted person drag/pinch (marker shows on the
+  // guides; the store — and preview rebuild — lands on release).
+  const [framingDraft, setFramingDraft] = useState<{
+    personScale?: number;
+    personOffsetX?: number;
+    personOffsetY?: number;
+  } | null>(null);
+  // Scene-tab before/after compare (src/lib/previewCompare.ts):
+  // latched chip (Original/Matte/Split) + transient press-hold.
+  // Local state only — never persisted, never in the request key,
+  // so compare flips live on the existing preview and export is
+  // structurally unaffected.
+  const [compareChip, setCompareChip] = useState<PreviewCompareState>(PREVIEW_COMPARE_OFF);
+  const [holdingOriginal, setHoldingOriginal] = useState(false);
+
+  // ---- Motion-2 preview/panel motion --------------------------------
+  const reducedMotion = useReducedMotion();
+  /** New-cut pulse: scale bump when sweepKey lands a fresh cut. */
+  const previewPulse = useSharedValue(1);
+  /** Panel-open shrink factor (1 = full size, 0.84 = panel open). */
+  const previewShrink = useSharedValue(1);
+  /** Look-preset crossfade dip. */
+  const lookFade = useSharedValue(1);
+  useEffect(() => {
+    if (sweepKey <= 0 || reducedMotion) return;
+    previewPulse.value = withSequence(
+      withTiming(1.015, { duration: 150, easing: Easing.out(Easing.cubic) }),
+      withSpring(1, TAB_SPRING),
+    );
+  }, [sweepKey, reducedMotion, previewPulse]);
+  useEffect(() => {
+    const target = mode === 'edit' && openSection !== null ? 0.84 : 1;
+    previewShrink.value = reducedMotion ? target : withSpring(target, SHEET_SPRING);
+  }, [mode, openSection, reducedMotion, previewShrink]);
+  const prevLookPresetRef = useRef(studio.look.presetId);
+  useEffect(() => {
+    const presetId = studio.look.presetId;
+    if (prevLookPresetRef.current !== presetId && !reducedMotion) {
+      lookFade.value = withSequence(
+        withTiming(0.45, { duration: 130, easing: Easing.out(Easing.cubic) }),
+        withTiming(1, { duration: 280, easing: Easing.out(Easing.cubic) }),
+      );
+    }
+    prevLookPresetRef.current = presetId;
+  }, [studio.look.presetId, reducedMotion, lookFade]);
+
+  // Sliding tab underline: one bar, springs between tabs, fades out
+  // when every tab is closed. Snaps into place on the first open so
+  // it never slides in from the row's left edge. The row scrolls
+  // horizontally (spec 17pt labels don't fit six-across, QA P1-4),
+  // so the bar tracks each tab's MEASURED layout in scroll-content
+  // coordinates and the row scrolls the open tab into view.
+  const tabScrollRef = useRef<ScrollViewInstance>(null);
+  const tabScrollXRef = useRef(0);
+  const tabViewWidthRef = useRef(0);
+  const takeStripRef = useRef<ScrollViewInstance>(null);
+  const takeStripScrolledRef = useRef(false);
+  const [tabLayouts, setTabLayouts] = useState<Record<string, { x: number; width: number }>>({});
+  const [tabScroll, setTabScroll] = useState({ x: 0, contentWidth: 0, viewWidth: 0 });
+  const tabUnderlineX = useSharedValue(0);
+  const tabUnderlineOpacity = useSharedValue(0);
+  const prevActiveTabRef = useRef(-1);
+  const activeTabLayout = openSection ? tabLayouts[openSection] : undefined;
+  const [lastTabLayout, setLastTabLayout] = useState<{ x: number; width: number } | null>(null);
+  // Render-phase adjustment (PanelAccordion pattern): remember the
+  // open tab's layout so the underline can fade out in place on
+  // close instead of unmounting/shrinking.
+  if (activeTabLayout && activeTabLayout !== lastTabLayout) setLastTabLayout(activeTabLayout);
+  useEffect(() => {
+    if (activeTabLayout) {
+      const target = activeTabLayout.x + activeTabLayout.width * 0.1;
+      tabUnderlineX.value =
+        reducedMotion || prevActiveTabRef.current < 0
+          ? target
+          : withSpring(target, TAB_SPRING);
+      tabUnderlineOpacity.value = reducedMotion ? 1 : withTiming(1, { duration: 160 });
+      // Scroll only when the open tab is (partly) out of view —
+      // tapping a visible tab must not yank the row sideways.
+      const viewLeft = tabScrollXRef.current;
+      const viewRight = viewLeft + tabViewWidthRef.current;
+      if (
+        tabViewWidthRef.current > 0 &&
+        (activeTabLayout.x < viewLeft + spacing.sm ||
+          activeTabLayout.x + activeTabLayout.width > viewRight - spacing.sm)
+      ) {
+        tabScrollRef.current?.scrollTo({
+          x: Math.max(0, activeTabLayout.x - spacing.lg),
+          animated: !reducedMotion,
+        });
+      }
+    } else {
+      tabUnderlineOpacity.value = reducedMotion ? 0 : withTiming(0, { duration: 160 });
+    }
+    prevActiveTabRef.current = activeTabLayout ? 1 : -1;
+  }, [activeTabLayout, reducedMotion, tabUnderlineX, tabUnderlineOpacity]);
+  const tabUnderlineStyle = useAnimatedStyle(() => ({
+    opacity: tabUnderlineOpacity.value,
+    transform: [{ translateX: tabUnderlineX.value }],
+  }));
   /** Uncommitted trim-drag result, shown in the timeline only (no
    *  history push, no preview rebuild) until the drag ends. */
   const [draftEdl, setDraftEdl] = useState<Edl | null>(null);
@@ -289,6 +779,26 @@ function EditorWorkspace() {
   const hasCut = !!edl && edl.segments.length > 0;
   const totalSeconds = edl ? edlDurationSeconds(edl) : 0;
 
+  // Face switch (Takes | Shuffle | Edit). Crossing to/from Takes
+  // swaps the preview composition (single take ↔ cut), so playback
+  // parks at the top; Shuffle ↔ Edit keep playing the same cut, as
+  // before. Entering Edit with no cut selected selects the first
+  // cut (no seek) so its take/speed/transition controls are on
+  // screen instead of buried behind a discovery tap (QA P1-4).
+  const goMode = (next: 'takes' | 'shuffle' | 'edit') => {
+    if (next === mode) return;
+    if (next === 'takes' || mode === 'takes') {
+      setPaused(true);
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      setPositionSeconds(0);
+    }
+    if (next === 'edit' && !selectedSegmentId && edl && edl.segments.length > 0) {
+      setSelectedSegmentId(edl.segments[0].id);
+    }
+    setMode(next);
+  };
+
   // Take-chip thumbnails (one frame per take, via the shared pipeline).
   useEffect(() => {
     let alive = true;
@@ -306,6 +816,10 @@ function EditorWorkspace() {
   const regionStartSeconds = useMemo(
     () =>
       effectiveRegion(studio.trackRegion, track?.durationSeconds)?.startSeconds ?? studio.trackRegion.startSeconds,
+    [studio.trackRegion, track],
+  );
+  const songRegionLengthSeconds = useMemo(
+    () => effectiveRegion(studio.trackRegion, track?.durationSeconds)?.lengthSeconds ?? null,
     [studio.trackRegion, track],
   );
   /**
@@ -371,10 +885,11 @@ function EditorWorkspace() {
    * losing the cut silently; callers clear the notice on their next
    * successful action.
    */
-  const commitEdl = (
-    next: Edl,
-    options?: { skipReanchor?: boolean; editTargetIds?: ReadonlySet<string> },
-  ) => {
+  const commitEdl = useCallback(
+    (
+      next: Edl,
+      options?: { skipReanchor?: boolean; editTargetIds?: ReadonlySet<string> },
+    ) => {
     setUndoStack((stack) => [...stack.slice(-(HISTORY_CAP - 1)), edl]);
     setRedoStack([]);
     setDraftEdl(null);
@@ -391,20 +906,28 @@ function EditorWorkspace() {
           : `${dropped} cuts were removed — their takes have no footage for those parts of the song.`,
       );
     }
-    studio.applyEdl(validated.edl, validated.edl.segments.map((s) => s.takeId));
-  };
+      applyEdl(validated.edl, validated.edl.segments.map((s) => s.takeId));
+      // Callers that clear/set the notice themselves need to know
+      // whether this commit already explained a drop — clearing
+      // unconditionally erased that explanation (fast-modes audit).
+      return dropped;
+    },
+    [edl, reanchorSegments, validate, applyEdl],
+  );
 
   const applyHistoryEdl = (target: Edl | null) => {
     if (target) studio.applyEdl(target, target.segments.map((s) => s.takeId));
     else studio.setEdl(null);
     setSelectedSegmentId(null);
     setPaused(true);
+    isPlayingRef.current = false;
     setIsPlaying(false);
     setPositionSeconds(0);
   };
 
   const handleUndo = () => {
     if (undoStack.length === 0) return;
+    hapticSelection();
     const previous = undoStack[undoStack.length - 1];
     setUndoStack((stack) => stack.slice(0, -1));
     setRedoStack((stack) => [...stack.slice(-(HISTORY_CAP - 1)), edl]);
@@ -413,6 +936,7 @@ function EditorWorkspace() {
 
   const handleRedo = () => {
     if (redoStack.length === 0) return;
+    hapticSelection();
     const next = redoStack[redoStack.length - 1];
     setRedoStack((stack) => stack.slice(0, -1));
     setUndoStack((stack) => [...stack.slice(-(HISTORY_CAP - 1)), edl]);
@@ -436,16 +960,22 @@ function EditorWorkspace() {
         activeProject?.lastShuffleSequence ?? (edl ? edl.segments.map((s) => s.takeId) : undefined),
       regionStartSeconds,
       audioUri: track?.uri ?? null,
-      // The cut renders at the takes' own size (4K takes → 4K cut).
+      // The cut renders at the takes' own size (4K takes → 4K cut);
+      // a non-default aspect pins its exact export canvas instead.
       ...(canvasForTakes(takes) ? { canvas: canvasForTakes(takes)! } : {}),
+      aspect: studio.framing.aspect,
     });
     if (built.segments.length === 0) {
+      hapticWarning();
       setShuffleNote("That didn't cut — check the song is loaded, then try again.");
       return;
     }
+    hapticShuffle();
     commitEdl(built);
+    setMode('shuffle'); // dealing from Takes lands on the cut
     setSelectedSegmentId(null);
     setJustShuffled(true);
+    announce(`New cut ready. ${built.segments.length} cuts.`);
     setShuffleNote(null);
     setPositionSeconds(0);
     setPaused(false); // the new cut auto-plays from the top
@@ -462,23 +992,22 @@ function EditorWorkspace() {
   const handleSingleTakePassthrough = () => {
     const take = takes[0];
     if (!take) return;
-    const regionLengthSeconds =
-      effectiveRegion(studio.trackRegion, track?.durationSeconds)?.lengthSeconds ??
-      take.durationSeconds ??
-      0;
     const built = buildEdlFromSingleTake({
       take,
       regionStartSeconds,
-      regionLengthSeconds,
+      regionLengthSeconds: songRegionLengthSeconds ?? take.durationSeconds ?? 0,
       audioUri: track?.uri ?? null,
-      // The cut renders at the take's own size (4K take → 4K cut).
+      // The cut renders at the take's own size (4K take → 4K cut);
+      // a non-default aspect pins its exact export canvas instead.
       ...(canvasForTakes(takes) ? { canvas: canvasForTakes(takes)! } : {}),
+      aspect: studio.framing.aspect,
     });
     if (built.segments.length === 0) {
       setShuffleNote("That didn't cut — check the song is loaded, then try again.");
       return;
     }
     commitEdl(built);
+    setMode('shuffle'); // passthrough from Takes lands on the cut
     setSelectedSegmentId(null);
     setShuffleNote(null);
     setPositionSeconds(0);
@@ -486,73 +1015,37 @@ function EditorWorkspace() {
     setSweepKey((k) => k + 1);
   };
 
-  // ---- Open on a shuffled cut --------------------------------------
-  // The shuffle landing must always open on a finished cut (Jaizon,
-  // 2026-11-09): when the project has no edit yet, the first shuffle
-  // is generated automatically — exactly once per mount, and
-  // EditorScreen remounts per project, so the guard is per project.
-  // A stored edit is shown as-is; undoing back to no edit must not
-  // trigger a surprise re-shuffle, so the guard is consumed either way.
-  const autoShuffledRef = useRef(false);
-  const handleShuffleRef = useRef(handleShuffle);
-  const handleSingleTakeRef = useRef(handleSingleTakePassthrough);
-  useEffect(() => {
-    handleShuffleRef.current = handleShuffle;
-    handleSingleTakeRef.current = handleSingleTakePassthrough;
-  });
-  useEffect(() => {
-    if (autoShuffledRef.current) return;
-    if (storedEdl) {
-      autoShuffledRef.current = true;
-      return;
-    }
-    if (takes.length === 0) return; // takes haven't landed yet — wait
-    if (takes.length === 1) {
-      // Single-take passthrough: one performance video can't
-      // shuffle, but it IS the cut — lay it end-to-end over the
-      // region instead of opening on an empty landing.
-      const frame = requestAnimationFrame(() => {
-        autoShuffledRef.current = true;
-        handleSingleTakeRef.current();
-      });
-      return () => cancelAnimationFrame(frame);
-    }
-    if (!canShuffle) {
-      autoShuffledRef.current = true;
-      return;
-    }
-    // Deferred by a frame: generating the cut commits state (local
-    // UI state + the store), and doing that synchronously inside the
-    // effect would cascade renders on mount. One frame is invisible
-    // — the landing still opens on the finished, auto-playing cut.
-    // The guard is consumed inside the callback, so if this effect
-    // re-runs first (a dep settled), the pending frame is cancelled
-    // and a fresh one is scheduled instead of doubling up.
-    const frame = requestAnimationFrame(() => {
-      autoShuffledRef.current = true;
-      handleShuffleRef.current();
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [storedEdl, takes.length, canShuffle]);
+  // ---- No auto-shuffle on open (QA P1-1) ---------------------------
+  // A project with takes but no cut opens on the Takes face and the
+  // first cut is dealt by the Shuffle tap there (single take: the
+  // passthrough button). Nothing generates a cut unasked; undoing
+  // back to no edit likewise stays put until the user shuffles.
 
   // ---- Selection & take swap ------------------------------------------
   const selected = edl?.segments.find((s) => s.id === selectedSegmentId) ?? null;
   const selectedIndex = selected && edl ? edl.segments.findIndex((s) => s.id === selected.id) : -1;
 
-  const handleSelectClip = (id: string) => {
-    const seg = edl?.segments.find((s) => s.id === id);
+  const handleSelectClip = useCallback(
+    (id: string) => {
+      const seg = edl?.segments.find((s) => s.id === id);
     // Tapping a cut just selects it (there are no modes) and moves
     // the playhead to its start so the panel and preview agree.
-    setSelectedSegmentId(id);
-    if (seg && edl) {
-      const start = framesToSeconds(seg.timelineStartFrame, edl.fps);
-      setPositionSeconds(start);
-      previewRef.current?.seek(start);
-    }
-  };
+    // Selection haptic: TimelineStrip segment press, change-only
+    // (re-tapping the selected cut stays silent) — not duplicated here.
+      setSelectedSegmentId(id);
+      setSelectedTransitionId(null);
+      if (seg && edl) {
+        const start = framesToSeconds(seg.timelineStartFrame, edl.fps);
+        setPositionSeconds(start);
+        previewRef.current?.seek(start);
+      }
+    },
+    [edl, setPositionSeconds],
+  );
 
   const handleSwitchTake = (segment: EdlSegment, take: Take) => {
     if (!edl || take.id === segment.takeId) return;
+    hapticSelection();
     // Keep the cut's place and length; recompute where its footage
     // lives inside the new take via the single shared mapping.
     // (commitEdl's sync anchor re-derives the same value — this keeps
@@ -588,9 +1081,10 @@ function EditorWorkspace() {
    *  re-anchoring after the stretch would push every follower past
    *  the end of its take and delete it (slow-mo bug, 2026-11-13).
    *  The song never changes: speed is video-only. */
-  const SPEED_OPTIONS = [0.25, 0.5, 1, 1.5, 2] as const;
-  const handleSetSpeed = (segment: EdlSegment, speed: number) => {
+  const handleSetSpeed = useCallback(
+    (segment: EdlSegment, speed: number) => {
     if (!edl || segmentSpeed(segment) === speed) return;
+    hapticSelection();
     commitEdl(
       {
         ...edl,
@@ -598,48 +1092,164 @@ function EditorWorkspace() {
           s.id === segment.id ? { ...s, speed: speed === 1 ? undefined : speed } : s,
         ),
       },
-      { skipReanchor: true },
-    );
-  };
+        { skipReanchor: true },
+      );
+    },
+    [edl, commitEdl],
+  );
 
-  // ---- Transitions (Edit Modes Stage 3) -----------------------------
-  /** Transition into the selected cut, across its entry boundary
-   *  (the first cut has no boundary in — its chips are hidden).
-   *  One tap, through the normal commit path (undoable, re-laid-
-   *  out, validated). Changing the kind keeps the current width;
-   *  a new transition starts at the 0.4 s default. The cut stays
-   *  the same length and the song never changes — a transition
-   *  only overlaps the boundary, it never extends the cut. */
-  const TRANSITION_KINDS: { id: TransitionKind | 'none'; name: string }[] = [
-    { id: 'none', name: 'None' },
-    { id: 'dip', name: 'Dip' },
-    { id: 'crossfade', name: 'Crossfade' },
-  ];
-  const TRANSITION_DURATION_OPTIONS = [0.25, 0.5, 1] as const;
-  const handleSetTransition = (
-    segment: EdlSegment,
-    kind: TransitionKind | 'none',
-    durationSeconds?: number,
-  ) => {
-    if (!edl) return;
-    const current = segment.transitionIn;
-    const durationFrames =
-      durationSeconds !== undefined
-        ? secondsToFrames(durationSeconds, edl.fps)
-        : (current?.durationFrames ?? DEFAULT_TRANSITION_DURATION_FRAMES);
-    commitEdl({
-      ...edl,
-      segments: edl.segments.map((s) => {
-        if (s.id !== segment.id) return s;
-        if (kind === 'none') {
-          const { transitionIn: _dropped, ...rest } = s;
-          return rest;
-        }
-        const transitionIn: EdlSegmentTransition = { kind, durationFrames };
-        return { ...s, transitionIn };
-      }),
-    });
-  };
+  const handleSpeedChange = useCallback(
+    (speed: number) => {
+      if (selected) handleSetSpeed(selected, speed);
+    },
+    [selected, handleSetSpeed],
+  );
+
+  // ---- Transitions (inspector) ------------------------------------
+  /** The boundary the inspector edits: the segment the selected
+   *  marker leads into (index > 0 — the first cut has no boundary). */
+  const inspectorIndex =
+    edl && selectedTransitionId
+      ? edl.segments.findIndex((seg) => seg.id === selectedTransitionId)
+      : -1;
+  const inspectorSegment =
+    edl && inspectorIndex > 0 ? edl.segments[inspectorIndex] : null;
+  const inspectorTransition = sanitizeTransitionIn(inspectorSegment?.transitionIn);
+  const inspectorResolvedKind =
+    inspectorSegment && inspectorTransition
+      ? resolvedTransitionKind(
+          inspectorTransition,
+          `${inspectorSegment.id}:${inspectorSegment.takeId}`,
+        )
+      : ('none' as const);
+
+  /** Inspector edit for one boundary: full-object replace through
+   *  the normal commit path (undoable, re-laid-out, validated).
+   *  The anchor is skipped — a transition moves no boundary and
+   *  no source start, and re-anchoring could only hurt followers
+   *  of a slowed cut. The cut stays the same length and the song
+   *  never changes: a transition only overlaps the boundary. */
+  const handleTransitionChange = useCallback(
+    (next: EdlSegmentTransition | undefined) => {
+      if (!edl || !inspectorSegment) return;
+      commitEdl(
+        {
+          ...edl,
+          segments: edl.segments.map((seg) => {
+            if (seg.id !== inspectorSegment.id) return seg;
+            if (!next) {
+              const { transitionIn: _dropped, ...rest } = seg;
+              return rest;
+            }
+            return { ...seg, transitionIn: next };
+          }),
+        },
+        { skipReanchor: true },
+      );
+    },
+    [edl, inspectorSegment, commitEdl],
+  );
+
+  /** Auto Mode + Apply to all (useTransitionAuto): the toggle
+   *  commits the feature-scored pick for this boundary, Apply to
+   *  all from an Auto boundary feature-picks every boundary, and
+   *  from a manual boundary copies it (seeds re-derived per
+   *  boundary). All one undoable commit, anchor skipped. */
+  const { handleAutoChange, handleApplyTransitionToAll } = useTransitionAuto({
+    edl,
+    inspectorIndex,
+    sections: trackSections,
+    lyricLines: studio.lyrics?.lines,
+    lyricOffsetFrames: studio.lyricsOffsetFrames,
+    takes,
+    commitEdl,
+    announce,
+  });
+
+  const openTransitionInspector = useCallback((id: string) => {
+    setSelectedSegmentId(id);
+    setSelectedTransitionId(id);
+    setMode('edit');
+    setTransitionInspectorOpen(true);
+  }, []);
+
+  /** Tap/grab a transition marker: select the transition and the
+   *  cut it leads into, and park the playhead at the transition's
+   *  start so play / ruler-scrub / centre-drag runs through it. */
+  const handleSelectTransition = useCallback(
+    (id: string) => {
+      if (!edl) return;
+      const index = edl.segments.findIndex((seg) => seg.id === id);
+      const seg = edl.segments[index];
+      if (!seg || index === 0) return;
+      // Selection haptic: TimelineStrip marker grab, change-only
+      // (accessibility increment/decrement fires its own tick) —
+      // not duplicated here.
+      setSelectedSegmentId(id);
+      setSelectedTransitionId(id);
+      const t = sanitizeTransitionIn(seg.transitionIn);
+      const halfFrames = t && t.kind !== 'none' ? t.durationFrames / 2 : 0;
+      const start = Math.max(
+        0,
+        framesToSeconds(seg.timelineStartFrame - halfFrames, edl.fps),
+      );
+      setPositionSeconds(start);
+      previewRef.current?.seek(start);
+    },
+    [edl, setPositionSeconds],
+  );
+
+  /** Drag a transition marker's edges: 'move' drafts the new width
+   *  on the strip only (marker + label follow the finger, preview
+   *  keeps the committed EDL — same contract as trim); 'end'
+   *  commits once (one undo step, preview rebuilds). Width clamps
+   *  to the stored range and to twice the shorter neighbouring
+   *  cut, so the marker never reaches past either cut it joins
+   *  (the effective window clamps the same way in edl.ts). */
+  const handleTransitionDrag = useCallback(
+    (event: TimelineTransitionDragEvent) => {
+      if (!edl) return;
+      const index = edl.segments.findIndex((seg) => seg.id === event.clipId);
+      const seg = edl.segments[index];
+      if (!seg?.transitionIn || seg.transitionIn.kind === 'none' || index === 0) return;
+      const maxFrames = Math.min(
+        MAX_TRANSITION_DURATION_FRAMES,
+        2 *
+          Math.min(
+            segmentTimelineDurationFrames(edl.segments[index - 1]),
+            segmentTimelineDurationFrames(seg),
+          ),
+      );
+      const durationFrames = Math.min(
+        Math.max(MIN_TRANSITION_DURATION_FRAMES, maxFrames),
+        Math.max(
+          MIN_TRANSITION_DURATION_FRAMES,
+          seg.transitionIn.durationFrames + Math.round(event.deltaSeconds * edl.fps),
+        ),
+      );
+      if (durationFrames === seg.transitionIn.durationFrames) {
+        if (event.phase === 'move') setDraftEdl(null);
+        return;
+      }
+      const next: Edl = {
+        ...edl,
+        segments: edl.segments.map((s) =>
+          s.id === seg.id
+            ? { ...s, transitionIn: { ...seg.transitionIn!, durationFrames } }
+            : s,
+        ),
+      };
+      if (event.phase === 'move') setDraftEdl(next);
+      else {
+        // Release-commit tap — unless the strip already ticked for
+        // an accessibility increment/decrement (double-fire fix).
+        if (!event.hapticAlreadyFired) hapticSelection();
+        setDraftEdl(null);
+        commitEdl(next, { skipReanchor: true });
+      }
+    },
+    [edl, commitEdl],
+  );
 
   // ---- Rhythm modes (Edit Modes Stage 2) ---------------------------
   // Length of the used song region, in frames — modes that stretch
@@ -650,46 +1260,73 @@ function EditorWorkspace() {
   );
   const regionFrames = secondsToFrames(regionLengthSeconds, DEFAULT_FPS);
   /** The cut Repeat / Stutter loops: the selected one, or the one
-   *  under the playhead when nothing is selected. */
-  const modeTarget = selected ?? (edl ? segmentAtFrame(edl, secondsToFrames(positionSeconds, edl.fps)) : null);
+   *  under the playhead when nothing is selected. Read at tap time
+   *  from the tick store — exact, without re-rendering per tick. */
+  const getModeTarget = useCallback(
+    () =>
+      selected ??
+      (edl ? segmentAtFrame(edl, secondsToFrames(positionStore.get(), edl.fps)) : null),
+    [selected, edl, positionStore],
+  );
   /** One tap, through the normal commit path — undoable, and the
    *  preview rebuilds from the same EDL the exporter will use. A
    *  mode that can't apply says so in the notice instead of failing
    *  silently. The song never changes: modes only re-cut video. */
-  const handleApplyMode = (modeId: RhythmModeId) => {
+  const handleApplyMode = useCallback(
+    (modeId: RhythmModeId) => {
     if (!edl || !hasCut) return;
     const takeIds = takes.map((t) => t.id);
     let next: Edl | null = null;
+    let clippedFrames = 0;
     if (modeId === 'fast-cuts') {
       next = applyFastCuts(edl, takeIds);
       if (!next) {
+        hapticWarning();
         setShuffleNote('Fast Cuts needs at least two takes to alternate between.');
         return;
       }
     } else if (modeId === 'fast-slow-fast') {
       next = applyFastSlowFast(edl, takeIds, regionFrames);
       if (!next) {
-        setShuffleNote('Fast–Slow–Fast needs at least two takes to alternate between.');
+        hapticWarning();
+        setShuffleNote('Fast–Slow–Fast needs at least one take.');
         return;
       }
     } else {
+      const modeTarget = getModeTarget();
       if (!modeTarget) {
+        hapticWarning();
         setShuffleNote('Tap a cut first — Repeat and Stutter loop the cut you pick.');
         return;
       }
-      next = applyRepeat(edl, modeTarget.id, regionFrames, modeId === 'repeat' ? REPEAT_MODE : STUTTER_MODE);
+      const options = modeId === 'repeat' ? REPEAT_MODE : STUTTER_MODE;
+      clippedFrames = repeatClippedFrames(edl, modeTarget.id, regionFrames, options);
+      next = applyRepeat(edl, modeTarget.id, regionFrames, options);
       if (!next) {
+        hapticWarning();
         setShuffleNote('Could not loop that cut.');
         return;
       }
     }
-    commitEdl(next);
+    hapticImpact('medium');
+    const dropped = commitEdl(next);
     setSelectedSegmentId(null);
-    setShuffleNote(null);
-    setPositionSeconds(0);
-    setPaused(false); // the new cut auto-plays from the top, like a shuffle
-    setSweepKey((k) => k + 1);
-  };
+    // Never erase commitEdl's drop explanation; surface loop
+    // truncation instead of silently amputating the cut's end.
+    if (dropped === 0) {
+      setShuffleNote(
+        clippedFrames > 0
+          ? 'Loop added — the end of the cut was trimmed to fit the song.'
+          : null,
+      );
+    }
+      setPositionSeconds(0);
+      setPaused(false); // the new cut auto-plays from the top, like a shuffle
+      setSweepKey((k) => k + 1);
+    },
+    [edl, hasCut, takes, regionFrames, getModeTarget, commitEdl, setPositionSeconds],
+  );
+
 
   /** Would switching `segment` to `take` start past the take's end? */
   const switchWouldEmpty = (segment: EdlSegment, take: Take): boolean => {
@@ -716,10 +1353,13 @@ function EditorWorkspace() {
    * first cut starts at frame 0 and has nothing to ripple against,
    * so its start handle is inert by design.
    */
-  const handleTrimDrag = (event: TimelineTrimDragEvent) => {
+  const handleTrimDrag = useCallback(
+    (event: TimelineTrimDragEvent) => {
     if (!edl) return;
     if (event.phase === 'end') {
-      if (draftEdl) commitEdl(draftEdl, { editTargetIds: new Set([event.clipId]) });
+      // Commit haptic: TimelineStrip trim handle on release AND
+      // terminate (change-guarded) — not duplicated here.
+      if (draftEdl) { commitEdl(draftEdl, { editTargetIds: new Set([event.clipId]) }); }
       setDraftEdl(null);
       return;
     }
@@ -774,17 +1414,19 @@ function EditorWorkspace() {
     // The trimmed cut is the direct edit target: the anchor's stretch
     // guard never applies to it, so its source follows the boundary
     // even downstream of a slowed cut.
-    setDraftEdl({
-      ...laid,
-      segments: reanchorSegments(laid.segments, laid.fps, new Set([event.clipId])),
-    });
-  };
+      setDraftEdl({
+        ...laid,
+        segments: reanchorSegments(laid.segments, laid.fps, new Set([event.clipId])),
+      });
+    },
+    [edl, draftEdl, commitEdl, reanchorSegments],
+  );
 
   // ---- Preview ---------------------------------------------------------
   const takeUriById = useCallback((id: string) => takes.find((t) => t.id === id)?.uri, [takes]);
 
-  // Watermark: the flag lives on the project (toggled in Edit mode
-  // below) and drives the WatermarkOverlay on the preview frame.
+  // Watermark: the flag lives on the project (toggled in Edit's
+  // Look tab) and drives the WatermarkOverlay on the preview frame.
   // The native preview request deliberately carries NO watermark
   // fields: a composition with the animation tool throws when a
   // player item assigns it (Edit crash, 2026-11-09), so previews are
@@ -823,6 +1465,10 @@ function EditorWorkspace() {
   // Section-header summaries (Edit consolidation, 2026-11-13): what a
   // collapsed section holds, so the state stays legible at a glance.
   const lookPreset = lookPresetById(studio.look.presetId);
+  // Per-take look scope (effects stack): the selected cut's take
+  // and whether it grades by its own look or inherits the project.
+  const lookScopeTake = selected ? takes.find((t) => t.id === selected.takeId) : undefined;
+  const lookScopeEffects = resolveTakeEffects(lookScopeTake, studio.look);
   const lookHasOverrides = !!studio.look.overrides && Object.keys(studio.look.overrides).length > 0;
   const lyricsLineCount = studio.lyrics?.lines.length ?? 0;
   const lyricsSummary =
@@ -838,66 +1484,202 @@ function EditorWorkspace() {
   // the request key below carries the URI, so the preview rebuilds
   // on the EQ'd song when it arrives. Until then — and whenever the
   // project has Auto EQ off — the original plays.
-  const eqSongUri = useEqSongUri(edl?.audio.uri, studio.autoEqEnabled);
+  // Takes face preview: the selected take laid over the song region
+  // by the SAME single-take bridge the passthrough commits — an
+  // UNCOMMITTED EDL, so previewing a take never creates/replaces a
+  // cut and sync (measured offset + manual calibration, via the
+  // bridge's shared mapping) is exactly what a shuffle would use.
+  const selectedTake = takes.find((t) => t.id === selectedTakeId) ?? takes[0] ?? null;
+  const takesPreviewEdl = useMemo(() => {
+    if (mode !== 'takes' || !selectedTake) return null;
+    const built = buildEdlFromSingleTake({
+      take: selectedTake,
+      regionStartSeconds,
+      regionLengthSeconds: songRegionLengthSeconds ?? selectedTake.durationSeconds ?? 0,
+      audioUri: track?.uri ?? null,
+      ...(canvasForTakes(takes) ? { canvas: canvasForTakes(takes)! } : {}),
+      aspect: studio.framing.aspect,
+    });
+    // Same validation a commit runs: a take with no footage at the
+    // region start previews as unavailable, never a broken request.
+    return validate(built).edl;
+  }, [
+    mode,
+    selectedTake,
+    regionStartSeconds,
+    songRegionLengthSeconds,
+    track,
+    takes,
+    studio.framing.aspect,
+    validate,
+  ]);
+  /** The composition the preview plays: single take on Takes, cut else. */
+  const previewEdl = mode === 'takes' ? takesPreviewEdl : edl;
+  const previewTotalSeconds = previewEdl ? edlDurationSeconds(previewEdl) : 0;
+
+  const eqSongUri = useEqSongUri(previewEdl?.audio.uri, studio.autoEqEnabled);
   // Mix & Master (Stage 1): when the project has it on, the
   // dynamically-EQ'd copy REPLACES the Auto EQ copy — the dynamic
   // curve already contains the per-window version of Auto EQ's
   // static cut, so running both would cut twice. Off by default;
   // the toggle comes with the Stage 3 screen.
-  const mmSongUri = useMixMasterSongUri(edl?.audio.uri, studio.mixMasterEnabled, studio.mixMasterStages);
+  const mmSongUri = useMixMasterSongUri(previewEdl?.audio.uri, studio.mixMasterEnabled, studio.mixMasterStages);
   const songUri = studio.mixMasterEnabled ? mmSongUri : eqSongUri;
-
-  // Extra Styles 2.0: the project's scene, prepared once and kept
-  // live — the handle rides the preview request below. A param
-  // edit never restarts playback (the native update keeps the
-  // handle); a style switch rebuilds the request key and the
-  // preview restarts, correctly. While 'preparing' the preview
-  // plays without the scene; 'failed' means the same, with a note
-  // in the Extra Styles section — never a stall.
-  const extraStyleScene = useExtraStyleScene({ project: activeProject, edl, takeUriById });
-
-  const previewRequest = useMemo(() => {
-    if (!edl || edl.segments.length === 0) return null;
-    try {
-      const base = edlToCompositeRequest(edlWithTakeCanvas(edl, takes), takeUriById, {
-        look: resolvedLook,
-        normalizeVolume: studio.autoVolume,
-        audioUri: songUri,
-      });
-      // edlToCompositeRequest is owned by another workstream and
-      // takes no scene handle — the handle rides as a spread field
-      // on the built request (CompositeRequest already carries it).
-      return { ...base, extraStyleSceneHandle: extraStyleScene.handle ?? null };
-    } catch {
-      return null;
-    }
-  }, [edl, takeUriById, takes, resolvedLook, studio.autoVolume, songUri, extraStyleScene.handle]);
-  const previewKey = previewRequest ? `${JSON.stringify(previewRequest)}#${previewNonce}` : '';
-
-  const handleProgress = useCallback((pos: number, playing: boolean) => {
-    // While the user scrubs the ruler, their finger owns the displayed
-    // position — engine progress events must not overwrite it.
-    if (!scrubbingRef.current) setPositionSeconds(pos);
-    setIsPlaying(playing);
+  // Bundled background artwork resolves async to a file URI; the
+  // version bump rebuilds the preview request so a gradient-
+  // fallback build swaps in the real still/loop when it lands.
+  const bundledBackgroundAssetsVersion = useBundledBackgroundAssetsVersion();
+  // Pre-resolve the bundled catalog artwork on mount so first
+  // selection previews the artwork, not a gradient flash while
+  // expo-asset materialises it (cached/deduped in backgrounds.ts;
+  // the version bump above rebuilds the preview when it lands).
+  useEffect(() => {
+    void prepareBundledBackgroundAssets();
   }, []);
+
+  // Non-throwing build (robustness audit): a segment referencing a
+  // deleted/evicted take yields a null request + the missing ids,
+  // surfaced in the placeholder below — never a render throw, and
+  // never a pruned cut that would desync from the master song.
+  const previewBuild = useMemo(() => {
+    // Intentional invalidation dep (see above): rebuild when the
+    // bundled background artwork finishes resolving.
+    void bundledBackgroundAssetsVersion;
+    if (!previewEdl || previewEdl.segments.length === 0)
+      return { request: null, missingTakeIds: [] as string[] };
+    const baseEdl = edlWithTakeCanvas(previewEdl, takes);
+    const built = tryEdlToCompositeRequest(baseEdl, takeUriById, {
+      look: resolvedLook,
+      normalizeVolume: studio.autoVolume,
+      audioUri: songUri,
+      // Person-masking backgrounds ride the composition like the
+      // look — preview and export requests carry them identically.
+      // Project framing (person scale/offset, background fit) rides
+      // the same per-clip payload.
+      framing: studio.framing,
+      takePersonTransform: (takeId) => takes.find((t) => t.id === takeId)?.personTransform,
+      takeBackground: (takeId) =>
+        backgroundRequestForTake(takes.find((t) => t.id === takeId), studio.framing, { takes }),
+      // Keyframe tracks: same option Export passes, one builder.
+      keyframes: studio.keyframes,
+    });
+    if (!built.request) return built;
+    // Aspect (Frame tab): exact export canvas per aspect (9:16
+    // keeps the take canvas). Same shape Export renders.
+    const canvas = renderCanvasForAspect(studio.framing.aspect, baseEdl.canvas);
+    return {
+      ...built,
+      // Beat-pulse phase per clip (assumed grid, cut-anchored) —
+      // the Export screen stamps its request identically.
+      request: withPerTakeLooks(
+        withBeatPulseTiming(
+          { ...built.request, canvasWidth: canvas.width, canvasHeight: canvas.height },
+          { fps: baseEdl.fps },
+        ),
+        takes,
+      ),
+    };
+  }, [
+    previewEdl,
+    takeUriById,
+    takes,
+    resolvedLook,
+    studio.autoVolume,
+    studio.framing,
+    songUri,
+    bundledBackgroundAssetsVersion,
+    studio.keyframes,
+  ]);
+  // Animate-switch morph (preview ONLY): while the Background
+  // panel switch flips, the amount drives the LIVE native
+  // channel on the existing preview (NativePreview posterMorph
+  // prop -> setPreviewPosterMorph at rAF rate) for still and
+  // loop posters alike — morph frames never enter the request,
+  // so they never rebuild the composition. Export never sees
+  // it: its payload carries the animate bool and plays the
+  // native per-run bloom ramp.
+  const posterMorph = usePosterAnimationMorph();
+  const previewRequest = previewBuild.request;
+  const previewMissingTake = previewBuild.missingTakeIds.length > 0;
+  // Person masks this cut reads — backgrounds AND masked
+  // transitions (continuity/person-only/occlusion/background-cut)
+  // on background-less clips (masking critic P1-1: those were
+  // never prepared, so preview+export rendered live Vision
+  // forever). Prepare on any cut change; deduped/queued inside,
+  // cache hits are instant. Export gates on the same set.
+  const requiredMaskTakeIds = useMemo(
+    () => (previewRequest ? maskRequiredTakeIds(previewRequest.clips) : []),
+    [previewRequest],
+  );
+  const requiredMaskKey = requiredMaskTakeIds.join('|');
+  useEffect(() => {
+    if (requiredMaskTakeIds.length > 0) {
+      preparePersonMasksForTakeIds(takes, requiredMaskTakeIds, selected?.takeId ?? null);
+    }
+    // requiredMaskKey is the ids' identity; takes only resolves
+    // uris. selected take re-runs to boost its queued job to high
+    // priority (visible take first); dedupe makes repeats cheap.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [requiredMaskKey, selected?.takeId]);
+  // Status-only snapshot (no progress): flips preparing -> ready/
+  // failed rebuild the preview onto the precomputed matte (the
+  // same cache export gates on) instead of leaving the interim
+  // live matte on screen until some unrelated edit.
+  const maskReadyKey = () =>
+    requiredMaskTakeIds
+      .map((id) => (getPersonMaskState(id).status === 'ready' ? '1' : '0'))
+      .join('');
+  const maskStatusKey = useSyncExternalStore(
+    subscribePersonMaskStates,
+    maskReadyKey,
+    maskReadyKey,
+  );
+  // Memoized (perf audit 2026-12-24): stringifying the whole
+  // composition request on EVERY render meant re-serializing every
+  // clip/look/lyric field at 4Hz during playback and per scrub move,
+  // though the request identity only changes when the edit does.
+  const previewKey = useMemo(
+    () =>
+      previewRequest
+        ? `${JSON.stringify(previewRequest)}#${previewNonce}#masks:${maskStatusKey}`
+        : '',
+    [previewRequest, previewNonce, maskStatusKey],
+  );
+
+  const handleProgress = useCallback(
+    (pos: number, playing: boolean) => {
+      // While the user scrubs the ruler, their finger owns the displayed
+      // position — engine progress events must not overwrite it.
+      if (!scrubbingRef.current) setPositionSeconds(pos);
+      // Only a real play/pause flip may re-render the screen; the
+      // 4Hz progress tick itself must not (perf audit P0).
+      if (isPlayingRef.current !== playing) {
+        isPlayingRef.current = playing;
+        setIsPlaying(playing);
+      }
+    },
+    [setPositionSeconds],
+  );
   const handleStatus = useCallback((status: PreviewStatus) => {
     setPreviewStatus(status);
     if (status === 'ended') {
       setPaused(true);
+      isPlayingRef.current = false;
       setIsPlaying(false);
     }
   }, []);
 
-  const togglePlay = () => {
+  const togglePlay = useCallback(() => {
     if (!previewRequest) return;
     if (paused && previewStatus === 'ended') previewRef.current?.seek(0);
     setPaused((p) => !p);
-  };
+  }, [previewRequest, paused, previewStatus]);
 
   /** Ruler scrub: the finger owns the playhead — display updates are
    *  immediate, preview seeks are throttled (~120ms) during the drag
    *  and land exactly on release. */
-  const handleScrub = (seconds: number, phase: 'move' | 'end') => {
+  const handleScrub = useCallback(
+    (seconds: number, phase: 'move' | 'end') => {
     const clamped = Math.max(0, Math.min(seconds, totalSeconds));
     if (phase === 'move') {
       if (!scrubbingRef.current) {
@@ -911,12 +1693,26 @@ function EditorWorkspace() {
         previewRef.current?.seek(clamped);
       }
     } else {
-      previewRef.current?.seek(clamped);
-      setPositionSeconds(clamped);
-      scrubbingRef.current = false;
-      setScrubbing(false);
-    }
-  };
+        previewRef.current?.seek(clamped);
+        setPositionSeconds(clamped);
+        scrubbingRef.current = false;
+        setScrubbing(false);
+      }
+    },
+    [totalSeconds, setPositionSeconds],
+  );
+
+  // LyricsPanel callbacks: stable so the memoized panel only
+  // re-renders when the current lyric line changes.
+  const handleLyricsSeek = useCallback(
+    (seconds: number) => {
+      previewRef.current?.seek(seconds);
+      setPositionSeconds(seconds);
+    },
+    [setPositionSeconds],
+  );
+  const handleLyricsPlay = useCallback(() => setPaused(false), []);
+  const handleLyricsPause = useCallback(() => setPaused(true), []);
 
   // Timeline view data, derived from the EDL at the display boundary.
   // During a trim drag the strip shows the DRAFT (so the user sees the
@@ -934,7 +1730,21 @@ function EditorWorkspace() {
               // (the strip maps filmstrip frames through `speed`).
               lengthSeconds: framesToSeconds(segmentTimelineDurationFrames(seg), displayEdl.fps),
               speed: segmentSpeed(seg),
-              transitionIn: seg.transitionIn?.kind,
+              transitionIn: (() => {
+                const t = sanitizeTransitionIn(seg.transitionIn);
+                if (!t) return undefined;
+                const resolved = resolvedTransitionKind(t, `${seg.id}:${seg.takeId}`);
+                if (resolved === 'none') return undefined;
+                const def = getTransition(resolved);
+                return {
+                  kind: resolved,
+                  durationSeconds: framesToSeconds(
+                    Math.min(def.maxDurationFrames, Math.max(def.minDurationFrames, t.durationFrames)),
+                    displayEdl.fps,
+                  ),
+                  ...(t.auto ? { auto: true } : {}),
+                };
+              })(),
               sourceUri: take?.uri,
               sourceStartSeconds: framesToSeconds(seg.sourceStartFrame, displayEdl.fps),
             };
@@ -943,13 +1753,39 @@ function EditorWorkspace() {
     [displayEdl, takes, takeIndexById],
   );
 
-  // Prominent cinematic preview (v2): 9:16, just under half the
-  // screen height, clamped so it feels standard and easy to watch
-  // without crowding out the timeline below — the ScrollView still
-  // reaches everything. Width follows the 9:16 height, capped by the
-  // screen width minus horizontal padding.
-  const previewHeight = Math.round(Math.min(470, Math.max(340, winH * 0.46)));
-  const previewWidth = Math.round(Math.min(winW - spacing.xl * 2, previewHeight * (9 / 16)));
+  // Media-dominant preview (dark redesign, refs 05–07): 9:16 and
+  // the hero of the screen. The shuffle landing keeps it a touch
+  // shorter than before so the timeline strip + Reshuffle pill
+  // below it stay in view (QA-B2/B7); Edit is unchanged.
+  // Width follows the 9:16 height, capped by the screen width.
+  const previewMaxHeight = Math.round(
+    mode !== 'edit'
+      ? Math.min(520, Math.max(400, winH * 0.55))
+      : Math.min(520, Math.max(400, winH * 0.54)),
+  );
+  // Frame follows the project aspect (Frame tab), fit in the box.
+  const { width: previewWidth, height: previewHeight } = previewSizeForAspect(
+    studio.framing.aspect,
+    winW - spacing.lg * 2,
+    previewMaxHeight,
+  );
+  // Motion-2: the frame carries pulse + shrink + look-fade; the area
+  // height follows the shrink so transport/timeline rise with it.
+  // translateY pins the frame's top edge while it scales down.
+  const previewFrameStyle = useAnimatedStyle(
+    () => ({
+      opacity: lookFade.value,
+      transform: [
+        { translateY: ((previewShrink.value - 1) * previewHeight) / 2 },
+        { scale: previewShrink.value * previewPulse.value },
+      ],
+    }),
+    [previewHeight],
+  );
+  const previewAreaStyle = useAnimatedStyle(
+    () => ({ height: previewHeight * previewShrink.value }),
+    [previewHeight],
+  );
 
   const frequencyCaption =
     studio.shuffleFrequency === 'chill'
@@ -959,20 +1795,189 @@ function EditorWorkspace() {
         : studio.shuffleFrequency === 'fast'
           ? 'Changes about every second.'
           : 'A new clip almost every beat.';
-  const shuffleFrequencyLabel =
-    studio.shuffleFrequency === 'chill'
-      ? 'Chill'
-      : studio.shuffleFrequency === 'normal'
-        ? 'Normal'
-        : studio.shuffleFrequency === 'fast'
-          ? 'Fast'
-          : 'Rapid';
-
   const headerSubtitle = hasCut
     ? `${edl!.segments.length} cut${edl!.segments.length === 1 ? '' : 's'} · ${formatTime(totalSeconds)}`
     : track
       ? track.name
       : 'No song loaded';
+  const takesSubtitle =
+    takes.length === 0
+      ? headerSubtitle
+      : `${takes.length} take${takes.length === 1 ? '' : 's'}${track ? ` · ${track.name}` : ''}`;
+
+  // Header overflow menu — project rename lives here on every face
+  // (QA P1-4: no accordion below the Edit panel).
+  const openHeaderMenu = () => {
+    if (!activeProject) return;
+    hapticSelection();
+    Alert.alert(activeProject.name, undefined, [
+      {
+        text: 'Rename project',
+        onPress: () =>
+          Alert.prompt(
+            'Rename project',
+            undefined,
+            (name) => studio.renameProject(activeProject.id, name ?? ''),
+            'plain-text',
+            activeProject.name,
+          ),
+      },
+      { text: 'Cancel', style: 'cancel' },
+    ]);
+  };
+  const headerMenuButton = (
+    <Pressable
+      onPress={openHeaderMenu}
+      hitSlop={8}
+      accessibilityRole="button"
+      accessibilityLabel="Project options"
+      style={styles.historyButton}>
+      <Ionicons name="ellipsis-horizontal" size={21} color={WHITE} />
+    </Pressable>
+  );
+  // Takes | Shuffle | Edit face switch on the two landings. Edit's
+  // own header keeps its back chevron to Shuffle (one tap to Takes
+  // from there), so undo/redo/export keep their room.
+  const modeSegmented = (
+    <View style={styles.modeSegmentedWrap}>
+      <SegmentedControl<'takes' | 'shuffle' | 'edit'>
+        options={[
+          { value: 'takes', label: 'Takes' },
+          { value: 'shuffle', label: 'Shuffle' },
+          { value: 'edit', label: 'Edit' },
+        ]}
+        value={mode}
+        onChange={goMode}
+        accessibilityLabel="Editor view"
+      />
+    </View>
+  );
+
+  // Person drag/pinch — only while the Frame tab is open, so the
+  // preview never steals scroll/play touches otherwise. Draft +
+  // marker during the gesture; one store commit (one preview
+  // rebuild) on release.
+  const frameOpen = mode === 'edit' && openSection === 'frame';
+  const framingRef = useRef(studio.framing);
+  const previewSizeRef = useRef({ width: previewWidth, height: previewHeight });
+  const framingDraftRef = useRef<typeof framingDraft>(null);
+  const gestureStartRef = useRef({ scale: 1, offsetX: 0, offsetY: 0 });
+  const setFramingRef = useRef(studio.setFraming);
+  useEffect(() => {
+    framingRef.current = studio.framing;
+    previewSizeRef.current = { width: previewWidth, height: previewHeight };
+    setFramingRef.current = studio.setFraming;
+  });
+  /* eslint-disable react-hooks/refs */
+  const personGesture = useMemo(() => {
+    const begin = () => {
+      const f = framingRef.current;
+      gestureStartRef.current = {
+        scale: f.personScale,
+        offsetX: f.personOffsetX,
+        offsetY: f.personOffsetY,
+      };
+    };
+    const updateDraft = (patch: NonNullable<typeof framingDraft>) => {
+      framingDraftRef.current = { ...framingDraftRef.current, ...patch };
+      setFramingDraft(framingDraftRef.current);
+    };
+    const commit = () => {
+      if (framingDraftRef.current) setFramingRef.current(framingDraftRef.current);
+      framingDraftRef.current = null;
+      setFramingDraft(null);
+    };
+    const pan = Gesture.Pan()
+      .enabled(frameOpen)
+      .runOnJS(true)
+      .minDistance(6)
+      .onBegin(begin)
+      .onUpdate((event) => {
+        const { width, height } = previewSizeRef.current;
+        const start = gestureStartRef.current;
+        updateDraft({
+          personOffsetX: start.offsetX + event.translationX / Math.max(1, width),
+          personOffsetY: start.offsetY + event.translationY / Math.max(1, height),
+        });
+      })
+      .onEnd(commit)
+      .onFinalize(commit);
+    const pinch = Gesture.Pinch()
+      .enabled(frameOpen)
+      .runOnJS(true)
+      .onBegin(begin)
+      .onUpdate((event) =>
+        updateDraft({ personScale: gestureStartRef.current.scale * event.scale }),
+      )
+      .onEnd(commit)
+      .onFinalize(commit);
+    return Gesture.Simultaneous(pan, pinch);
+  }, [frameOpen]);
+  /* eslint-enable react-hooks/refs */
+
+  // Scene-tab compare: active only while Scene is open AND the cut
+  // actually carries a background somewhere — closing the tab (or
+  // removing the last background) sends 'off' live, so compare can
+  // never linger over the shuffle landing or into export.
+  const sceneOpen = mode === 'edit' && openSection === 'background';
+  const compareEnabled = sceneOpen && (previewRequest?.clips.some((c) => c.background) ?? false);
+  const effectiveCompare = useMemo(
+    () => (compareEnabled ? effectivePreviewCompare(compareChip, holdingOriginal) : PREVIEW_COMPARE_OFF),
+    [compareEnabled, compareChip, holdingOriginal],
+  );
+  const compareChipRef = useRef(compareChip);
+  useEffect(() => {
+    compareChipRef.current = compareChip;
+  }, [compareChip]);
+  // Gesture-local flags live in refs: mutated from gesture callbacks
+  // after render, so plain closure variables trip react-hooks/immutability.
+  const splitDragRef = useRef(false);
+  const centreSnappedRef = useRef(false);
+  // Press-hold = original, release = back to the chip; in Split
+  // mode the same touch drags the divider instead. One pan with
+  // minDistance 0 so the hold engages on touch-down, not after a
+  // long-press delay; finalize always clears the hold (scroll
+  // takeover included). Enabled only in Scene, so the preview
+  // never steals touches elsewhere.
+  /* eslint-disable react-hooks/refs */
+  const compareGesture = useMemo(() => {
+    const setSplitFromX = (x: number) => {
+      const splitX = clampSplitX(x / Math.max(1, previewSizeRef.current.width));
+      // Centre detent: one snap haptic as the divider crosses 50%.
+      const nearCentre = Math.abs(splitX - 0.5) < 0.01;
+      if (nearCentre && !centreSnappedRef.current) hapticSnap();
+      centreSnappedRef.current = nearCentre;
+      setCompareChip((chip) => (chip.splitX === splitX ? chip : { ...chip, splitX }));
+    };
+    return Gesture.Pan()
+      .enabled(compareEnabled)
+      .runOnJS(true)
+      .minDistance(0)
+      .onBegin((event) => {
+        splitDragRef.current = compareChipRef.current.mode === 'split';
+        centreSnappedRef.current = false;
+        if (splitDragRef.current) {
+          setSplitFromX(event.x);
+        } else {
+          // Tick on engage only when the picture actually flips
+          // (Original already latched = no change, no haptic).
+          if (compareChipRef.current.mode !== 'original') hapticTick();
+          setHoldingOriginal(true);
+        }
+      })
+      .onUpdate((event) => {
+        if (splitDragRef.current) setSplitFromX(event.x);
+      })
+      .onFinalize(() => {
+        splitDragRef.current = false;
+        setHoldingOriginal(false);
+      });
+  }, [compareEnabled]);
+  const previewGesture = useMemo(
+    () => Gesture.Simultaneous(personGesture, compareGesture),
+    [personGesture, compareGesture],
+  );
+  /* eslint-enable react-hooks/refs */
 
   // The preview frame + transport, shared verbatim by the shuffle
   // landing and Edit mode — one NativePreview wiring, so both faces
@@ -980,8 +1985,10 @@ function EditorWorkspace() {
   const previewAndTransport = (
     <>
     {/* Preview — the native composition, exactly as it exports. */}
-    <View style={styles.previewArea}>
-      <View style={[styles.previewFrame, { width: previewWidth, height: previewHeight }]}>
+    <Animated.View style={[styles.previewArea, previewAreaStyle]}>
+      <GestureDetector gesture={previewGesture}>
+      <Animated.View
+        style={[styles.previewFrame, { width: previewWidth, height: previewHeight }, previewFrameStyle]}>
         {previewRequest ? (
           <>
             <NativePreview
@@ -989,18 +1996,56 @@ function EditorWorkspace() {
               request={previewRequest}
               requestKey={previewKey}
               paused={paused}
+              compare={effectiveCompare}
+              posterMorph={
+                posterMorph
+                  ? { amount: posterMorph.amount, takeIds: posterMorph.takeIds ?? [] }
+                  : null
+              }
               onProgress={handleProgress}
               onStatus={handleStatus}
               style={StyleSheet.absoluteFill}
             />
-            {sweepKey > 0 ? <SweepOverlay key={sweepKey} width={previewWidth} /> : null}
-            <WatermarkOverlay enabled={watermarkOn} width={previewWidth} />
-            <LyricsOverlay lyrics={lyricsPayload} positionSeconds={positionSeconds} width={previewWidth} />
+            {/* Watermark/lyrics stamp the CUT, not a raw take preview. */}
+            <WatermarkOverlay enabled={watermarkOn && mode !== 'takes'} width={previewWidth} height={previewHeight} />
+            <MaskPreparingChip takeIds={requiredMaskTakeIds} />
+            {frameOpen ? <FramingGuides framing={studio.framing} draft={framingDraft} /> : null}
+            {effectiveCompare.mode === 'split' ? (
+              <View
+                style={[styles.compareDivider, { left: effectiveCompare.splitX * previewWidth - 1 }]}
+                pointerEvents="none">
+                <View style={styles.compareHandle}>
+                  <Ionicons name="chevron-back" size={12} color={WHITE} />
+                  <Ionicons name="chevron-forward" size={12} color={WHITE} />
+                </View>
+              </View>
+            ) : null}
+            {effectiveCompare.mode === 'original' || effectiveCompare.mode === 'matte' ? (
+              <View style={styles.compareLabel} pointerEvents="none">
+                <Text style={styles.compareLabelText}>
+                  {effectiveCompare.mode === 'original' ? 'Original' : 'Matte'}
+                </Text>
+              </View>
+            ) : null}
+            <LiveLyricsOverlay positionStore={positionStore} lyrics={mode === 'takes' ? null : lyricsPayload} width={previewWidth} height={previewHeight} />
             {previewStatus === 'loading' ? (
               <View style={styles.previewOverlay} pointerEvents="none">
-                <ActivityIndicator color={colors.label} />
-                <Text style={styles.previewOverlayText}>Preparing your cut…</Text>
+                <ActivityIndicator color={WHITE} />
+                <Text style={styles.previewOverlayText}>
+                  {mode === 'takes' ? 'Preparing preview…' : 'Preparing your cut…'}
+                </Text>
               </View>
+            ) : mode === 'takes' && paused ? (
+              // Ref 05: centred material play button over the take.
+              <Pressable
+                style={styles.previewOverlay}
+                onPress={togglePlay}
+                accessibilityRole="button"
+                accessibilityLabel="Play this take against the song">
+                <View style={styles.takesPlayButton}>
+                  <Ionicons name="play" size={30} color={WHITE} style={styles.takesPlayIcon} />
+                </View>
+              </Pressable>
             ) : null}
             {previewStatus === 'error' ? (
               <View style={styles.previewOverlay}>
@@ -1017,47 +2062,84 @@ function EditorWorkspace() {
           </>
         ) : (
           <View style={styles.previewPlaceholder}>
-            <Ionicons name="film-outline" size={34} color={colors.labelSecondary} />
-            <Text style={styles.previewPlaceholderText}>No cut yet</Text>
+            <Ionicons name="film-outline" size={34} color={GRAY} />
+            <Text style={styles.previewPlaceholderText}>
+              {previewMissingTake
+                ? 'A take in this cut is missing — re-shuffle to rebuild it'
+                : mode === 'takes'
+                  ? 'Preview unavailable for this take'
+                  : 'No cut yet'}
+            </Text>
           </View>
         )}
-      </View>
-    </View>
+      </Animated.View>
+      </GestureDetector>
+    </Animated.View>
 
     {/* Transport — display only; the engine owns playback. */}
-    <View style={styles.transport}>
-      <Pressable
-        onPress={togglePlay}
-        disabled={!previewRequest}
-        hitSlop={6}
-        accessibilityRole="button"
-        accessibilityLabel={paused ? 'Play preview' : 'Pause preview'}
-        accessibilityState={{ disabled: !previewRequest }}
-        style={[styles.playButton, !previewRequest && styles.historyButtonDisabled]}>
-        <Ionicons name={paused ? 'play' : 'pause'} size={20} color={colors.label} />
-      </Pressable>
-      <Text style={styles.transportTime}>{formatTime(Math.min(positionSeconds, totalSeconds))}</Text>
-      <View style={styles.progressTrack}>
-        <View
-          style={[
-            styles.progressFill,
-            { width: `${totalSeconds > 0 ? Math.min(100, Math.max(0, (positionSeconds / totalSeconds) * 100)) : 0}%` },
-          ]}
-        />
-      </View>
-      <Text style={styles.transportTime}>{formatTime(totalSeconds)}</Text>
-    </View>
+    <TransportBar
+      positionStore={positionStore}
+      totalSeconds={previewTotalSeconds}
+      paused={paused}
+      disabled={!previewRequest}
+      onToggle={togglePlay}
+    />
     </>
   );
 
-  // ---- Shuffle landing ----------------------------------------------
-  // The screen Record's Next lands on (Jaizon, 2026-11-09): the
-  // preview of the already-shuffled cut, Reshuffle, Edit, Continue —
-  // and nothing else. No timeline, no selection, no chips.
-  if (mode === 'shuffle') {
+  // Take chips for the selected cut — shared verbatim by the
+  // shuffle landing (tap a cut, then a chip to switch its take,
+  // QA-B2/UX-04) and Edit mode's selected-cut panel. One handler
+  // (handleSwitchTake), one sync anchor, both faces.
+  const takeChipRow =
+    selected && edl ? (
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipScroll}>
+        <View style={styles.chipRow}>
+          {takes.map((take) => {
+            const isCurrent = selected.takeId === take.id;
+            const disabled = !isCurrent && switchWouldEmpty(selected, take);
+            const thumb = getCachedThumbnail(take.uri, CHIP_THUMB_SECONDS);
+            return (
+              <Pressable
+                key={take.id}
+                disabled={isCurrent || disabled}
+                onPress={() => handleSwitchTake(selected, take)}
+                accessibilityRole="button"
+                accessibilityState={{ selected: isCurrent, disabled: isCurrent || disabled }}
+                accessibilityLabel={
+                  disabled
+                    ? `Take ${takeIndexById.get(take.id)}, too short for this cut`
+                    : `Use take ${takeIndexById.get(take.id)} for this cut`
+                }
+                style={[
+                  styles.takeChip,
+                  isCurrent && styles.takeChipCurrent,
+                  disabled && styles.takeChipDisabled,
+                ]}>
+                {thumb ? (
+                  <Image source={thumb} style={styles.takeChipThumb} contentFit="cover" />
+                ) : (
+                  <View style={[styles.takeChipThumb, styles.takeChipThumbPlaceholder]} />
+                )}
+                <Text style={styles.takeChipText}>Take {takeIndexById.get(take.id)}</Text>
+                {isCurrent ? <Ionicons name="checkmark" size={14} color={TEAL} /> : null}
+              </Pressable>
+            );
+          })}
+        </View>
+      </ScrollView>
+    ) : null;
+
+  // ---- Takes face (ref 05, QA P1-1) ---------------------------------
+  // Preview the selected take against the song (uncommitted
+  // single-take composition above), horizontal take strip to switch
+  // the preview, one Shuffle primary that deals the cut and lands
+  // on the Shuffle face. Single take: the primary is the
+  // passthrough ("Use this take") — it can't shuffle, it IS the cut.
+  if (mode === 'takes') {
     return (
       <View style={styles.root}>
-        <View style={[styles.header, { paddingTop: insets.top + spacing.md }]}>
+        <View style={[styles.header, { paddingTop: insets.top + spacing.sm }]}>
           <View style={styles.headerRow}>
             <Pressable
               onPress={() => router.back()}
@@ -1065,29 +2147,33 @@ function EditorWorkspace() {
               accessibilityRole="button"
               accessibilityLabel="Back to Record"
               style={styles.backButton}>
-              <Ionicons name="chevron-back" size={26} color={colors.accent} />
-              <Text style={styles.backText}>Record</Text>
+              <Ionicons name="chevron-back" size={26} color={WHITE} />
             </Pressable>
+            <View style={styles.headerTitleBlock}>
+              <Text style={styles.headerTitle} numberOfLines={1}>
+                Takes
+              </Text>
+              <Text style={styles.headerSubtitle} numberOfLines={1}>
+                {takesSubtitle}
+              </Text>
+            </View>
+            {headerMenuButton}
           </View>
-          <Text style={styles.largeTitle} numberOfLines={1}>
-            Your cut
-          </Text>
-          <Text style={styles.headerSubtitle} numberOfLines={1}>
-            {headerSubtitle}
-          </Text>
         </View>
+        {modeSegmented}
 
         {takes.length === 0 ? (
           <View style={[styles.section, styles.emptyCard]}>
-            <Ionicons name="videocam-outline" size={30} color={colors.labelSecondary} />
+            <Ionicons name="videocam-outline" size={30} color={GRAY} />
             <Text style={styles.emptyTitle}>Record some takes first</Text>
             <Text style={styles.emptyBody}>
-              Your shuffled cut appears here once you have recorded some takes to cut together.
+              Your takes appear here to preview against the song, then one Shuffle deals them into a cut.
             </Text>
             <Pressable
               style={styles.emptyPrimaryButton}
               onPress={() => router.back()}
-              accessibilityRole="button">
+              accessibilityRole="button"
+              accessibilityLabel="Back to Record">
               <Ionicons name="videocam-outline" size={18} color={colors.onAccent} />
               <Text style={styles.emptyPrimaryButtonText}>Back to Record</Text>
             </Pressable>
@@ -1102,48 +2188,244 @@ function EditorWorkspace() {
             showsVerticalScrollIndicator={false}>
             {previewAndTransport}
 
-            <View style={styles.section}>
-              <View style={styles.panel}>
-                <View style={styles.actionRow}>
+            {/* Take strip: chronological (Take 1 first), selected =
+                teal outline. Tap previews that take from the top. */}
+            <ScrollView
+              ref={takeStripRef}
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              style={styles.takeStripScroll}
+              contentContainerStyle={styles.takeStrip}
+              onContentSizeChange={() => {
+                // Default selection is the latest take (strip end).
+                if (!takeStripScrolledRef.current) {
+                  takeStripScrolledRef.current = true;
+                  takeStripRef.current?.scrollToEnd({ animated: false });
+                }
+              }}>
+              {[...takes].reverse().map((take) => {
+                const isSelected = selectedTake?.id === take.id;
+                const thumb = getCachedThumbnail(take.uri, CHIP_THUMB_SECONDS);
+                const label = take.displayName?.trim() || `Take ${takeIndexById.get(take.id) ?? ''}`;
+                return (
                   <Pressable
-                    style={[styles.actionButton, !canShuffle && styles.actionButtonDisabled]}
-                    onPress={handleShuffle}
-                    disabled={!canShuffle}
+                    key={take.id}
+                    onPress={() => {
+                      if (isSelected) return;
+                      hapticSelection();
+                      setSelectedTakeId(take.id);
+                      setPositionSeconds(0);
+                      setPaused(false);
+                    }}
                     accessibilityRole="button"
-                    accessibilityLabel="Reshuffle for a different arrangement">
-                    <Ionicons name="shuffle" size={19} color={canShuffle ? colors.label : colors.labelTertiary} />
-                    <Text style={[styles.actionButtonText, !canShuffle && styles.actionButtonTextDisabled]}>
-                      Reshuffle
+                    accessibilityState={{ selected: isSelected }}
+                    accessibilityLabel={`Preview ${label}`}
+                    style={[styles.takeStripItem, isSelected && styles.takeChipCurrent]}>
+                    <View>
+                      {thumb ? (
+                        <Image source={thumb} style={styles.takeStripThumb} contentFit="cover" />
+                      ) : (
+                        <View style={[styles.takeStripThumb, styles.takeChipThumbPlaceholder]} />
+                      )}
+                      {take.durationSeconds ? (
+                        <View style={styles.takeStripBadge}>
+                          <Text style={styles.takeStripBadgeText}>
+                            {formatTime(take.durationSeconds)}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
+                    <Text style={styles.takeChipText} numberOfLines={1}>
+                      {label}
                     </Text>
                   </Pressable>
-                  <Pressable
-                    style={styles.actionButton}
-                    onPress={() => setMode('edit')}
-                    accessibilityRole="button"
-                    accessibilityLabel="Edit the cut">
-                    <Ionicons name="create-outline" size={19} color={colors.label} />
-                    <Text style={styles.actionButtonText}>Edit</Text>
-                  </Pressable>
-                </View>
-                {!canShuffle ? (
-                  <Text style={styles.caption}>
-                    Your single take is the cut — record one more take to shuffle between takes.
-                  </Text>
-                ) : shuffleNote ? (
-                  <Text style={styles.caption}>{shuffleNote}</Text>
+                );
+              })}
+            </ScrollView>
+
+            <View style={styles.takesActions}>
+              <Pressable
+                style={styles.takesPrimaryButton}
+                onPress={canShuffle ? handleShuffle : handleSingleTakePassthrough}
+                accessibilityRole="button"
+                accessibilityLabel={
+                  canShuffle
+                    ? hasCut
+                      ? 'Reshuffle for a different arrangement'
+                      : 'Shuffle takes into a cut'
+                    : 'Use this take as the cut'
+                }>
+                <Ionicons
+                  name={canShuffle ? 'shuffle' : 'checkmark'}
+                  size={20}
+                  color={colors.onAccent}
+                />
+                <Text style={styles.takesPrimaryButtonText}>
+                  {canShuffle ? (hasCut ? 'Reshuffle' : 'Shuffle') : 'Use this take'}
+                </Text>
+              </Pressable>
+              <Text style={styles.captionCenter}>
+                {shuffleNote ??
+                  (canShuffle
+                    ? 'Tap a take to preview it against the song.'
+                    : 'Your single take is the cut — record one more take to shuffle between takes.')}
+              </Text>
+            </View>
+          </ScrollView>
+        )}
+      </View>
+    );
+  }
+
+  // ---- Shuffle landing ----------------------------------------------
+  // The dealt cut's landing (Record's Next now lands on Takes when
+  // no cut exists; with a cut it lands here): the preview of the
+  // shuffled cut, its timeline strip (tap a
+  // cut to select it, tap a take chip to switch that cut's take —
+  // QA-B2/UX-04), a centred Reshuffle pill on black (no panel,
+  // QA-B7), Edit / Export below, and the cut-pace control.
+  if (mode === 'shuffle') {
+    return (
+      <View style={styles.root}>
+        <View style={[styles.header, { paddingTop: insets.top + spacing.sm }]}>
+          <View style={styles.headerRow}>
+            <Pressable
+              onPress={() => router.back()}
+              hitSlop={10}
+              accessibilityRole="button"
+              accessibilityLabel="Back to Record"
+              style={styles.backButton}>
+              <Ionicons name="chevron-back" size={26} color={WHITE} />
+            </Pressable>
+            <View style={styles.headerTitleBlock}>
+              <Text style={styles.headerTitle} numberOfLines={1}>
+                Shuffle
+              </Text>
+              <Text style={styles.headerSubtitle} numberOfLines={1}>
+                {headerSubtitle}
+              </Text>
+            </View>
+            {headerMenuButton}
+          </View>
+        </View>
+        {modeSegmented}
+
+        {takes.length === 0 ? (
+          <View style={[styles.section, styles.emptyCard]}>
+            <Ionicons name="videocam-outline" size={30} color={GRAY} />
+            <Text style={styles.emptyTitle}>Record some takes first</Text>
+            <Text style={styles.emptyBody}>
+              Your shuffled cut appears here once you have recorded some takes to cut together.
+            </Text>
+            <Pressable
+              style={styles.emptyPrimaryButton}
+              onPress={() => router.back()}
+              accessibilityRole="button"
+              accessibilityLabel="Back to Record">
+              <Ionicons name="videocam-outline" size={18} color={colors.onAccent} />
+              <Text style={styles.emptyPrimaryButtonText}>Back to Record</Text>
+            </Pressable>
+          </View>
+        ) : (
+          <ScrollView
+            style={styles.scroll}
+            contentContainerStyle={[
+              styles.scrollContent,
+              { paddingBottom: Math.max(insets.bottom, spacing.md) + spacing.xl },
+            ]}
+            showsVerticalScrollIndicator={false}>
+            {previewAndTransport}
+
+            {/* Timeline strip (QA-B2/UX-04) — the same strip, clips
+                and handlers as Edit mode: tap a cut to select it
+                (playhead jumps to it), then tap a take chip below
+                to switch that cut's take. Scrub/trim ride along
+                unchanged; shuffle/sync logic untouched. */}
+            {hasCut ? (
+              <View style={styles.section}>
+                <TimelineStrip
+                  clips={stripClips}
+                  selectedClipId={selectedSegmentId}
+                  onSelectClip={handleSelectClip}
+                  playbackStore={positionStore}
+                  isPlaying={isPlaying}
+                  onTrimDrag={handleTrimDrag}
+                  onScrub={handleScrub}
+                  selectedTransitionClipId={selectedTransitionId}
+                  onSelectTransition={handleSelectTransition}
+                  onTapTransition={openTransitionInspector}
+                  onTransitionDrag={handleTransitionDrag}
+                  scrubbing={scrubbing}
+                  settleKey={sweepKey}
+                />
+                {selected && takes.length > 1 ? (
+                  <>
+                    <Text style={[styles.caption, styles.landingCaption]}>
+                      Cut {selectedIndex + 1} · Take {takeIndexById.get(selected.takeId) ?? ''} — tap a
+                      take to switch this cut
+                    </Text>
+                    {takeChipRow}
+                  </>
+                ) : takes.length > 1 ? (
+                  <Text style={[styles.captionCenter, styles.landingCaption]}>Tap a cut to switch its take</Text>
                 ) : null}
+              </View>
+            ) : null}
+
+            {/* Actions on black — no #1C1C1E panel on the landing
+                (QA-B7): centred Reshuffle pill, Edit / Export row
+                below it, then the cut-pace segmented control. */}
+            <View style={styles.shuffleActions}>
+              <Pressable
+                style={[styles.reshuffleButton, !canShuffle && styles.reshuffleButtonDisabled]}
+                onPress={handleShuffle}
+                disabled={!canShuffle}
+                accessibilityRole="button"
+                accessibilityLabel="Reshuffle for a different arrangement">
+                <Ionicons name="shuffle" size={20} color={canShuffle ? colors.onAccent : GRAY} />
+                <Text style={[styles.reshuffleButtonText, !canShuffle && styles.reshuffleButtonTextDisabled]}>
+                  Reshuffle
+                </Text>
+              </Pressable>
+              {!canShuffle ? (
+                <Text style={styles.captionCenter}>
+                  Your single take is the cut — record one more take to shuffle between takes.
+                </Text>
+              ) : shuffleNote ? (
+                <Text style={styles.captionCenter}>{shuffleNote}</Text>
+              ) : null}
+              <View style={styles.bottomRow}>
                 <Pressable
-                  style={[styles.continueButton, !hasCut && styles.continueButtonDisabled]}
+                  style={styles.bottomAction}
+                  onPress={() => goMode('edit')}
+                  accessibilityRole="button"
+                  accessibilityLabel="Edit the cut">
+                  <Ionicons name="options-outline" size={22} color={WHITE} />
+                  <Text style={styles.bottomActionText}>Edit</Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.bottomAction, !hasCut && styles.bottomActionDisabled]}
                   onPress={() => hasCut && router.push('/project/export')}
                   disabled={!hasCut}
                   accessibilityRole="button"
-                  accessibilityLabel={hasCut ? 'Continue to Export' : 'Continue — make a cut first'}
+                  accessibilityLabel={hasCut ? 'Continue to Export' : 'Export — make a cut first'}
                   accessibilityState={{ disabled: !hasCut }}>
-                  <Text style={[styles.continueButtonText, !hasCut && styles.continueButtonTextDisabled]}>
-                    Continue
-                  </Text>
-                  <Ionicons name="arrow-forward" size={18} color={hasCut ? colors.onAccent : colors.labelTertiary} />
+                  <Ionicons name="share-outline" size={22} color={hasCut ? WHITE : GRAY} />
+                  <Text style={[styles.bottomActionText, !hasCut && styles.bottomActionTextDisabled]}>Export</Text>
                 </Pressable>
+              </View>
+              {/* Cut pace — same control/state as Edit's Shuffle
+                  tab, reachable here so the next Reshuffle can be
+                  paced without leaving the landing. */}
+              <View style={styles.cutPace}>
+                <Text style={styles.cutPaceLabel}>Cut pace</Text>
+                <SegmentedControl<ShuffleFrequency>
+                  options={SHUFFLE_FREQUENCY_OPTIONS}
+                  value={studio.shuffleFrequency}
+                  onChange={studio.setShuffleFrequency}
+                  accessibilityLabel="Cut pace — how often the cut changes"
+                />
+                <Text style={styles.captionCenter}>{frequencyCaption} Applies to the next shuffle.</Text>
               </View>
             </View>
           </ScrollView>
@@ -1154,21 +2436,29 @@ function EditorWorkspace() {
 
   return (
     <View style={styles.root}>
-      {/* Edit-mode header band: back to the shuffle landing, the
-          "Edit" title — plus this stage's undo/redo and the Export
-          action. FIXED: it lives outside the scroll area. */}
-      <View style={[styles.header, { paddingTop: insets.top + spacing.md }]}>
+      {/* Edit-mode header (ref 07): back to the shuffle landing,
+          centred "Edit" + cut summary, overflow (rename), undo/redo
+          and the teal Export share icon. FIXED: outside the scroll. */}
+      <View style={[styles.header, { paddingTop: insets.top + spacing.sm }]}>
         <View style={styles.headerRow}>
           <Pressable
-            onPress={() => setMode('shuffle')}
+            onPress={() => goMode('shuffle')}
             hitSlop={10}
             accessibilityRole="button"
             accessibilityLabel="Back to your cut"
             style={styles.backButton}>
-            <Ionicons name="chevron-back" size={26} color={colors.accent} />
-            <Text style={styles.backText}>Your cut</Text>
+            <Ionicons name="chevron-back" size={26} color={WHITE} />
           </Pressable>
+          <View style={styles.headerTitleBlock}>
+            <Text style={styles.headerTitle} numberOfLines={1}>
+              Edit
+            </Text>
+            <Text style={styles.headerSubtitle} numberOfLines={1}>
+              {headerSubtitle}
+            </Text>
+          </View>
           <View style={styles.headerActions}>
+            {headerMenuButton}
             <Pressable
               onPress={handleUndo}
               disabled={!canUndo}
@@ -1177,7 +2467,7 @@ function EditorWorkspace() {
               accessibilityLabel="Undo"
               accessibilityState={{ disabled: !canUndo }}
               style={[styles.historyButton, !canUndo && styles.historyButtonDisabled]}>
-              <Ionicons name="arrow-undo" size={19} color={colors.label} />
+              <Ionicons name="arrow-undo" size={19} color={WHITE} />
             </Pressable>
             <Pressable
               onPress={handleRedo}
@@ -1187,41 +2477,25 @@ function EditorWorkspace() {
               accessibilityLabel="Redo"
               accessibilityState={{ disabled: !canRedo }}
               style={[styles.historyButton, !canRedo && styles.historyButtonDisabled]}>
-              <Ionicons name="arrow-redo" size={19} color={colors.label} />
+              <Ionicons name="arrow-redo" size={19} color={WHITE} />
             </Pressable>
             <Pressable
               onPress={() => hasCut && router.push('/project/export')}
               disabled={!hasCut}
+              hitSlop={8}
               accessibilityRole="button"
               accessibilityLabel={hasCut ? 'Export your video' : 'Export — make a cut first'}
               accessibilityState={{ disabled: !hasCut }}
-              style={[styles.exportButton, !hasCut && styles.exportButtonDisabled]}>
-              <Ionicons name="share-outline" size={16} color={hasCut ? colors.onAccent : colors.labelTertiary} />
-              <Text style={[styles.exportButtonText, !hasCut && styles.exportButtonTextDisabled]}>Export</Text>
+              style={[styles.historyButton, !hasCut && styles.historyButtonDisabled]}>
+              <Ionicons name="share-outline" size={21} color={hasCut ? TEAL : GRAY} />
             </Pressable>
           </View>
         </View>
-        <View style={styles.titleRow}>
-          <Text style={styles.largeTitle} numberOfLines={1}>
-            Edit
-          </Text>
-          {/* The project name is plain text here now (Edit
-              consolidation, 2026-11-13) — Rename lives in the
-              Project section below, with the same prompt. */}
-          {activeProject ? (
-            <Text style={styles.renameText} numberOfLines={1}>
-              {activeProject.name}
-            </Text>
-          ) : null}
-        </View>
-        <Text style={styles.headerSubtitle} numberOfLines={1}>
-          {headerSubtitle}
-        </Text>
       </View>
 
       {takes.length === 0 ? (
         <View style={[styles.section, styles.emptyCard]}>
-          <Ionicons name="lock-closed-outline" size={30} color={colors.labelSecondary} />
+          <Ionicons name="lock-closed-outline" size={30} color={GRAY} />
           <Text style={styles.emptyTitle}>Record a take first</Text>
           <Text style={styles.emptyBody}>
             The Editor works on your takes, and there aren&apos;t any yet. Record at least one take — two or more to
@@ -1230,7 +2504,8 @@ function EditorWorkspace() {
           <Pressable
             style={styles.emptyPrimaryButton}
             onPress={() => router.replace('/project/record')}
-            accessibilityRole="button">
+            accessibilityRole="button"
+            accessibilityLabel="Back to Record">
             <Ionicons name="videocam-outline" size={18} color={colors.onAccent} />
             <Text style={styles.emptyPrimaryButtonText}>Back to Record</Text>
           </Pressable>
@@ -1254,15 +2529,20 @@ function EditorWorkspace() {
                 clips={stripClips}
                 selectedClipId={selectedSegmentId}
                 onSelectClip={handleSelectClip}
-                playbackSeconds={positionSeconds}
+                playbackStore={positionStore}
                 isPlaying={isPlaying}
                 onTrimDrag={handleTrimDrag}
                 onScrub={handleScrub}
+                selectedTransitionClipId={selectedTransitionId}
+                onSelectTransition={handleSelectTransition}
+                  onTapTransition={openTransitionInspector}
+                onTransitionDrag={handleTransitionDrag}
                 scrubbing={scrubbing}
+                settleKey={sweepKey}
               />
             ) : (
               <View style={styles.timelineEmpty}>
-                <Ionicons name="film-outline" size={30} color={colors.labelSecondary} />
+                <Ionicons name="film-outline" size={30} color={GRAY} />
                 <Text style={styles.emptyTitle}>No cut yet</Text>
                 <Text style={styles.timelineEmptyBody}>
                   Tap Shuffle my cut and MVMT arranges your takes into a cut, right here.
@@ -1271,33 +2551,10 @@ function EditorWorkspace() {
             )}
           </View>
 
-          {/* Edit modes — one-tap rhythm patterns over the cut.
-              Cut-wide modes (Fast Cuts, Fast–Slow–Fast) need 2+
-              takes; Repeat and Stutter loop the selected cut (or the
-              one under the playhead). Nothing here runs on its own. */}
-          {hasCut ? (
-            <CollapsibleSection
-              title="Edit modes"
-              summary="One-tap rhythm patterns"
-              open={openSection === 'modes'}
-              onToggle={() => toggleSection('modes')}
-              accessibilityLabel="Edit modes section">
-              <DropdownPicker<RhythmModeId>
-                value={null}
-                placeholder="Choose a pattern…"
-                options={RHYTHM_MODES.map((mode) => ({
-                  value: mode.id,
-                  label: mode.name,
-                  description: mode.description,
-                  disabled: (mode.needsTwoTakes && takes.length < 2) || (mode.needsTarget && !modeTarget),
-                }))}
-                onChange={(modeId) => handleApplyMode(modeId)}
-                accessibilityLabel="Edit mode pattern"
-              />
-              <Text style={styles.caption}>
-                One tap re-cuts the timeline — undo takes it straight back. The song never changes.
-              </Text>
-            </CollapsibleSection>
+          {hasCut && !selected ? (
+            <Text style={[styles.captionCenter, styles.selectedHint]}>
+              Tap a cut for its take, speed and transition controls.
+            </Text>
           ) : null}
 
           {/* Selected-cut panel — appears when a cut is tapped: swap
@@ -1321,56 +2578,13 @@ function EditorWorkspace() {
                   on the timeline ·{' '}
                   {formatTime(framesToSeconds(segmentTimelineDurationFrames(selected), edl.fps))} long
                 </Text>
-                <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipScroll}>
-                  <View style={styles.chipRow}>
-                    {takes.map((take) => {
-                      const isCurrent = selected.takeId === take.id;
-                      const disabled = !isCurrent && switchWouldEmpty(selected, take);
-                      const thumb = getCachedThumbnail(take.uri, CHIP_THUMB_SECONDS);
-                      return (
-                        <Pressable
-                          key={take.id}
-                          disabled={isCurrent || disabled}
-                          onPress={() => handleSwitchTake(selected, take)}
-                          accessibilityRole="button"
-                          accessibilityState={{ selected: isCurrent, disabled: isCurrent || disabled }}
-                          accessibilityLabel={
-                            disabled
-                              ? `Take ${takeIndexById.get(take.id)}, too short for this cut`
-                              : `Use take ${takeIndexById.get(take.id)} for this cut`
-                          }
-                          style={[
-                            styles.takeChip,
-                            isCurrent && styles.takeChipCurrent,
-                            disabled && styles.takeChipDisabled,
-                          ]}>
-                          {thumb ? (
-                            <Image source={thumb} style={styles.takeChipThumb} contentFit="cover" />
-                          ) : (
-                            <View style={[styles.takeChipThumb, styles.takeChipThumbPlaceholder]} />
-                          )}
-                          <Text style={styles.takeChipText}>Take {takeIndexById.get(take.id)}</Text>
-                          {isCurrent ? <Ionicons name="checkmark" size={14} color={colors.accent} /> : null}
-                        </Pressable>
-                      );
-                    })}
-                  </View>
-                </ScrollView>
+                {takeChipRow}
                 <Text style={styles.panelLabel}>Speed</Text>
                 <DropdownPicker<number>
                   value={segmentSpeed(selected)}
                   placeholder="Normal speed"
-                  options={SPEED_OPTIONS.map((speed) => ({
-                    value: speed,
-                    label: speed === 1 ? '1×' : `${speed}×`,
-                    description:
-                      speed === 1
-                        ? 'Normal speed'
-                        : speed < 1
-                          ? 'Slow motion — this cut stretches'
-                          : 'Fast — this cut compresses',
-                  }))}
-                  onChange={(speed) => handleSetSpeed(selected, speed)}
+                  options={SPEED_DROPDOWN_OPTIONS}
+                  onChange={handleSpeedChange}
                   accessibilityLabel="Clip speed"
                 />
                 <Text style={styles.caption}>
@@ -1380,263 +2594,362 @@ function EditorWorkspace() {
                       ? 'Slow motion — this cut stretches on the timeline, the song plays on.'
                       : 'Fast — this cut compresses on the timeline, the song plays on.'}
                 </Text>
-                {/* Transition into this cut — the first cut has no
-                    boundary in, so its chips stay hidden. */}
+                {/* Transition into this cut — opens the inspector
+                    (catalog, duration, intensity, direction,
+                    background, Auto, apply to all). The first cut
+                    has no boundary in, so the row stays hidden. */}
                 {selectedIndex > 0 ? (
                   <>
                     <Text style={styles.panelLabel}>Transition into this cut</Text>
-                    <DropdownPicker<TransitionKind | 'none'>
-                      value={selected.transitionIn?.kind ?? 'none'}
-                      placeholder="None"
-                      options={TRANSITION_KINDS.map((option) => ({
-                        value: option.id,
-                        label: option.name,
-                        description:
-                          option.id === 'none'
-                            ? 'Hard cut — the picture switches instantly'
-                            : option.id === 'dip'
-                              ? 'Dip — fade through black into this cut'
-                              : 'Crossfade — dissolve into this cut',
-                      }))}
-                      onChange={(kind) => handleSetTransition(selected, kind)}
-                      accessibilityLabel="Transition into this cut"
-                    />
-                    {selected.transitionIn ? (
-                      <DropdownPicker<number>
-                        value={
-                          TRANSITION_DURATION_OPTIONS.find(
-                            (seconds) =>
-                              secondsToFrames(seconds, edl.fps) === selected.transitionIn?.durationFrames,
-                          ) ?? null
-                        }
-                        placeholder="Transition length"
-                        options={TRANSITION_DURATION_OPTIONS.map((seconds) => ({
-                          value: seconds,
-                          label: `${seconds}s`,
-                        }))}
-                        onChange={(seconds) =>
-                          handleSetTransition(selected, selected.transitionIn!.kind, seconds)
-                        }
-                        accessibilityLabel="Transition length"
-                      />
-                    ) : null}
+                    <Pressable
+                      onPress={() => openTransitionInspector(selected.id)}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Edit transition into this cut, ${transitionSummary(selected, edl.fps)}`}
+                      style={styles.transitionRow}>
+                      <Ionicons name="swap-horizontal-outline" size={18} color={TEAL} />
+                      <Text style={styles.transitionRowText} numberOfLines={1}>
+                        {transitionSummary(selected, edl.fps)}
+                      </Text>
+                      <Ionicons name="chevron-forward" size={16} color={GRAY} />
+                    </Pressable>
                     <Text style={styles.caption}>
-                      {selected.transitionIn?.kind === 'dip'
-                        ? 'Dip — fades through black into this cut.'
-                        : selected.transitionIn?.kind === 'crossfade'
-                          ? 'Crossfade — dissolves from the previous cut into this one.'
-                          : 'Hard cut — the picture switches instantly.'}
+                      Or tap the marker between cuts on the timeline.
                     </Text>
                   </>
+                ) : edl.segments.length > 1 ? (
+                  <Text style={styles.caption}>
+                    Transitions sit between cuts — tap the next cut to edit the one into it.
+                  </Text>
                 ) : null}
                 <Text style={styles.caption}>Drag the ends of a cut to trim it.</Text>
               </View>
             </View>
           ) : null}
 
-          {/* Shuffle — always available below the editing surface. */}
-          <CollapsibleSection
-            title="Shuffle"
-            summary={`Cut pace: ${shuffleFrequencyLabel}`}
-            open={openSection === 'shuffle'}
-            onToggle={() => toggleSection('shuffle')}
-            accessibilityLabel="Shuffle section">
-            <Pressable
-              style={[styles.shuffleButton, !canShuffle && styles.shuffleButtonDisabled]}
-              onPress={handleShuffle}
-              disabled={!canShuffle}
-              accessibilityRole="button"
-              accessibilityLabel={hasCut ? 'Shuffle again for a different arrangement' : 'Shuffle takes into a cut'}>
-              <Ionicons name="shuffle" size={20} color={canShuffle ? colors.onAccent : colors.labelTertiary} />
-              <Text style={[styles.shuffleButtonText, !canShuffle && styles.shuffleButtonTextDisabled]}>
-                {hasCut ? 'Try another shuffle' : 'Shuffle my cut'}
-              </Text>
-            </Pressable>
-            {!canShuffle ? (
-              <Text style={styles.caption}>
-                Your single take is the cut — record one more take to shuffle between takes.
-              </Text>
-            ) : shuffleNote ? (
-              <Text style={styles.caption}>{shuffleNote}</Text>
-            ) : justShuffled && hasCut ? (
-              <Text style={styles.caption}>Your cut, remixed.</Text>
-            ) : null}
-            <Text style={styles.panelLabel}>Cut pace</Text>
-            <SegmentedControl
-              options={[
-                { value: 'chill' as ShuffleFrequency, label: 'Chill' },
-                { value: 'normal' as ShuffleFrequency, label: 'Normal' },
-                { value: 'fast' as ShuffleFrequency, label: 'Fast' },
-                { value: 'rapid' as ShuffleFrequency, label: 'Rapid' },
-              ]}
-              value={studio.shuffleFrequency}
-              onChange={studio.setShuffleFrequency}
-              accessibilityLabel="Cut pace — how often the cut changes"
-            />
-            <Text style={styles.caption}>{frequencyCaption} Applies to the next shuffle.</Text>
-          </CollapsibleSection>
-
-          {/* Project — output choices that belong to the project:
-              the watermark stamped on the video (preview and export
-              alike) and the project name. */}
-          <CollapsibleSection
-            title="Project"
-            summary={watermarkOn ? 'Watermark on' : 'Watermark off'}
-            open={openSection === 'project'}
-            onToggle={() => toggleSection('project')}
-            accessibilityLabel="Project section">
-            <View style={styles.watermarkRow}>
-              <View style={styles.watermarkText}>
-                <Text style={styles.cutTitle}>Watermark</Text>
-                <Text style={styles.caption}>MVMT studio logo on the video</Text>
-              </View>
-              <Switch
-                value={watermarkOn}
-                onValueChange={studio.setWatermarkEnabled}
-                trackColor={{ true: colors.accent, false: colors.elevated }}
-                thumbColor={watermarkOn ? colors.onAccent : colors.label}
-                accessibilityLabel="Watermark"
-              />
-            </View>
-            {activeProject ? (
-              <Pressable
-                style={styles.renameRow}
-                onPress={() =>
-                  Alert.prompt(
-                    'Rename project',
-                    undefined,
-                    (name) => studio.renameProject(activeProject.id, name ?? ''),
-                    'plain-text',
-                    activeProject.name,
-                  )
+          {/* Bottom panel (dark redesign): horizontally scrollable
+              tab row at spec 17pt (QA P1-4 — six labels no longer
+              squeeze to 12.5pt), fade edges hinting the scroll,
+              white underline on the open tab. One open at a time,
+              all closed by default (openSection). Nothing below the
+              panel: watermark is in Look, rename in the header menu. */}
+          <View style={styles.bottomPanel}>
+            <View
+              style={styles.tabRowWrap}
+              onLayout={(e) => {
+                tabViewWidthRef.current = e.nativeEvent.layout.width;
+                setTabScroll((cur) => ({ ...cur, viewWidth: e.nativeEvent.layout.width }));
+              }}>
+              <ScrollView
+                ref={tabScrollRef}
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                scrollEventThrottle={16}
+                onScroll={(e) => {
+                  tabScrollXRef.current = e.nativeEvent.contentOffset.x;
+                  setTabScroll((cur) => ({ ...cur, x: e.nativeEvent.contentOffset.x }));
+                }}
+                onContentSizeChange={(w) =>
+                  setTabScroll((cur) => ({ ...cur, contentWidth: w }))
                 }
+                contentContainerStyle={styles.tabRow}>
+                {EDITOR_TABS.map((tab) => (
+                  <EditorTab
+                    key={tab.id}
+                    label={tab.label}
+                    active={openSection === tab.id}
+                    onPress={() => toggleSection(tab.id)}
+                    onLayout={(x, width) =>
+                      setTabLayouts((cur) =>
+                        cur[tab.id]?.x === x && cur[tab.id]?.width === width
+                          ? cur
+                          : { ...cur, [tab.id]: { x, width } },
+                      )
+                    }
+                  />
+                ))}
+                {activeTabLayout ?? lastTabLayout ? (
+                  <Animated.View
+                    pointerEvents="none"
+                    style={[
+                      styles.tabUnderline,
+                      { width: (activeTabLayout ?? lastTabLayout)!.width * 0.8 },
+                      tabUnderlineStyle,
+                    ]}
+                  />
+                ) : null}
+              </ScrollView>
+              {tabScroll.x > 4 ? (
+                <LinearGradient
+                  colors={[PANEL, 'rgba(28,28,30,0)']}
+                  start={{ x: 0, y: 0 }}
+                  end={{ x: 1, y: 0 }}
+                  style={styles.tabFadeLeft}
+                  pointerEvents="none"
+                />
+              ) : null}
+              {tabScroll.contentWidth > tabScroll.viewWidth &&
+              tabScroll.x < tabScroll.contentWidth - tabScroll.viewWidth - 4 ? (
+                <LinearGradient
+                  colors={['rgba(28,28,30,0)', PANEL]}
+                  start={{ x: 0, y: 0 }}
+                  end={{ x: 1, y: 0 }}
+                  style={styles.tabFadeRight}
+                  pointerEvents="none"
+                />
+              ) : null}
+            </View>
+
+            <PanelAccordion open={openSection !== null}>
+              <>
+            {openSection === 'shuffle' ? (
+              <View style={styles.tabContent}>
+              <Pressable
+                style={[styles.shuffleButton, !canShuffle && styles.shuffleButtonDisabled]}
+                onPress={handleShuffle}
+                disabled={!canShuffle}
                 accessibilityRole="button"
-                accessibilityLabel={`Rename project ${activeProject.name}`}>
-                <Text style={styles.renameRowText} numberOfLines={1}>
-                  {activeProject.name}
+                accessibilityLabel={hasCut ? 'Shuffle again for a different arrangement' : 'Shuffle takes into a cut'}>
+                <Ionicons name="shuffle" size={20} color={canShuffle ? colors.onAccent : GRAY} />
+                <Text style={[styles.shuffleButtonText, !canShuffle && styles.shuffleButtonTextDisabled]}>
+                  {hasCut ? 'Try another shuffle' : 'Shuffle my cut'}
                 </Text>
-                <Ionicons name="pencil-outline" size={16} color={colors.labelSecondary} />
               </Pressable>
+              {!canShuffle ? (
+                <Text style={styles.caption}>
+                  Your single take is the cut — record one more take to shuffle between takes.
+                </Text>
+              ) : shuffleNote ? (
+                <Text style={styles.caption}>{shuffleNote}</Text>
+              ) : justShuffled && hasCut ? (
+                <Text style={styles.caption}>Your cut, remixed.</Text>
+              ) : null}
+              <Text style={styles.panelLabel}>Cut pace</Text>
+              <SegmentedControl<ShuffleFrequency>
+                options={SHUFFLE_FREQUENCY_OPTIONS}
+                value={studio.shuffleFrequency}
+                onChange={studio.setShuffleFrequency}
+                accessibilityLabel="Cut pace — how often the cut changes"
+              />
+              <Text style={styles.caption}>{frequencyCaption} Applies to the next shuffle.</Text>
+              </View>
             ) : null}
-          </CollapsibleSection>
+            {openSection === 'modes' ? (
+              <View style={styles.tabContent}>
+                {hasCut ? (
+                  <>
+                <RhythmModePicker
+                  positionStore={positionStore}
+                  edl={edl}
+                  selected={selected}
+                  takesLength={takes.length}
+                  onApply={handleApplyMode}
+                />
+                <Text style={styles.caption}>
+                  One tap re-cuts the timeline — undo takes it straight back. The song never changes.
+                </Text>
+  
+                  </>
+                ) : (
+                  <Text style={styles.caption}>Shuffle a cut first — patterns re-cut the timeline.</Text>
+                )}
+              </View>
+            ) : null}
+            {openSection === 'look' ? (
+              <View style={styles.tabContent}>
+                <Text style={styles.caption}>
+                  {lookPreset.name}
+                  {lookHasOverrides ? ' · Custom' : ''}
+                </Text>
+              <LookPanel bare />
+                {/* Per-take look scope: the panel above edits the
+                    PROJECT look (what takes inherit); these pin the
+                    current look onto the selected cut's take or
+                    every take, or clear the selected take back to
+                    inheriting. Shuffle keeps each take's own look. */}
+                <Text style={styles.caption}>
+                  {lookScopeTake
+                    ? lookScopeEffects.lookSource === 'take'
+                      ? `Selected take has its own look (${lookPresetById(lookScopeEffects.look?.presetId ?? 'original').name}) — other takes use the project look.`
+                      : 'Selected take uses the project look. Pin this look to just that take, or to every take:'
+                    : 'Tap a cut to pin this look to its take, or apply it to every take:'}
+                </Text>
+                <View style={styles.lookScopeRow}>
+                  {lookScopeTake ? (
+                    <Pressable
+                      style={styles.lookScopeButton}
+                      onPress={() => {
+                        hapticSelection();
+                        studio.applyTakeEffects([lookScopeTake.id], { look: studio.look });
+                      }}
+                      accessibilityRole="button"
+                      accessibilityLabel="Apply this look to the selected take only">
+                      <Text style={styles.lookScopeText}>Selected take</Text>
+                    </Pressable>
+                  ) : null}
+                  <Pressable
+                    style={styles.lookScopeButton}
+                    onPress={() => {
+                      hapticSelection();
+                      studio.applyTakeEffects('all', { look: studio.look });
+                    }}
+                    accessibilityRole="button"
+                    accessibilityLabel="Apply this look to all takes">
+                    <Text style={styles.lookScopeText}>All takes</Text>
+                  </Pressable>
+                  {lookScopeTake && lookScopeEffects.lookSource === 'take' ? (
+                    <Pressable
+                      style={styles.lookScopeButton}
+                      onPress={() => {
+                        hapticSelection();
+                        studio.applyTakeEffects([lookScopeTake.id], { look: null });
+                      }}
+                      accessibilityRole="button"
+                      accessibilityLabel="Clear the selected take's own look so it uses the project look">
+                      <Text style={styles.lookScopeText}>Use project look</Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+                {/* Watermark (QA P1-4): an output stamp, grouped with
+                    the look it rides over — was a Project accordion
+                    below the panel. Same store flag, same overlay. */}
+                <View style={styles.panelHairline} />
+                <View style={styles.watermarkRow}>
+                  <View style={styles.watermarkText}>
+                    <Text style={styles.cutTitle}>Watermark</Text>
+                    <Text style={styles.caption}>MVMT studio logo on the video</Text>
+                  </View>
+                  <Switch
+                    value={watermarkOn}
+                    onValueChange={(v) => { hapticSelection(); studio.setWatermarkEnabled(v); }}
+                    trackColor={WATERMARK_TRACK_COLOR}
+                    thumbColor={WHITE}
+                    accessibilityLabel="Watermark"
+                  />
+                </View>
+              </View>
+            ) : null}
+            {openSection === 'lyrics' ? (
+              <View style={styles.tabContent}>
+                <Text style={styles.caption}>{lyricsSummary}</Text>
+              <LyricsPanel
+                bare
+                regionStartFrame={regionStartFrame}
+                positionStore={positionStore}
+                isPlaying={!paused}
+                onSeek={handleLyricsSeek}
+                onPlay={handleLyricsPlay}
+                onPause={handleLyricsPause}
+              />
+              </View>
+            ) : null}
+            {openSection === 'frame' ? (
+              <View style={styles.tabContent}>
+                <AspectPanel />
+              </View>
+            ) : null}
+            {openSection === 'background' ? (
+              <View style={styles.tabContent}>
+                <BackgroundPanel
+                  selectedTakeId={selected?.takeId ?? null}
+                  compare={compareChip}
+                  onCompareChange={setCompareChip}
+                  compareEnabled={previewRequest?.clips.some((c) => c.background) ?? false}
+                />
+                <KeyframePanel
+                  positionStore={positionStore}
+                  fps={edl?.fps ?? DEFAULT_FPS}
+                  regionStartFrame={regionStartFrame}
+                  tracks={studio.keyframes}
+                  baseValues={{
+                    speed: selected ? segmentSpeed(selected) : 1,
+                    personScale: studio.framing.personScale,
+                    effectIntensity: 1,
+                    posterGlow:
+                      resolveTakeEffects(
+                        takes.find((t) => t.id === selected?.takeId),
+                      ).background?.poster?.glow ?? 0.55,
+                    posterDepth:
+                      resolveTakeEffects(
+                        takes.find((t) => t.id === selected?.takeId),
+                      ).background?.poster?.depth ?? 0.6,
+                    edge: resolveTakeEffects(
+                      takes.find((t) => t.id === selected?.takeId),
+                    ).mask.edge,
+                    lightMatch: resolveTakeEffects(
+                      takes.find((t) => t.id === selected?.takeId),
+                    ).mask.lightMatch,
+                  }}
+                  onChange={(tracks) => {
+                    studio.setKeyframes(tracks);
+                    // Speed keys are composition timing: bake them
+                    // into segment speeds + re-layout so timeline,
+                    // playhead and render agree (skipReanchor —
+                    // footage must not move when speed changes).
+                    if (edl) {
+                      const baked = edlWithKeyframeSpeeds(edl, tracks);
+                      if (baked !== edl) commitEdl(baked, { skipReanchor: true });
+                    }
+                  }}
+                />
+              </View>
+            ) : null}
+              </>
+            </PanelAccordion>
 
-          {/* Look — the project's grade (preset + intensity +
-              slider overrides). Creative, so Edit — and because the
-              grade lives in the composition, the preview above is
-              already showing it. */}
-          <CollapsibleSection
-            title="Look"
-            summary={`${lookPreset.name}${lookHasOverrides ? ' · Custom' : ''}`}
-            open={openSection === 'look'}
-            onToggle={() => toggleSection('look')}
-            accessibilityLabel="Look section">
-            <LookPanel bare />
-          </CollapsibleSection>
-
-          {/* Lyrics — Whisper-detected lines on the song timeline,
-              edited line by line, styled CapCut-style. A creative
-              tool, so it lives here in Edit (not Settings). */}
-          <CollapsibleSection
-            title="Lyrics"
-            summary={lyricsSummary}
-            open={openSection === 'lyrics'}
-            onToggle={() => toggleSection('lyrics')}
-            accessibilityLabel="Lyrics section">
-            <LyricsPanel
-              bare
-              regionStartFrame={regionStartFrame}
-              positionSeconds={positionSeconds}
-              isPlaying={!paused}
-              onSeek={(seconds) => {
-                previewRef.current?.seek(seconds);
-                setPositionSeconds(seconds);
-              }}
-              onPlay={() => setPaused(false)}
-              onPause={() => setPaused(true)}
-            />
-          </CollapsibleSection>
-
-          {/* Extra Styles — the 2.0 scene engine: motion-graphics
-              compositions over the cut, separate from Traditional
-              Lyrics (the Lyrics section above is untouched). Tapping
-              through opens the dedicated catalog screen; the
-              preview above already shows the chosen style. */}
-          <CollapsibleSection
-            title="Extra Styles"
-            summary={
-              extraStyleScene.styleName
-                ? `${extraStyleScene.styleName}${extraStyleScene.status === 'preparing' ? ' · Preparing…' : ''}`
-                : 'None — classic lyrics'
-            }
-            open={openSection === 'extra-styles'}
-            onToggle={() => toggleSection('extra-styles')}
-            accessibilityLabel="Extra Styles section">
-            <Pressable
-              style={styles.shuffleButton}
-              onPress={() => router.push('/project/extra-styles')}
-              accessibilityRole="button"
-              accessibilityLabel="Browse Extra Styles">
-              <Ionicons name="sparkles" size={20} color={colors.onAccent} />
-              <Text style={styles.shuffleButtonText}>
-                {extraStyleScene.styleName ? 'Change Extra Style' : 'Browse Extra Styles'}
-              </Text>
-            </Pressable>
-            {extraStyleScene.status === 'failed' ? (
-              <Text style={styles.caption}>
-                That style couldn&apos;t be prepared on this device — the preview is showing the cut
-                without it. Try another style.
-              </Text>
-            ) : (
-              <Text style={styles.caption}>
-                Animated scenes over your video — physics type, comic panels, holograms, emoji
-                storytelling, and 35 more. Your lyrics stay exactly as they are.
-              </Text>
-            )}
-          </CollapsibleSection>
+          </View>
         </ScrollView>
       )}
+      {inspectorSegment && edl ? (
+        <TransitionInspector
+          key={inspectorSegment.id}
+          visible={transitionInspectorOpen}
+          onClose={() => setTransitionInspectorOpen(false)}
+          boundaryLabel={`Cut ${inspectorIndex} → Cut ${inspectorIndex + 1}`}
+          transition={inspectorTransition}
+          resolvedKind={inspectorResolvedKind}
+          fps={edl.fps}
+          boundaryCount={edl.segments.length - 1}
+          hasBackground={[edl.segments[inspectorIndex - 1], inspectorSegment].some(
+            (seg) => !!takes.find((take) => take.id === seg.takeId)?.background,
+          )}
+          seed={transitionSeedForBoundary(
+            inspectorSegment.id,
+            inspectorSegment.timelineStartFrame,
+          )}
+          onChange={handleTransitionChange}
+          onApplyToAll={handleApplyTransitionToAll}
+          onAutoChange={handleAutoChange}
+        />
+      ) : null}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: colors.groupedBackground },
+  root: { flex: 1, backgroundColor: '#000000' },
   scroll: { flex: 1 },
   scrollContent: { flexGrow: 1 },
-  header: { paddingHorizontal: spacing.xl, marginBottom: spacing.sm },
+  // Compact centred header (refs 06–07): chevron, title + gray
+  // summary, actions — no large title eating the media's space.
+  header: { paddingHorizontal: spacing.lg, marginBottom: spacing.sm },
   headerRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  backButton: { flexDirection: 'row', alignItems: 'center', marginLeft: -6 },
-  backText: { color: colors.accent, fontSize: 17 },
-  headerActions: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
+  backButton: { width: 40, alignItems: 'flex-start', marginLeft: -6 },
+  headerTitleBlock: { flex: 1, alignItems: 'center', gap: 1 },
+  headerTitle: { fontSize: 17, fontWeight: '600', color: WHITE },
+  headerSubtitle: { fontSize: 13, color: GRAY },
+  headerActions: { flexDirection: 'row', alignItems: 'center' },
   historyButton: {
     width: 36,
     height: 36,
     borderRadius: 18,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: colors.card,
   },
-  historyButtonDisabled: { opacity: 0.4 },
-  exportButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    backgroundColor: colors.accent,
-    borderRadius: radius.pill,
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-  },
-  exportButtonDisabled: { backgroundColor: colors.elevated },
-  exportButtonText: { color: colors.onAccent, fontSize: 15, fontWeight: '700' },
-  exportButtonTextDisabled: { color: colors.labelTertiary },
-  largeTitle: { ...typeScale.largeTitle, color: colors.label, marginTop: spacing.xs },
-  titleRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.md },
-  renameText: { ...typeScale.subhead, color: colors.labelSecondary, flexShrink: 1 },
-  headerSubtitle: { ...typeScale.subhead, color: colors.labelSecondary, marginTop: 2 },
-  section: { paddingHorizontal: spacing.xl, marginTop: spacing.md },
-  previewArea: { alignItems: 'center', marginTop: spacing.sm },
+  historyButtonDisabled: { opacity: 0.35 },
+  section: { paddingHorizontal: spacing.lg, marginTop: spacing.md },
+  previewArea: { alignItems: 'center', marginTop: spacing.xs },
   previewFrame: {
-    borderRadius: radius.lg,
+    borderRadius: 14,
     overflow: 'hidden',
     backgroundColor: '#000',
     position: 'relative',
@@ -1647,7 +2960,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: spacing.sm,
   },
-  previewPlaceholderText: { ...typeScale.headline, color: colors.labelSecondary },
+  previewPlaceholderText: { ...typeScale.headline, color: GRAY },
   previewOverlay: {
     position: 'absolute',
     top: 0,
@@ -1659,14 +2972,59 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
     backgroundColor: 'rgba(0,0,0,0.45)',
   },
-  previewOverlayText: { ...typeScale.footnote, color: colors.label, textAlign: 'center', paddingHorizontal: spacing.lg },
+  previewOverlayText: { ...typeScale.footnote, color: WHITE, textAlign: 'center', paddingHorizontal: spacing.lg },
+  maskPreparingChip: {
+    position: 'absolute',
+    top: spacing.sm,
+    alignSelf: 'center',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    backgroundColor: 'rgba(0,0,0,0.55)',
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  maskPreparingText: { ...typeScale.footnote, color: WHITE },
+  // Scene compare: split divider + handle, mode label pill.
+  compareDivider: {
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+    width: 2,
+    backgroundColor: WHITE,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  compareHandle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: 'rgba(0,0,0,0.55)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.65)',
+  },
+  compareLabel: {
+    position: 'absolute',
+    top: spacing.sm,
+    left: spacing.sm,
+    backgroundColor: 'rgba(0,0,0,0.55)',
+    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  compareLabelText: { ...typeScale.caption, color: WHITE },
   retryButton: {
-    backgroundColor: colors.card,
+    backgroundColor: PANEL_RAISED,
     borderRadius: radius.md,
     paddingHorizontal: 16,
     paddingVertical: 9,
   },
-  retryButtonText: { color: colors.label, fontSize: 15, fontWeight: '600' },
+  retryButtonText: { color: WHITE, fontSize: 15, fontWeight: '600' },
+  // Slim transport: white play, thin teal progress, gray times.
   transport: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1675,121 +3033,171 @@ const styles = StyleSheet.create({
     marginTop: spacing.md,
   },
   playButton: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: colors.card,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: PANEL,
     alignItems: 'center',
     justifyContent: 'center',
   },
   transportTime: {
     ...typeScale.footnote,
-    color: colors.labelSecondary,
+    color: GRAY,
     fontVariant: ['tabular-nums'],
     minWidth: 34,
     textAlign: 'center',
   },
   progressTrack: {
     flex: 1,
-    height: 4,
+    height: 3,
     borderRadius: radius.pill,
-    backgroundColor: colors.elevated,
+    backgroundColor: PANEL_RAISED,
     overflow: 'hidden',
   },
-  progressFill: { height: '100%', backgroundColor: colors.label, borderRadius: radius.pill },
-  panel: { gap: spacing.sm },
-  panelLabel: { ...typeScale.headline, color: colors.label, marginTop: spacing.sm },
+  progressFill: { height: '100%', backgroundColor: TEAL, borderRadius: radius.pill },
+  // Bottom tool panel (refs 05–07): #1C1C1E, rounded top, holding
+  // the tab row in Edit mode only — the shuffle landing has no
+  // panel; its actions sit on black (QA-B7).
+  bottomPanel: {
+    backgroundColor: PANEL,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    marginTop: spacing.lg,
+    paddingBottom: spacing.lg,
+  },
+  // Shuffle-landing actions on black: centred Reshuffle pill,
+  // Edit / Export row, cut pace — screen-padding insets.
+  shuffleActions: { paddingHorizontal: spacing.xl, marginTop: spacing.xl, gap: spacing.lg },
+  reshuffleButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    alignSelf: 'center',
+    gap: 8,
+    minWidth: 220,
+    height: 56,
+    paddingHorizontal: spacing.xxl,
+    backgroundColor: TEAL,
+    borderRadius: radius.pill,
+  },
+  reshuffleButtonDisabled: { backgroundColor: PANEL_RAISED },
+  reshuffleButtonText: { color: colors.onAccent, fontSize: 17, fontWeight: '600' },
+  reshuffleButtonTextDisabled: { color: GRAY },
+  bottomRow: { flexDirection: 'row', justifyContent: 'space-between', paddingHorizontal: spacing.lg },
+  cutPace: { gap: spacing.xs },
+  landingCaption: { marginTop: spacing.sm },
+  cutPaceLabel: { ...typeScale.footnote, color: GRAY, fontWeight: '600', textAlign: 'center' },
+  bottomAction: { alignItems: 'center', justifyContent: 'center', gap: 4, minWidth: 64, minHeight: 44 },
+  bottomActionDisabled: { opacity: 0.45 },
+  bottomActionText: { color: WHITE, fontSize: 13, fontWeight: '500' },
+  bottomActionTextDisabled: { color: GRAY },
+  // Takes | Shuffle | Edit segmented row on the landings.
+  modeSegmentedWrap: { paddingHorizontal: spacing.xl, marginBottom: spacing.sm },
+  // Tab row: horizontally scrollable at spec 17pt (QA P1-4), gray
+  // labels, white label + white underline when open, fade edges.
+  tabRowWrap: {
+    position: 'relative',
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: HAIRLINE,
+  },
+  tabRow: { flexDirection: 'row', paddingHorizontal: spacing.md },
+  tab: { alignItems: 'center', paddingHorizontal: 14, paddingTop: spacing.md, paddingBottom: 12 },
+  tabText: { fontSize: 17, fontWeight: '400', color: GRAY },
+  tabTextActive: { color: WHITE, fontWeight: '600' },
+  tabFadeLeft: { position: 'absolute', left: 0, top: 0, bottom: 0, width: 28 },
+  tabFadeRight: { position: 'absolute', right: 0, top: 0, bottom: 0, width: 28 },
+  // Single sliding underline (Motion-2): absolute in the tab row,
+  // width/translateX driven by the row's measured tab width.
+  tabUnderline: {
+    position: 'absolute',
+    left: 0,
+    bottom: -StyleSheet.hairlineWidth,
+    height: 2,
+    borderRadius: 1,
+    backgroundColor: WHITE,
+  },
+  accordionClip: { overflow: 'hidden' },
+  tabContent: { paddingHorizontal: spacing.xl, paddingTop: spacing.lg, gap: spacing.sm },
+  lookScopeRow: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
+  lookScopeButton: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: HAIRLINE,
+    borderRadius: 999,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    minHeight: 40,
+    justifyContent: 'center',
+  },
+  lookScopeText: { color: WHITE, fontSize: 13, fontWeight: '600' },
+  panelHairline: {
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: HAIRLINE,
+    marginTop: spacing.md,
+  },
+  // Selected-cut panel: panel card over the black stage.
+  panel: { gap: spacing.sm, backgroundColor: PANEL, borderRadius: 16, padding: spacing.lg },
+  panelLabel: { ...typeScale.headline, color: WHITE, marginTop: spacing.sm },
   shuffleButton: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    backgroundColor: colors.accent,
-    borderRadius: radius.md,
+    backgroundColor: TEAL,
+    borderRadius: radius.pill,
     paddingVertical: 14,
   },
-  shuffleButtonDisabled: { backgroundColor: colors.elevated },
+  shuffleButtonDisabled: { backgroundColor: PANEL_RAISED },
   shuffleButtonText: { color: colors.onAccent, ...typeScale.headline },
-  shuffleButtonTextDisabled: { color: colors.labelTertiary },
-  caption: { ...typeScale.footnote, color: colors.labelSecondary, lineHeight: 18 },
-  actionRow: { flexDirection: 'row', gap: spacing.sm },
-  actionButton: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 7,
-    backgroundColor: colors.card,
-    borderRadius: radius.md,
-    paddingVertical: 13,
-  },
-  actionButtonDisabled: { opacity: 0.5 },
-  actionButtonText: { color: colors.label, ...typeScale.headline },
-  actionButtonTextDisabled: { color: colors.labelTertiary },
-  continueButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    backgroundColor: colors.accent,
-    borderRadius: radius.md,
-    paddingVertical: 14,
-  },
-  continueButtonDisabled: { backgroundColor: colors.elevated },
-  continueButtonText: { color: colors.onAccent, ...typeScale.headline },
-  continueButtonTextDisabled: { color: colors.labelTertiary },
+  shuffleButtonTextDisabled: { color: GRAY },
+  caption: { ...typeScale.footnote, color: GRAY, lineHeight: 18 },
+  captionCenter: { ...typeScale.footnote, color: GRAY, lineHeight: 18, textAlign: 'center' },
   watermarkRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.md },
   watermarkText: { flex: 1, gap: 2 },
-  cutTitle: { ...typeScale.headline, color: colors.label },
+  cutTitle: { ...typeScale.headline, color: WHITE },
   chipScroll: { marginHorizontal: -spacing.xs },
   chipRow: { flexDirection: 'row', gap: spacing.sm, paddingHorizontal: spacing.xs, paddingVertical: 2 },
+  // Take chips as portrait thumbs (ref 05): teal outline = current.
   takeChip: {
-    flexDirection: 'row',
     alignItems: 'center',
-    gap: 7,
-    backgroundColor: colors.card,
-    borderWidth: 1,
-    borderColor: colors.separator,
-    borderRadius: radius.pill,
-    paddingLeft: 5,
-    paddingRight: 12,
-    paddingVertical: 5,
+    gap: 5,
+    borderWidth: 2,
+    borderColor: 'transparent',
+    borderRadius: 12,
+    padding: 4,
   },
-  takeChipCurrent: { borderColor: colors.accent, borderWidth: 2, backgroundColor: colors.accentDim },
+  takeChipCurrent: { borderColor: TEAL, backgroundColor: TEAL_DIM },
   takeChipDisabled: { opacity: 0.4 },
-  takeChipThumb: { width: 40, height: 40, borderRadius: radius.sm },
-  takeChipThumbPlaceholder: { backgroundColor: colors.elevated },
-  takeChipText: { color: colors.label, fontSize: 14, fontWeight: '600' },
-  // Rename row in the Project section (Edit consolidation,
-  // 2026-11-13): the same Alert.prompt the header chip used to own.
-  renameRow: {
+  takeChipThumb: { width: 56, height: 74, borderRadius: 10 },
+  takeChipThumbPlaceholder: { backgroundColor: PANEL_RAISED },
+  takeChipText: { color: WHITE, fontSize: 13, fontWeight: '600' },
+  transitionRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
-    backgroundColor: colors.card,
+    backgroundColor: PANEL_RAISED,
     borderRadius: radius.md,
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
     minHeight: 52,
   },
-  renameRowText: { ...typeScale.subhead, color: colors.label, fontWeight: '600', flex: 1 },
+  transitionRowText: { ...typeScale.subhead, color: WHITE, fontWeight: '600', flex: 1 },
   emptyCard: {
     alignItems: 'center',
     gap: spacing.sm,
-    backgroundColor: colors.card,
-    borderRadius: radius.lg,
+    backgroundColor: PANEL,
+    borderRadius: 16,
     padding: spacing.xl,
     marginHorizontal: spacing.xl,
     marginTop: spacing.lg,
   },
-  emptyTitle: { ...typeScale.headline, color: colors.label },
-  emptyBody: { ...typeScale.subhead, color: colors.labelSecondary, lineHeight: 20, textAlign: 'center' },
+  emptyTitle: { ...typeScale.headline, color: WHITE },
+  emptyBody: { ...typeScale.subhead, color: GRAY, lineHeight: 20, textAlign: 'center' },
   emptyPrimaryButton: {
     marginTop: spacing.sm,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 7,
-    backgroundColor: colors.accent,
+    backgroundColor: TEAL,
     borderRadius: radius.pill,
     paddingHorizontal: 18,
     paddingVertical: 11,
@@ -1798,9 +3206,61 @@ const styles = StyleSheet.create({
   timelineEmpty: { alignItems: 'center', gap: spacing.sm, paddingVertical: spacing.lg },
   timelineEmptyBody: {
     ...typeScale.footnote,
-    color: colors.labelSecondary,
+    color: GRAY,
     lineHeight: 18,
     textAlign: 'center',
     paddingHorizontal: spacing.xl,
   },
+  selectedHint: { marginTop: spacing.sm, paddingHorizontal: spacing.xl },
+  // Takes face (ref 05): centred play over the preview, take strip,
+  // full-width Shuffle primary.
+  takesPlayButton: {
+    width: 68,
+    height: 68,
+    borderRadius: 34,
+    backgroundColor: 'rgba(28,28,30,0.72)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.14)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  takesPlayIcon: { marginLeft: 4 },
+  takeStripScroll: { marginTop: spacing.lg },
+  takeStrip: { flexDirection: 'row', gap: spacing.sm, paddingHorizontal: spacing.xl },
+  takeStripItem: {
+    alignItems: 'center',
+    gap: 5,
+    borderWidth: 2,
+    borderColor: 'transparent',
+    borderRadius: 12,
+    padding: 4,
+    maxWidth: 84,
+  },
+  takeStripThumb: { width: 64, height: 85, borderRadius: 10 },
+  takeStripBadge: {
+    position: 'absolute',
+    right: 4,
+    bottom: 4,
+    backgroundColor: 'rgba(0,0,0,0.6)',
+    borderRadius: 6,
+    paddingHorizontal: 5,
+    paddingVertical: 2,
+  },
+  takeStripBadgeText: {
+    color: WHITE,
+    fontSize: 11,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+  },
+  takesActions: { paddingHorizontal: spacing.xl, marginTop: spacing.xl, gap: spacing.md },
+  takesPrimaryButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    height: 56,
+    backgroundColor: TEAL,
+    borderRadius: radius.pill,
+  },
+  takesPrimaryButtonText: { color: colors.onAccent, fontSize: 17, fontWeight: '600' },
 });

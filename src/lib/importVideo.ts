@@ -2,7 +2,7 @@ import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
 
 import { inspectAsset, isCompositorAvailable } from './compositor';
-import { measureTakeDurationSeconds, persistTake } from './media';
+import { deleteOwnedMediaFile, measureTakeDurationSeconds, persistTake } from './media';
 
 /**
  * Imported videos — "add whatever video you want and sync it to the
@@ -45,7 +45,9 @@ export type VideoPickResult =
   | { status: 'picked'; video: PickedVideo }
   | { status: 'cancelled' }
   /** Photo-library permission was refused (library picks only). */
-  | { status: 'denied' };
+  | { status: 'denied' }
+  /** The picker/permission layer itself failed — never a rejection. */
+  | { status: 'error'; message: string };
 
 /**
  * Pick a video from the photo library. Media-library permission is
@@ -55,6 +57,15 @@ export type VideoPickResult =
  * No picker editing UI — the whole file is imported as-is.
  */
 export async function pickVideoFromLibrary(): Promise<VideoPickResult> {
+  try {
+    return await pickVideoFromLibraryInner();
+  } catch (error) {
+    console.error('[importVideo] library pick failed', error);
+    return { status: 'error', message: "That video couldn't be added — try another file." };
+  }
+}
+
+async function pickVideoFromLibraryInner(): Promise<VideoPickResult> {
   const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
   if (!permission.granted) return { status: 'denied' };
   const result = await ImagePicker.launchImageLibraryAsync({
@@ -86,6 +97,15 @@ export async function pickVideoFromLibrary(): Promise<VideoPickResult> {
  * exactly like the audio-track pick in media.ts.
  */
 export async function pickVideoFromFiles(): Promise<VideoPickResult> {
+  try {
+    return await pickVideoFromFilesInner();
+  } catch (error) {
+    console.error('[importVideo] files pick failed', error);
+    return { status: 'error', message: "That video couldn't be added — try another file." };
+  }
+}
+
+async function pickVideoFromFilesInner(): Promise<VideoPickResult> {
   const result = await DocumentPicker.getDocumentAsync({
     type: ['video/*', 'public.movie'],
     multiple: false,
@@ -130,7 +150,20 @@ export type ImportProbeResult =
  * cap is rejected with a plain message and never becomes a take.
  */
 export async function importPickedVideo(picked: PickedVideo): Promise<ImportProbeResult> {
-  const saved = await persistTake(picked.uri);
+  let saved: Awaited<ReturnType<typeof persistTake>>;
+  try {
+    saved = await persistTake(picked.uri);
+  } catch (error) {
+    console.error('[importVideo] persistTake failed', error);
+    return { ok: false, message: "That video couldn't be added — try another file." };
+  }
+  // A rejected import must not leave its full-size copy behind in
+  // Documents/takes (guarded delete: a fallback URI pointing at the
+  // user's library original is never removed).
+  const reject = (message: string): ImportProbeResult => {
+    deleteOwnedMediaFile(saved.uri);
+    return { ok: false, message };
+  };
 
   let durationSeconds: number | null = null;
   let width = picked.width;
@@ -140,7 +173,7 @@ export async function importPickedVideo(picked: PickedVideo): Promise<ImportProb
     try {
       const info = await inspectAsset(saved.uri);
       if (!info.hasVideo) {
-        return { ok: false, message: "That file doesn't seem to contain video." };
+        return reject("That file doesn't seem to contain video.");
       }
       if (info.durationSeconds > 0) durationSeconds = info.durationSeconds;
       if (info.width > 0 && info.height > 0) {
@@ -155,16 +188,10 @@ export async function importPickedVideo(picked: PickedVideo): Promise<ImportProb
     durationSeconds = (await measureTakeDurationSeconds(saved.uri)) ?? picked.durationSeconds ?? null;
   }
   if (durationSeconds === null || durationSeconds <= 0) {
-    return {
-      ok: false,
-      message: "Couldn't read that video — it may be in a format this app can't open yet.",
-    };
+    return reject("Couldn't read that video — it may be in a format this app can't open yet.");
   }
   if (durationSeconds > MAX_IMPORT_DURATION_SECONDS) {
-    return {
-      ok: false,
-      message: "That video is over an hour long — trim it to the part you need, then add it again.",
-    };
+    return reject("That video is over an hour long — trim it to the part you need, then add it again.");
   }
   return {
     ok: true,

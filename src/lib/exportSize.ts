@@ -64,6 +64,27 @@ export function estimateExportBytes(
   return Math.round(((videoBitrateBps + audioBitrateBps) * durationSeconds) / 8);
 }
 
+/**
+ * Estimated delivered size (bytes) for a chosen target size, applying
+ * the SAME floor math the engine applies: the video bitrate comes
+ * from videoBitrateForTargetSize, so when the target would need less
+ * than MIN_VIDEO_BITRATE_BPS the estimate exceeds the target instead
+ * of promising a size the floor forbids (critic P1-2 — a 3-minute cut
+ * at a 10 MB target floors at ≈22 MB, and the UI must say so).
+ */
+export function estimateTargetSizeBytes(
+  targetMB: number,
+  durationSeconds: number,
+  audioBitrateBps: number = EXPORT_AUDIO_BITRATE_BPS,
+): number {
+  if (!(durationSeconds > 0) || !(targetMB > 0)) return 0;
+  return estimateExportBytes(
+    videoBitrateForTargetSize(targetMB, durationSeconds, audioBitrateBps),
+    durationSeconds,
+    audioBitrateBps,
+  );
+}
+
 /** "18.4 MB" / "812 KB" — the one formatter for estimates and results. */
 export function formatFileSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '0 KB';

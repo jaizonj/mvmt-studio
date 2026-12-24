@@ -784,12 +784,11 @@ export function buildCompositeLyrics(
   // at the one boundary every renderer (preview overlay + export
   // burn-in) reads, so the authored line timings never change.
   const offset = Math.round(lyrics.offsetFrames ?? 0);
-  // v1 Extra Styles retired (Jaizon, 2026-11-13): no template is
-  // ever resolved here any more — the payload is always the classic
-  // one (lines + resolved style, no decor, no line intelligence).
-  // A stored v1 templateId is retired at load by migrateV1Template
-  // (src/lib/extra-styles/persistence.ts); the per-line intelligence
-  // (line.decor) is still stored and still feeds the 2.0 scenes.
+  // Extra Styles removed (Jaizon, 2026-12-24): no template/scene is
+  // ever resolved here — the payload is always the classic one
+  // (lines + resolved style, no decor, no line intelligence).
+  // Stored legacy style fields are stripped at load in
+  // StudioContext; regular Lyrics rendering is unchanged.
   const out: CompositeLyricLine[] = [];
   for (const line of sortLyricLines(lyrics.lines)) {
     const startTl = songFrameToTimelineFrame(line.startFrame, regionStartFrame) + offset;

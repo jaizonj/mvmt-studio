@@ -1,7 +1,9 @@
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { Image } from 'expo-image';
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
+
+import { AnimatedPressable, usePressFeedback } from './motion';
 
 import { getCachedThumbnail, loadThumbnails } from '../../lib/thumbnails';
 import { colors, radius, spacing, type as typeScale } from '../../theme';
@@ -46,9 +48,18 @@ interface ProjectCardProps {
  * first take's opening frame, cover-fit, never stretched — with a
  * designed graphite placeholder when the project has no takes yet.
  * Pressed state is the shared cardPressed surface.
+ *
+ * Haptics: deliberately NO press/long-press/action haptics here
+ * (double-fire fix, docs/audits/haptics-audio-chop-qa.md) — the
+ * screen handlers own them (projects.tsx: open/rename selection,
+ * long-press thud, delete warning + confirm thud), so wiring this
+ * card to those handlers can never buzz twice for one tap.
  */
-export function ProjectCard({ project, variant = 'list', onPress, onLongPress, onRename, onDelete, isActive }: ProjectCardProps) {
+export const ProjectCard = memo(
+  function ProjectCard({ project, variant = 'list', onPress, onLongPress, onRename, onDelete, isActive }: ProjectCardProps) {
   const hero = variant === 'hero';
+  // Large surface: gentler than the 0.97 chip press, surface swap kept.
+  const press = usePressFeedback({ pressedScale: 0.98, pressedOpacity: 0.92 });
   const firstTake = project.takes[0];
   const thumbUri = firstTake?.uri;
   const [, setThumbTick] = useState(0);
@@ -73,12 +84,14 @@ export function ProjectCard({ project, variant = 'list', onPress, onLongPress, o
     : `${stageState(project)} · ${formatRelativeUpdated(project.updatedAt)}`;
 
   return (
-    <Pressable
+    <AnimatedPressable
       onPress={onPress}
       onLongPress={onLongPress}
+      onPressIn={press.onPressIn}
+      onPressOut={press.onPressOut}
       accessibilityRole="button"
       accessibilityLabel={`${project.name}. ${metaLine}. ${stateLine}`}
-      style={({ pressed }) => [styles.card, hero && styles.cardHero, pressed && styles.cardPressed]}>
+      style={({ pressed }: { pressed: boolean }) => [styles.card, hero && styles.cardHero, pressed && styles.cardPressed, press.style]}>
       {thumb ? (
         <Image
           source={thumb}
@@ -135,9 +148,20 @@ export function ProjectCard({ project, variant = 'list', onPress, onLongPress, o
       ) : (
         <Ionicons name="chevron-forward" size={18} color={colors.labelTertiary} />
       )}
-    </Pressable>
+    </AnimatedPressable>
   );
-}
+  },
+  // Handler identities are rebuilt per parent render but capture
+  // only this project + stable store actions, so compare the
+  // project object and handler PRESENCE, not the closures.
+  (prev, next) =>
+    prev.project === next.project &&
+    prev.variant === next.variant &&
+    prev.isActive === next.isActive &&
+    !!prev.onLongPress === !!next.onLongPress &&
+    !!prev.onRename === !!next.onRename &&
+    !!prev.onDelete === !!next.onDelete,
+);
 
 const styles = StyleSheet.create({
   card: {
@@ -145,6 +169,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: spacing.md,
     backgroundColor: colors.card,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.separator,
     borderRadius: radius.lg,
     padding: spacing.md,
   },

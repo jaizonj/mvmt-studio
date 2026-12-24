@@ -1,0 +1,1504 @@
+import CoreImage
+import ExpoModulesCore
+import Foundation
+
+// MARK: - Poster / stencil person render modes
+//
+// How the masked PERSON is rendered over the replacement background
+// (poster plate, location, photo or video — the plate itself is
+// built by the caller, Transitions.swift stageClip):
+//
+//   'silhouette' — one solid colour (colour-picker value), shape
+//                  only, zero facial/clothing detail.
+//   'stencil'    — high-contrast posterize: foreground luminance
+//                  contrasted around `threshold`, quantised into
+//                  `levels` flat bands (2 = pure two-tone stencil),
+//                  bands mapped shadow → highlight colour.
+//   'duotone'    — smooth: luminance through a gentle S-curve,
+//                  mapped shadow → highlight colour.
+//   'posterize'  — stencil with more bands (levels 2..12), each
+//                  band a flat `palette` stop (nearest stop along
+//                  the darkest → lightest ramp); empty/short
+//                  palette falls back to the three-stop ramp
+//                  shadow → mid → highlight (mid at v = 0.5).
+//   'halftone'   — rotated dot grid; dot radius grows with ink
+//                  coverage (1 − toned luminance; `invert` flips).
+//                  Ink = `color`; gaps show the plate, or paper
+//                  (`highlightColor`) when `paperFill` is on.
+//   'neon'       — outline ring in neon `color` + gaussian glow.
+//                  App payloads set `filmedSubject`: person as
+//                  filmed, ring OUTSIDE the matte. Without it the
+//                  legacy look: inside-edge band, interior dark
+//                  (`shadowColor`) or, with `hollow`, transparent.
+//   'rgb-split'  — chromatic channel offset of the subject: red
+//                  sampled at +offset, green centred, blue at
+//                  −offset, each channel gated by the matte at
+//                  its own offset so no old-room colour leaks.
+//   'splatter'   — subject (filmed person when `filmedSubject`,
+//                  as app payloads send; stencil ramp otherwise)
+//                  whose matte edge is dissolved by deterministic
+//                  hash-noise chunks, with ink droplets (`color`)
+//                  thrown just outside the edge. `seed` picks
+//                  the pattern.
+//   'sticker'    — subject as filmed inside a dilated-matte
+//                  outline ring (`color`, white by default) with
+//                  a soft drop shadow over the plate.
+//   'echo'       — subject as filmed over `echoCount` offset
+//                  silhouette clones (`color`) behind the subject:
+//                  nearest clone at `echoOpacity`, fading
+//                  ×`echoDecay` per step (legacy payloads without
+//                  echoOpacity: 0.9 × echoDecay^copy).
+//   absent / 'normal' — not this file; the caller renders the
+//                  person as filmed, exactly as before.
+//
+// Spec + defaults + tone math live in src/lib/posterStencil.ts and
+// are mirrored here exactly (kernels below); the TS side is
+// unit-tested (tests/poster-stencil.test.cjs), this side renders.
+// The stored/UI config uses DIFFERENT mode ids + field names
+// ('neon-outline'/'ink-splatter'/'echo-clone', prefixed fields);
+// personRenderPayload in posterStencil.ts is the single JS→native
+// translation point into the record below — this file only ever
+// sees the native vocabulary.
+//
+// MARK: Contract for the JS lib / UI agents (exact ids + params)
+//
+// Mode ids (bridge `mode` string; stored config ids differ for
+// neon/splatter/echo — see the translation note above):
+//   'normal' | 'silhouette' | 'stencil' | 'duotone' | 'posterize'
+//   | 'halftone' | 'neon' | 'rgb-split' | 'splatter' | 'sticker'
+//   | 'echo'
+//
+// Bridge fields (PersonRenderRecord below; CompositePersonRender
+// in modules/mvmt-compositor/src/index.ts). App payloads always
+// send EVERY field fully resolved (uniform block from
+// personRenderPayload); record defaults exist only so sparse /
+// hand-built / legacy payloads degrade to the documented
+// fallback instead of failing. Sentinel defaults: glowRadius /
+// glowIntensity / echoOpacity default to -1 = absent, which
+// selects the legacy glowStrength / 0.9·echoDecay^copy formulas
+// so pre-reconciliation payloads render byte-identically.
+// Native clamps every field again defensively, so out-of-range
+// values degrade, never crash.
+//
+//   field           type    range        record default  used by
+//   --------------  ------  -----------  --------------  ----------------
+//   color           hex     #RRGGBB      #101014         silhouette fill;
+//                                                         halftone ink;
+//                                                         neon line/glow;
+//                                                         splatter droplets;
+//                                                         sticker outline;
+//                                                         echo clones
+//   shadowColor     hex     #RRGGBB      #0A0A0C         ramp shadow;
+//                                                         neon interior
+//   midColor        hex     #RRGGBB      #FF2E88         posterize ramp mid
+//   highlightColor  hex     #RRGGBB      #F4E9D8         ramp highlight;
+//                                                         halftone paper
+//   palette         [hex]   2..8 stops   []              posterize exact
+//                                                         band colours
+//   threshold       number  0..1         0.5             ramp/halftone pivot
+//   contrast        number  0.25..4      per-mode*       ramp/halftone
+//   levels          number  2..8 (2..12  2               stencil/splatter
+//                           posterize)                   (posterize)
+//   softness        number  0..0.5       0.12            band-edge AA
+//   invert          bool    —            false           ramp swap;
+//                                                         halftone coverage flip
+//   opacity         number  0..1         1               whole subject
+//   halftoneScale   number  4..48        14              dot cell px @1080w
+//   halftoneAngle   number  -90..90      15              grid rotation, deg
+//   paperFill       bool    —            false           halftone paper gaps
+//   outlineWidth    number  0..48        6               neon ring /
+//                                                         sticker ring px @1080w
+//   glowStrength    number  0..1         0.7             neon glow (legacy
+//                                                         single knob)
+//   glowRadius      number  0..80        -1 (absent)     neon glow falloff
+//                                                         px @1080w, exact
+//   glowIntensity   number  0..1         -1 (absent)     neon glow strength
+//                                                         at ring, exact
+//   hollow          bool    —            false           neon transparent
+//                                                         interior (legacy)
+//   filmedSubject   bool    —            false           neon/splatter:
+//                                                         filmed person
+//   splitAmount     number  0..64        12              rgb-split offset
+//                                                         px @1080w
+//   splitAngle      number  -180..180    0               offset direction, deg
+//   splatterScale   number  4..64        18              noise cell px @1080w
+//   splatterAmount  number  0..1         0.7             dissolve/droplet amt
+//   seed            number  0..9999 int  7               splatter hash seed
+//   echoCount       number  1..6 int     3               clone copies
+//   echoOffset      number  0..170       22              clone step px @1080w
+//   echoAngle       number  -180..180    35              clone direction, deg
+//   echoDecay       number  0.1..0.95    0.55            opacity fade ×/step
+//   echoOpacity     number  0..1         -1 (absent)     nearest-clone
+//                                                         opacity, exact
+//   shadowStrength  number  0..1         0.35            sticker drop shadow
+//
+//   * contrast fallback when non-finite: stencil/splatter 2.2,
+//     posterize 1.6, halftone 1.4, duotone 1.15, others 1.
+//     (Finite values are clamped, not replaced — per-mode
+//     defaults are the JS defaults table's job, below.)
+//
+// Pixel params are authored at a 1080-wide canvas and scale by
+// canvasWidth/1080 (same convention as MaskEdgeResolved), so
+// preview and 4K export get the same fractional geometry.
+// Angles are screen-space degrees: 0 = toward frame right,
+// positive rotates toward the BOTTOM of the frame (so echoAngle
+// 35 = clones trail down-right, splitAngle 90 = red below /
+// blue above). Halftone grid rotation follows the same sign.
+//
+// App payload defaults (PERSON_RENDER_DEFAULTS translated by
+// personRenderPayload — the record defaults above are
+// mode-agnostic fallbacks, NOT the designed starting points):
+//   posterize: palette [#101014,#6E1423,#E63946,#F2994A,#F4E9D8],
+//              threshold 0.5, contrast 1.25, levels 5, softness 0.08
+//   halftone:  color #101014, highlight #F4E9D8, threshold 0.5,
+//              contrast 1.35, halftoneScale 14, halftoneAngle 45,
+//              paperFill true
+//   neon:      color #FF2E88, outlineWidth 6, glowRadius 28,
+//              glowIntensity 0.85, filmedSubject true
+//   rgb-split: splitAmount 14, splitAngle 0
+//   splatter:  color #E63946, filmedSubject true,
+//              splatterScale 18, splatterAmount 0.55, seed 7
+//   sticker:   color #FFFFFF, outlineWidth 14, shadowStrength 0
+//   echo:      color #2D1B4E, echoCount 3, echoOffset ~40.2,
+//              echoAngle ~153.4, echoDecay 0.65, echoOpacity 0.45
+//
+// PARITY / DETERMINISM: point CIColorKernels, two destCoord
+// CIKernels (halftone grid, splatter hash), translated-image
+// channel/clone offsets and purpose-slotted morphology/blur
+// CIFilters, all over the shared MaskEdgeRefiner core/soft
+// matte. Params resolve only from the bridge record and the
+// canvas width — no wall clock, no unseeded randomness (the
+// splatter hash is seeded from the `seed` param and cell
+// coordinates only), no global state, no per-frame adaptation.
+// Preview and export run this same code through the same
+// per-clip stage, so the same frame + config gives the same
+// pixels in both. (Frame-time animation, if ever wanted, must
+// arrive as a resolved param from the EDL clock — never read
+// here.)
+//
+// NO BLEED, by construction:
+//   • Synthesised modes (silhouette / stencil / duotone /
+//     posterize / halftone, plus legacy non-filmed neon /
+//     splatter): subject colour is a constant or a palette mix
+//     driven by luminance only.
+//     Foreground chroma never reaches the output, so the old
+//     room cannot fringe through the edge band. (An edge pixel
+//     whose luminance is contaminated by the old room can only
+//     shift its band/mix/dot, and that pixel is alpha-weighted
+//     toward the new background anyway.)
+//   • Filmed-subject modes (rgb-split / sticker / echo subject,
+//     filmed neon / splatter): foreground colour is only ever
+//     multiplied by the matte
+//     AT THE POSITION IT WAS SAMPLED (rgb-split gates each
+//     channel by its own offset matte; sticker/echo use the
+//     centred matte), so colour from outside the person — the
+//     old room — is multiplied by ~0. The residual is the same
+//     alpha-weighted edge band as the normal composite, minus
+//     despill (see below); the refined matte's choke already
+//     cuts inside the fringe.
+//   • The matte is MaskEdgeRefiner's core/soft alpha: levels +
+//     solid core maxed with the soft matte, choke, feather
+//     capped so it ramps inward only. Interior alpha is exactly
+//     1 where the mode is solid (all but halftone dots, hollow
+//     neon interior and the splatter edge band, where partial
+//     alpha IS the effect), so the background contributes
+//     nothing inside the body — no fade-through, no poster
+//     showing through the person.
+//   • Despill and light wrap are deliberately OFF here: both
+//     exist to blend real foreground colour with room/background
+//     colour, which is precisely what a poster subject must not
+//     do.
+//   • Alpha meets colour in exactly one place per mode: the
+//     ramp modes keep the original subject+blend/premultiply
+//     pair; the expansion modes each build ONE premultiplied
+//     subject layer (rgb already × alpha) that the shared
+//     over-plate / opacity kernels composite. No
+//     double-premultiply fringe.
+//
+// SLOT DISCIPLINE (masking QA P0-4): Transitions.swift owns two
+// PosterStencilRenderer instances (outgoing/single + incoming).
+// Each renderer owns its MaskEdgeRefiner and a purpose-keyed
+// CIFilter cache; every purpose is used at most once per frame
+// graph, so no CIFilter instance is ever shared across graph
+// nodes or across the two staged clips. Kernels are stateless
+// and shared safely. Translated images are graph nodes, not
+// filters.
+//
+// FAILURE DISCIPLINE (same as MaskEdgeQuality): kernel compile
+// failure or an unusable mask returns nil and the caller falls
+// back to the normal masked composite — never black, never a
+// crash, never a throw across the compositor queue.
+
+// MARK: Bridge record (mirrors CompositePersonRender in src/index.ts)
+
+/// Person render config for ONE clip's background. App payloads
+/// send every field fully resolved (personRenderPayload in
+/// src/lib/posterStencil.ts, the single JS→native translation
+/// point); defaults + clamps here keep sparse/hand-built/legacy
+/// requests in range (sentinels documented in the header).
+struct PersonRenderRecord: Record {
+  /// 'silhouette' | 'stencil' | 'duotone' | 'posterize' |
+  /// 'halftone' | 'neon' | 'rgb-split' | 'splatter' |
+  /// 'sticker' | 'echo' ('normal' = absent).
+  @Field
+  var mode: String = "normal"
+
+  /// Primary effect colour, '#RRGGBB': silhouette fill,
+  /// halftone ink, neon line/glow, splatter droplets, sticker
+  /// outline, echo clones.
+  @Field
+  var color: String = "#101014"
+
+  /// Ramp shadow colour / neon interior, '#RRGGBB'.
+  @Field
+  var shadowColor: String = "#0A0A0C"
+
+  /// Posterize ramp mid colour, '#RRGGBB'.
+  @Field
+  var midColor: String = "#FF2E88"
+
+  /// Ramp highlight / halftone paper colour, '#RRGGBB'.
+  @Field
+  var highlightColor: String = "#F4E9D8"
+
+  /// Exact posterize palette stops, darkest → lightest,
+  /// '#RRGGBB' each (2..8 used). Empty/short = shadow→mid→
+  /// highlight fallback ramp.
+  @Field
+  var palette: [String] = []
+
+  /// Luminance pivot 0..1 the contrast curve turns around.
+  @Field
+  var threshold: Double = 0.5
+
+  /// Contrast multiplier around the threshold (0.25..4).
+  @Field
+  var contrast: Double = 2.2
+
+  /// Posterize band count: stencil/splatter 2..8, posterize 2..12.
+  @Field
+  var levels: Double = 2
+
+  /// Band-edge anti-aliasing width, fraction of one band (0..0.5).
+  @Field
+  var softness: Double = 0.12
+
+  /// Swap shadow/highlight (negative stencil); halftone flips
+  /// dot coverage to grow with luminance.
+  @Field
+  var invert: Bool = false
+
+  /// Subject opacity over the plate, 0..1.
+  @Field
+  var opacity: Double = 1
+
+  /// Halftone dot cell size, px at 1080-wide canvas (4..48).
+  @Field
+  var halftoneScale: Double = 14
+
+  /// Halftone grid rotation, screen-space degrees (-90..90).
+  @Field
+  var halftoneAngle: Double = 15
+
+  /// Halftone: fill dot gaps with paper colour inside the matte
+  /// instead of letting the plate show through.
+  @Field
+  var paperFill: Bool = false
+
+  /// Neon ring / sticker outline width, px at 1080w (0..48;
+  /// 0 = no sticker outline).
+  @Field
+  var outlineWidth: Double = 6
+
+  /// Neon glow, legacy single knob 0..1 (drives blur radius +
+  /// intensity). Used only when glowRadius/glowIntensity are
+  /// absent (sentinel -1).
+  @Field
+  var glowStrength: Double = 0.7
+
+  /// Neon glow falloff radius, px at 1080w (0..80; 0 = no
+  /// glow). -1 = absent (legacy glowStrength formula).
+  @Field
+  var glowRadius: Double = -1
+
+  /// Neon glow strength at the ring, 0..1. -1 = absent.
+  @Field
+  var glowIntensity: Double = -1
+
+  /// Neon: transparent interior instead of dark fill (legacy
+  /// non-filmed look only).
+  @Field
+  var hollow: Bool = false
+
+  /// Neon/splatter: subject is the person as filmed (app
+  /// payloads). False = legacy dark/hollow neon interior /
+  /// stencil-ramp splatter subject.
+  @Field
+  var filmedSubject: Bool = false
+
+  /// RGB-split channel offset, px at 1080w (0..64).
+  @Field
+  var splitAmount: Double = 12
+
+  /// RGB-split offset direction, screen-space degrees.
+  @Field
+  var splitAngle: Double = 0
+
+  /// Splatter noise cell size, px at 1080w (4..64).
+  @Field
+  var splatterScale: Double = 18
+
+  /// Splatter dissolve/droplet amount 0..1.
+  @Field
+  var splatterAmount: Double = 0.7
+
+  /// Splatter hash seed, integer 0..9999. Same seed + frame =
+  /// same pattern in preview and export, forever.
+  @Field
+  var seed: Double = 7
+
+  /// Echo clone count, integer 1..6.
+  @Field
+  var echoCount: Double = 3
+
+  /// Echo clone step, px at 1080w (0..170).
+  @Field
+  var echoOffset: Double = 22
+
+  /// Echo clone direction, screen-space degrees.
+  @Field
+  var echoAngle: Double = 35
+
+  /// Echo opacity fade multiplier per step (0.1..0.95).
+  @Field
+  var echoDecay: Double = 0.55
+
+  /// Echo nearest-clone opacity 0..1, exact (farther clones
+  /// fade ×echoDecay per step). -1 = absent (legacy
+  /// 0.9 × echoDecay^copy formula).
+  @Field
+  var echoOpacity: Double = -1
+
+  /// Sticker drop-shadow strength 0..1.
+  @Field
+  var shadowStrength: Double = 0.35
+
+  /// True when this record actually restyles the person.
+  var isActive: Bool {
+    switch mode {
+    case "silhouette", "stencil", "duotone", "posterize",
+      "halftone", "neon", "rgb-split", "splatter", "sticker",
+      "echo":
+      return true
+    default:
+      return false
+    }
+  }
+}
+
+// MARK: Resolved config
+
+/// Validated + clamped render params, colours as kernel vectors,
+/// pixel params pre-scaled to the canvas. Built once per frame
+/// from the record and canvas width (cheap: four hex parses);
+/// nil for 'normal'/unknown modes, which is the caller's signal
+/// to render the person as filmed.
+struct PersonRenderResolved {
+  enum Mode: Float {
+    case silhouette = 0
+    case stencil = 1
+    case duotone = 2
+    case posterize = 3
+    case halftone = 4
+    case neon = 5
+    case rgbSplit = 6
+    case splatter = 7
+    case sticker = 8
+    case echo = 9
+  }
+
+  var mode: Mode
+  /// Primary effect colour (`color`): silhouette fill, halftone
+  /// ink, neon, splatter droplets, sticker outline, echo clones.
+  var primary: CIVector
+  /// Ramp shadow colour; neon interior fill.
+  var shadow: CIVector
+  /// Posterize ramp mid colour.
+  var mid: CIVector
+  /// Ramp highlight colour; halftone paper.
+  var highlight: CIVector
+  /// Exact posterize palette as kernel vectors (0 or 2..8;
+  /// <2 = fallback ramp). Padded to 8 slots for the kernel.
+  var palette: [CIVector]
+  var threshold: Float
+  var contrast: Float
+  var levels: Float
+  var softness: Float
+  var invert: Float
+  var opacity: Float
+  /// canvasWidth / 1080 — pixel params below are pre-scaled.
+  var scale: Double
+  var halftoneCellPx: Float
+  var halftoneCos: Float
+  var halftoneSin: Float
+  var paperFill: Float
+  var outlinePx: Double
+  /// Effective glow intensity at the ring (exact glowIntensity,
+  /// or legacy glowStrength; 0 when glowRadius is 0).
+  var glowStrength: Float
+  var glowSigmaPx: Double
+  var hollow: Float
+  var filmedSubject: Bool
+  /// RGB-split offset in canvas px, CoreImage coords (y up):
+  /// red samples at +offset, blue at −offset.
+  var splitDX: CGFloat
+  var splitDY: CGFloat
+  var splatterCellPx: Float
+  var splatterAmount: Float
+  var seed: Float
+  var echoCount: Int
+  /// Echo clone step in canvas px, CoreImage coords (y up).
+  var echoDX: CGFloat
+  var echoDY: CGFloat
+  var echoDecay: Float
+  /// Nearest-clone opacity; negative = legacy formula.
+  var echoOpacity: Float
+  var shadowStrength: Float
+
+  init?(_ record: PersonRenderRecord?, canvasWidth: Double) {
+    guard let record, record.isActive else { return nil }
+    switch record.mode {
+    case "silhouette": mode = .silhouette
+    case "stencil": mode = .stencil
+    case "posterize": mode = .posterize
+    case "halftone": mode = .halftone
+    case "neon": mode = .neon
+    case "rgb-split": mode = .rgbSplit
+    case "splatter": mode = .splatter
+    case "sticker": mode = .sticker
+    case "echo": mode = .echo
+    default: mode = .duotone
+    }
+    // Per-mode fallbacks match the header's recommended JS
+    // defaults so a malformed colour degrades to the mode's
+    // designed palette, not to black.
+    let primaryFallback: String
+    switch mode {
+    case .neon, .splatter: primaryFallback = "#FF2E88"
+    case .sticker: primaryFallback = "#FFFFFF"
+    default: primaryFallback = "#101014"
+    }
+    primary =
+      Self.vector(hex: record.color)
+      ?? Self.vector(hex: primaryFallback)
+      ?? CIVector(x: 0, y: 0, z: 0)
+    shadow =
+      Self.vector(hex: record.shadowColor)
+      ?? Self.vector(hex: mode == .duotone ? "#2D1B4E" : "#0A0A0C")
+      ?? CIVector(x: 0, y: 0, z: 0)
+    mid =
+      Self.vector(hex: record.midColor)
+      ?? Self.vector(hex: "#FF2E88")
+      ?? CIVector(x: 1, y: 0, z: 0.5)
+    highlight =
+      Self.vector(hex: record.highlightColor)
+      ?? Self.vector(hex: mode == .duotone ? "#FFD9A0" : "#F4E9D8")
+      ?? CIVector(x: 1, y: 1, z: 1)
+    // Exact palette stops (valid hex only, capped at 8). Fewer
+    // than 2 usable stops = empty, selecting the fallback ramp.
+    let paletteStops = record.palette.prefix(8).compactMap {
+      Self.vector(hex: $0)
+    }
+    palette = paletteStops.count >= 2 ? paletteStops : []
+    threshold = Float(Self.clamp(record.threshold, fallback: 0.5, 0...1))
+    let contrastFallback: Double
+    switch mode {
+    case .stencil, .splatter: contrastFallback = 2.2
+    case .posterize: contrastFallback = 1.6
+    case .halftone: contrastFallback = 1.4
+    case .duotone: contrastFallback = 1.15
+    default: contrastFallback = 1
+    }
+    contrast = Float(
+      Self.clamp(record.contrast, fallback: contrastFallback, 0.25...4))
+    levels = Float(
+      Self.clamp(
+        record.levels.rounded(), fallback: 2,
+        mode == .posterize ? 2...12 : 2...8))
+    softness = Float(Self.clamp(record.softness, fallback: 0.12, 0...0.5))
+    invert = record.invert ? 1 : 0
+    opacity = Float(Self.clamp(record.opacity, fallback: 1, 0...1))
+
+    scale = max(0.25, (canvasWidth.isFinite ? canvasWidth : 1080) / 1080)
+    halftoneCellPx = Float(
+      Self.clamp(record.halftoneScale, fallback: 14, 4...48) * scale)
+    let halftoneRad =
+      Self.clamp(record.halftoneAngle, fallback: 15, -90...90) * .pi / 180
+    halftoneCos = Float(cos(halftoneRad))
+    halftoneSin = Float(sin(halftoneRad))
+    paperFill = record.paperFill ? 1 : 0
+    outlinePx = Self.clamp(record.outlineWidth, fallback: 6, 0...48) * scale
+    if record.glowRadius.isFinite, record.glowRadius >= 0 {
+      // Exact glow (app payloads): JS gaussian alpha =
+      // intensity·exp(-2.5·(d/radius)²), whose equivalent blur
+      // sigma is radius/√5. Radius 0 = no glow at all.
+      let radiusPx = Self.clamp(record.glowRadius, fallback: 0, 0...80)
+      glowSigmaPx = radiusPx / (5.0).squareRoot() * scale
+      glowStrength =
+        radiusPx <= 0
+        ? 0
+        : Float(Self.clamp(record.glowIntensity, fallback: 0.85, 0...1))
+    } else {
+      // Legacy single-knob glow (pre-reconciliation payloads).
+      glowStrength = Float(
+        Self.clamp(record.glowStrength, fallback: 0.7, 0...1))
+      glowSigmaPx = (3 + 21 * Double(glowStrength)) * scale
+    }
+    hollow = record.hollow ? 1 : 0
+    filmedSubject = record.filmedSubject
+    // Screen-space angle (positive toward frame bottom) →
+    // CoreImage offset (y up), hence the negated sine.
+    let splitPx = Self.clamp(record.splitAmount, fallback: 12, 0...64) * scale
+    let splitRad =
+      Self.clamp(record.splitAngle, fallback: 0, -180...180) * .pi / 180
+    splitDX = CGFloat(splitPx * cos(splitRad))
+    splitDY = CGFloat(-splitPx * sin(splitRad))
+    splatterCellPx = Float(
+      Self.clamp(record.splatterScale, fallback: 18, 4...64) * scale)
+    splatterAmount = Float(
+      Self.clamp(record.splatterAmount, fallback: 0.7, 0...1))
+    seed = Float(Self.clamp(record.seed.rounded(), fallback: 7, 0...9999))
+    echoCount = Int(Self.clamp(record.echoCount.rounded(), fallback: 3, 1...6))
+    let echoPx = Self.clamp(record.echoOffset, fallback: 22, 0...170) * scale
+    let echoRad =
+      Self.clamp(record.echoAngle, fallback: 35, -180...180) * .pi / 180
+    echoDX = CGFloat(echoPx * cos(echoRad))
+    echoDY = CGFloat(-echoPx * sin(echoRad))
+    echoDecay = Float(Self.clamp(record.echoDecay, fallback: 0.55, 0.1...0.95))
+    echoOpacity =
+      record.echoOpacity.isFinite && record.echoOpacity >= 0
+      ? Float(Self.clamp(record.echoOpacity, fallback: 0.45, 0...1))
+      : -1
+    shadowStrength = Float(
+      Self.clamp(record.shadowStrength, fallback: 0.35, 0...1))
+  }
+
+  private static func clamp(
+    _ value: Double, fallback: Double, _ range: ClosedRange<Double>
+  ) -> Double {
+    guard value.isFinite else { return fallback }
+    return min(range.upperBound, max(range.lowerBound, value))
+  }
+
+  /// '#RRGGBB' → vec3 colour vector, nil when malformed.
+  static func vector(hex: String) -> CIVector? {
+    var text = hex.trimmingCharacters(in: .whitespaces)
+    if text.hasPrefix("#") { text.removeFirst() }
+    guard text.count == 6, let value = UInt32(text, radix: 16) else { return nil }
+    return CIVector(
+      x: CGFloat((value >> 16) & 0xFF) / 255,
+      y: CGFloat((value >> 8) & 0xFF) / 255,
+      z: CGFloat(value & 0xFF) / 255)
+  }
+}
+
+// MARK: Renderer
+
+/// Per-compositor-instance poster/stencil renderer. Owns its own
+/// MaskEdgeRefiner and purpose-keyed CIFilter cache (CIFilter
+/// cache discipline: one renderer per transition side, requests
+/// serial per instance, every purpose used at most once per
+/// frame graph) so the matte and morphology/blur nodes it builds
+/// can never share filter state with another pipeline's graph in
+/// the same frame.
+final class PosterStencilRenderer {
+  private let refiner = MaskEdgeRefiner()
+  private var filters: [String: CIFilter] = [:]
+
+  /// One clip after the poster stage: `foreground` is the styled
+  /// person premultiplied over transparency (what background-
+  /// continuity transitions blend), `composited` is that person
+  /// over the plate (the finished clip frame).
+  struct Staged {
+    var foreground: CIImage
+    var composited: CIImage
+  }
+
+  /// Style + composite one frame. `foreground` and `background`
+  /// are canvas-space and cropped to `extent`; `mask` is the raw
+  /// person mask in canvas space (any resolution — the refiner
+  /// upscales it guided by the foreground; it must NOT be
+  /// pre-feathered, the refiner owns choke/feather). `edge` is the
+  /// user's one Edge slider (−2 tight … +2 soft), resolved to
+  /// radii by MaskEdgeResolved exactly as the normal path.
+  /// Returns nil when the mode is inactive or anything essential
+  /// is unavailable — caller renders the normal masked composite.
+  func staged(
+    foreground: CIImage,
+    mask: CIImage,
+    background: CIImage,
+    render: PersonRenderRecord?,
+    edge: Double,
+    edgeDetail: CompositeEdgeDetailRecord? = nil,
+    fineDetail: Bool = false,
+    tier: PreviewQualityTier = .full,
+    // Layer slot (layered effects): each layer in a stack stages
+    // into the SAME frame graph through this one renderer, so its
+    // purpose-slotted filters must not collide with another
+    // layer's (slot discipline, header). 0 = single/legacy.
+    slot: Int = 0,
+    extent: CGRect
+  ) -> Staged? {
+    guard let config = PersonRenderResolved(
+        render, canvasWidth: Double(extent.width)),
+      extent.width > 0, extent.height > 0
+    else { return nil }
+
+    let fg = foreground.cropped(to: extent)
+    let bg = background.cropped(to: extent)
+
+    // Core/soft matte. Despill + light wrap off (see header —
+    // synthesised colour has no old room to decontaminate and
+    // takes no wrap, so Edge detail decontaminate/wrap do not
+    // apply here); contract/soften/snap DO apply, same as the
+    // normal refined composite, so switching modes never moves
+    // the edge.
+    var params = MaskEdgeParams()
+    params.edge = edge
+    params.fineDetail = fineDetail
+    if let edgeDetail {
+      params.contractPx = edgeDetail.contractPx
+      params.softenScale = edgeDetail.softenScale
+      params.snapStrength = edgeDetail.snapStrength
+    }
+    params.wrapStrength = 0
+    params.despillStrength = 0
+    params.inputAlreadyLeveled = false
+    // Preview tier sheds refine passes (export is .full/identity);
+    // despill/wrap are already 0 here, so this only drops the
+    // guided snap + edge-preserve upscale at cheaper tiers.
+    params = tier.applying(to: params)
+    let resolved = MaskEdgeResolved.resolve(
+      edge: edge, contractPx: params.contractPx,
+      softenScale: params.softenScale, fineDetail: fineDetail,
+      canvasWidth: Double(extent.width))
+    guard
+      let alpha = refiner.refinedAlpha(
+        mask: mask, guide: fg, params: params, resolved: resolved,
+        extent: extent)
+    else { return nil }
+
+    switch config.mode {
+    case .silhouette, .stencil, .duotone, .posterize:
+      return stagedRamp(
+        fg: fg, alpha: alpha, bg: bg, config: config, extent: extent)
+    case .halftone, .neon, .rgbSplit, .splatter, .sticker, .echo:
+      guard
+        let premultiplied = premultipliedSubject(
+          fg: fg, alpha: alpha, config: config, slot: slot, extent: extent),
+        let composited = PosterStencilKernels.overPlate?.apply(
+          extent: extent,
+          roiCallback: { _, rect in rect },
+          arguments: [premultiplied, bg, NSNumber(value: config.opacity)]),
+        let foregroundAlpha = PosterStencilKernels.scaleOpacity?.apply(
+          extent: extent,
+          roiCallback: { _, rect in rect },
+          arguments: [premultiplied, NSNumber(value: config.opacity)])
+      else { return nil }
+      return Staged(
+        foreground: foregroundAlpha.cropped(to: extent),
+        composited: composited.cropped(to: extent))
+    }
+  }
+
+  /// Ramp modes: synthesised subject colour (opaque) through the
+  /// matte — the original silhouette/stencil/duotone path, plus
+  /// posterize (exact palette kernel when stops were sent, else
+  /// the three-stop ramp in the subject kernel).
+  private func stagedRamp(
+    fg: CIImage, alpha: CIImage, bg: CIImage,
+    config: PersonRenderResolved, extent: CGRect
+  ) -> Staged? {
+    let subject: CIImage?
+    if config.mode == .posterize, config.palette.count >= 2 {
+      // Pad to the kernel's 8 fixed stop slots with the last
+      // stop (slots past paletteCount are never selected).
+      var stops = config.palette
+      while stops.count < 8 { stops.append(config.palette[config.palette.count - 1]) }
+      subject = PosterStencilKernels.paletteSubject?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: [
+          fg,
+          stops[0], stops[1], stops[2], stops[3],
+          stops[4], stops[5], stops[6], stops[7],
+          NSNumber(value: Float(config.palette.count)),
+          NSNumber(value: config.threshold),
+          NSNumber(value: config.contrast),
+          NSNumber(value: config.levels),
+          NSNumber(value: config.softness),
+          NSNumber(value: config.invert),
+        ])
+    } else {
+      subject = PosterStencilKernels.subject?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: [
+          fg,
+          NSNumber(value: config.mode.rawValue),
+          config.mode == .silhouette ? config.primary : config.shadow,
+          config.highlight,
+          config.mid,
+          NSNumber(value: config.threshold),
+          NSNumber(value: config.contrast),
+          NSNumber(value: config.levels),
+          NSNumber(value: config.softness),
+          NSNumber(value: config.invert),
+        ])
+    }
+    guard let subject else { return nil }
+    let subjectCropped = subject.cropped(to: extent)
+
+    guard
+      let composited = PosterStencilKernels.blend?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: [
+          subjectCropped, alpha, bg, NSNumber(value: config.opacity),
+        ]),
+      let foregroundAlpha = PosterStencilKernels.premultiply?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: [
+          subjectCropped, alpha, NSNumber(value: config.opacity),
+        ])
+    else { return nil }
+
+    return Staged(
+      foreground: foregroundAlpha.cropped(to: extent),
+      composited: composited.cropped(to: extent))
+  }
+
+  /// Expansion modes: ONE premultiplied subject layer (rgb
+  /// already × alpha, alpha in .a) over transparency. The caller
+  /// composites it over the plate / scales opacity. Nil on any
+  /// kernel/filter failure — the whole stage falls back to the
+  /// normal masked composite, never a degraded half-effect.
+  private func premultipliedSubject(
+    fg: CIImage, alpha: CIImage,
+    config: PersonRenderResolved, slot: Int = 0, extent: CGRect
+  ) -> CIImage? {
+    switch config.mode {
+    case .halftone:
+      // Dot grid anchored to the canvas origin; cell size is
+      // pre-scaled, so the fractional pattern is identical at
+      // preview and export resolutions. ROI expands by one cell
+      // diagonal for the cell-centre luminance sample.
+      let pad = CGFloat(config.halftoneCellPx) * 1.5
+      return PosterStencilKernels.halftone?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect.insetBy(dx: -pad, dy: -pad) },
+        arguments: [
+          CISampler(image: fg),
+          CISampler(image: alpha),
+          config.primary,
+          config.highlight,
+          NSNumber(value: config.halftoneCellPx),
+          NSNumber(value: config.halftoneCos),
+          NSNumber(value: config.halftoneSin),
+          NSNumber(value: config.threshold),
+          NSNumber(value: config.contrast),
+          NSNumber(value: config.invert),
+          NSNumber(value: config.paperFill),
+          CIVector(x: extent.origin.x, y: extent.origin.y),
+        ])?.cropped(to: extent)
+
+    case .neon:
+      // Filmed (app payloads): ring OUTSIDE the matte (dilated
+      // minus matte, like the sticker outline) around the person
+      // as filmed. Legacy: inside-edge band (matte minus eroded
+      // matte), interior exactly dark (or exactly transparent
+      // when hollow) away from the band. Glow = gaussian of the
+      // band/ring either way; its blur tail reaching inside is
+      // the glow doing its job.
+      let filmed = config.filmedSubject
+      guard
+        let morphed = morphology(
+          purpose: filmed ? "neonDilate|\(slot)" : "neonErode|\(slot)", alpha,
+          radius: config.outlinePx, dilate: filmed, extent: extent),
+        let band = PosterStencilKernels.band?.apply(
+          extent: extent,
+          roiCallback: { _, rect in rect },
+          arguments: filmed ? [morphed, alpha] : [alpha, morphed]
+        )?.cropped(to: extent),
+        let glow = blur(
+          purpose: "neonGlowBlur|\(slot)", band, sigma: config.glowSigmaPx,
+          extent: extent)
+      else { return nil }
+      return PosterStencilKernels.neon?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: [
+          fg, alpha, band, glow, config.primary, config.shadow,
+          NSNumber(value: config.glowStrength),
+          NSNumber(value: config.hollow),
+          NSNumber(value: filmed ? Float(1) : Float(0)),
+        ])?.cropped(to: extent)
+
+    case .rgbSplit:
+      // Channel offsets as translated graph nodes (no filter
+      // instance). Each channel is gated by the matte translated
+      // by the SAME offset, so a channel only shows colour from
+      // pixels the matte calls person — old-room colour outside
+      // the silhouette is multiplied by ~0, never shifted in.
+      let fgR = translated(fg, dx: config.splitDX, dy: config.splitDY, extent: extent)
+      let fgB = translated(fg, dx: -config.splitDX, dy: -config.splitDY, extent: extent)
+      let alphaR = translated(alpha, dx: config.splitDX, dy: config.splitDY, extent: extent)
+      let alphaB = translated(alpha, dx: -config.splitDX, dy: -config.splitDY, extent: extent)
+      return PosterStencilKernels.rgbSplit?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: [fg, alpha, fgR, alphaR, fgB, alphaB])?.cropped(to: extent)
+
+    case .splatter:
+      // Subject colour: the filmed person when filmedSubject
+      // (app payloads — picker promise), else the stencil ramp
+      // (subject kernel, mode 1). Either way the splatter kernel
+      // only reshapes alpha (hash dissolve + droplets) using a
+      // blurred matte as edge-proximity proxy, and subject
+      // colour is read only where the reshaped alpha keeps it —
+      // filmed colour never leaks outside the matte.
+      let subject: CIImage?
+      if config.filmedSubject {
+        subject = fg
+      } else {
+        subject = PosterStencilKernels.subject?.apply(
+          extent: extent,
+          roiCallback: { _, rect in rect },
+          arguments: [
+            fg,
+            NSNumber(value: PersonRenderResolved.Mode.stencil.rawValue),
+            config.shadow,
+            config.highlight,
+            config.mid,
+            NSNumber(value: config.threshold),
+            NSNumber(value: config.contrast),
+            NSNumber(value: config.levels),
+            NSNumber(value: config.softness),
+            NSNumber(value: config.invert),
+          ])?.cropped(to: extent)
+      }
+      guard
+        let subject,
+        let proximity = blur(
+          purpose: "splatterProximityBlur|\(slot)", alpha,
+          sigma: Double(config.splatterCellPx) * 0.55, extent: extent)
+      else { return nil }
+      return PosterStencilKernels.splatter?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: [
+          CISampler(image: subject),
+          CISampler(image: alpha),
+          CISampler(image: proximity),
+          config.primary,
+          NSNumber(value: config.splatterCellPx),
+          NSNumber(value: config.splatterAmount),
+          NSNumber(value: config.seed),
+          CIVector(x: extent.origin.x, y: extent.origin.y),
+        ])?.cropped(to: extent)
+
+    case .sticker:
+      // Ring = matte dilated by the outline width, minus the
+      // matte. Shadow = blurred dilated matte nudged down-screen
+      // (negative y in CoreImage coords), layered under ring and
+      // subject by the kernel so it only darkens the plate.
+      let shadowOffset = max(2, config.outlinePx * 0.9)
+      guard
+        let dilated = morphology(
+          purpose: "stickerDilate|\(slot)", alpha, radius: config.outlinePx,
+          dilate: true, extent: extent),
+        let shadow = blur(
+          purpose: "stickerShadowBlur|\(slot)",
+          translated(dilated, dx: 0, dy: CGFloat(-shadowOffset), extent: extent),
+          sigma: max(2, config.outlinePx * 0.8), extent: extent)
+      else { return nil }
+      return PosterStencilKernels.sticker?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: [
+          fg, alpha, dilated, shadow, config.primary,
+          NSNumber(value: config.shadowStrength),
+        ])?.cropped(to: extent)
+
+    case .echo:
+      // Six fixed clone slots (kernel signature is fixed);
+      // copies past echoCount get zero weight in the kernel.
+      // Clone alpha is the translated matte only — silhouette
+      // colour is constant, so no foreground colour (and no old
+      // room) ever enters a clone.
+      var arguments: [Any] = [fg, alpha]
+      for copy in 1...6 {
+        arguments.append(
+          translated(
+            alpha,
+            dx: config.echoDX * CGFloat(copy),
+            dy: config.echoDY * CGFloat(copy),
+            extent: extent))
+      }
+      arguments.append(config.primary)
+      arguments.append(NSNumber(value: Float(config.echoCount)))
+      arguments.append(NSNumber(value: config.echoDecay))
+      arguments.append(NSNumber(value: config.echoOpacity))
+      return PosterStencilKernels.echo?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: arguments)?.cropped(to: extent)
+
+    case .silhouette, .stencil, .duotone, .posterize:
+      return nil
+    }
+  }
+
+  /// Convenience for callers that only need the finished frame
+  /// (no continuity split). Same nil-fallback contract.
+  func composite(
+    foreground: CIImage,
+    mask: CIImage,
+    background: CIImage,
+    render: PersonRenderRecord?,
+    edge: Double,
+    edgeDetail: CompositeEdgeDetailRecord? = nil,
+    extent: CGRect
+  ) -> CIImage? {
+    staged(
+      foreground: foreground, mask: mask, background: background,
+      render: render, edge: edge, edgeDetail: edgeDetail,
+      extent: extent)?.composited
+  }
+
+  /// Layered effects: blend one layer's premultiplied subject
+  /// over the accumulated frame. Alpha-weighted (subject alpha x
+  /// layer opacity), so the plate outside the matte is untouched
+  /// for every blend mode. Math mirrors blendChannel in
+  /// src/lib/posterStencil.ts (0 normal, 1 screen, 2 multiply,
+  /// 3 overlay). Nil on kernel failure — caller keeps the
+  /// accumulated frame (a dropped layer, never black).
+  func blendLayer(
+    accumulated: CIImage,
+    premultipliedSubject: CIImage,
+    opacity: Double,
+    blendMode: Float,
+    extent: CGRect
+  ) -> CIImage? {
+    PosterStencilKernels.layerBlend?.apply(
+      extent: extent,
+      roiCallback: { _, rect in rect },
+      arguments: [
+        accumulated.cropped(to: extent),
+        premultipliedSubject.cropped(to: extent),
+        NSNumber(value: Float(max(0, min(1, opacity)))),
+        NSNumber(value: blendMode),
+      ])?.cropped(to: extent)
+  }
+
+  /// Plain mix of two opaque frames (effect-intensity keyframe:
+  /// natural composite -> styled stack). Nil on kernel failure.
+  func mixFrames(
+    _ a: CIImage, _ b: CIImage, amount: Double, extent: CGRect
+  ) -> CIImage? {
+    PosterStencilKernels.imageMix?.apply(
+      extent: extent,
+      roiCallback: { _, rect in rect },
+      arguments: [
+        a.cropped(to: extent), b.cropped(to: extent),
+        NSNumber(value: Float(max(0, min(1, amount)))),
+      ])?.cropped(to: extent)
+  }
+
+  // MARK: Purpose-slotted filters (slot discipline, see header)
+
+  private func filter(purpose: String, name: String) -> CIFilter? {
+    if let cached = filters[purpose] { return cached }
+    let created = CIFilter(name: name)
+    if let created { filters[purpose] = created }
+    return created
+  }
+
+  private func apply(
+    purpose: String,
+    name: String,
+    extent: CGRect,
+    configure: (CIFilter) -> Void
+  ) -> CIImage? {
+    guard let filter = filter(purpose: purpose, name: name) else { return nil }
+    configure(filter)
+    return filter.outputImage?.cropped(to: extent)
+  }
+
+  /// Gaussian blur of a grayscale matte/band image. Input is
+  /// clamped to its extent so a subject touching the frame edge
+  /// glows/shadows against itself, not against transparent
+  /// black (same convention as MaskEdgeRefiner).
+  private func blur(
+    purpose: String, _ image: CIImage, sigma: Double, extent: CGRect
+  ) -> CIImage? {
+    guard sigma > 0.05 else { return image }
+    return apply(purpose: purpose, name: "CIGaussianBlur", extent: extent) { filter in
+      filter.setValue(image.clampedToExtent(), forKey: kCIInputImageKey)
+      filter.setValue(NSNumber(value: sigma), forKey: kCIInputRadiusKey)
+    }
+  }
+
+  /// Erode (minimum) or dilate (maximum) the grayscale matte.
+  private func morphology(
+    purpose: String, _ image: CIImage, radius: Double, dilate: Bool,
+    extent: CGRect
+  ) -> CIImage? {
+    guard radius > 0.05 else { return image }
+    return apply(
+      purpose: purpose,
+      name: dilate ? "CIMorphologyMaximum" : "CIMorphologyMinimum",
+      extent: extent
+    ) { filter in
+      filter.setValue(image.clampedToExtent(), forKey: kCIInputImageKey)
+      filter.setValue(NSNumber(value: radius), forKey: kCIInputRadiusKey)
+    }
+  }
+
+  /// Translate a canvas-space image; vacated pixels sample as
+  /// transparent black (rgb 0), which the kernels only ever read
+  /// through a matte gate — never clamped/wrapped old-room colour.
+  private func translated(
+    _ image: CIImage, dx: CGFloat, dy: CGFloat, extent: CGRect
+  ) -> CIImage {
+    image
+      .transformed(by: CGAffineTransform(translationX: dx, y: dy))
+      .cropped(to: extent)
+  }
+}
+
+// MARK: CI kernels (GPU, compiled once)
+//
+// Point operations (CIColorKernel) plus two destCoord CIKernels
+// (halftone grid, splatter hash), Metal-backed, deterministic.
+// Inputs are opaque (a = 1) except the matte (grayscale rgb =
+// alpha, a = 1, the MaskEdgeQuality convention) and the
+// expansion modes' premultiplied subject layer, so rgb is the
+// true colour and each mode has exactly one place where alpha
+// meets colour.
+
+enum PosterStencilKernels {
+  /// Foreground → synthesised subject colour. Mode 0 silhouette
+  /// (constant colorA), 1 stencil (posterized shadow→highlight),
+  /// 2 duotone (S-curve shadow→highlight), 3 posterize
+  /// (posterized shadow→mid→highlight, mid at v = 0.5). Tone
+  /// math mirrors src/lib/posterStencil.ts exactly: Rec.709
+  /// luma, contrast around the threshold pivot, band-edge AA
+  /// over the last `softness` fraction of each band. Modes 0–2
+  /// are byte-identical math to the pre-expansion kernel;
+  /// colorMid is read only by mode 3.
+  static let subject = CIColorKernel(source: """
+    kernel vec4 posterSubject(__sample fg, float mode,
+                              vec3 colorA, vec3 colorB, vec3 colorMid,
+                              float threshold, float contrast,
+                              float levels, float softness,
+                              float invert) {
+      if (mode < 0.5) {
+        return vec4(colorA, 1.0);
+      }
+      float luma = dot(fg.rgb, vec3(0.2126, 0.7152, 0.0722));
+      float t = clamp((luma - threshold) * contrast + 0.5, 0.0, 1.0);
+      float v;
+      if (mode < 1.5 || (mode > 2.5 && mode < 3.5)) {
+        float bands = max(levels, 2.0);
+        // Band centres on i/(bands-1): 2 bands = {0,1} split at
+        // the t=0.5 threshold pivot, boundaries midway.
+        float x = t * (bands - 1.0) + 0.5;
+        float i = min(bands - 1.0, floor(x));
+        float f = x - floor(x);
+        float g = 0.0;
+        if (softness > 0.0 && f > 1.0 - softness) {
+          float u = (f - (1.0 - softness)) / softness;
+          g = u * u * (3.0 - 2.0 * u);
+        }
+        v = clamp((i + g) / (bands - 1.0), 0.0, 1.0);
+      } else {
+        v = clamp(t + 0.5 * (t * t * (3.0 - 2.0 * t) - t), 0.0, 1.0);
+      }
+      if (invert > 0.5) { v = 1.0 - v; }
+      if (mode > 2.5 && mode < 3.5) {
+        // Three-stop palette ramp, mid pinned at v = 0.5.
+        vec3 ramp = mix(mix(colorA, colorMid, clamp(v * 2.0, 0.0, 1.0)),
+                        mix(colorMid, colorB, clamp(v * 2.0 - 1.0, 0.0, 1.0)),
+                        step(0.5, v));
+        return vec4(ramp, 1.0);
+      }
+      return vec4(mix(colorA, colorB, v), 1.0);
+    }
+    """)
+
+  /// Posterize with exact palette stops: band index from the
+  /// same tone/posterize math as the subject kernel (mode 3),
+  /// band colour = nearest palette stop along the darkest →
+  /// lightest ramp (mirrors paletteColorForBand in
+  /// posterStencil.ts: stop = round(band/(levels−1)·(stops−1))),
+  /// softness blends into the next band's stop at the band edge
+  /// (band-edge AA, same g as the subject kernel). Invert flips
+  /// the tone before banding, matching subjectColorHex.
+  /// Stops past paletteCount are padding, never selected.
+  static let paletteSubject = CIColorKernel(source: """
+    kernel vec4 posterPaletteSubject(__sample fg,
+                                     vec3 p0, vec3 p1, vec3 p2,
+                                     vec3 p3, vec3 p4, vec3 p5,
+                                     vec3 p6, vec3 p7,
+                                     float paletteCount,
+                                     float threshold, float contrast,
+                                     float levels, float softness,
+                                     float invert) {
+      float luma = dot(fg.rgb, vec3(0.2126, 0.7152, 0.0722));
+      float t = clamp((luma - threshold) * contrast + 0.5, 0.0, 1.0);
+      if (invert > 0.5) { t = 1.0 - t; }
+      float bands = max(levels, 2.0);
+      float x = t * (bands - 1.0) + 0.5;
+      float i = min(bands - 1.0, floor(x));
+      float f = x - floor(x);
+      float g = 0.0;
+      if (softness > 0.0 && f > 1.0 - softness) {
+        float u = (f - (1.0 - softness)) / softness;
+        g = u * u * (3.0 - 2.0 * u);
+      }
+      float stops = max(paletteCount, 2.0);
+      float idxA = floor(i / (bands - 1.0) * (stops - 1.0) + 0.5);
+      float idxB = floor(min(i + 1.0, bands - 1.0)
+                         / (bands - 1.0) * (stops - 1.0) + 0.5);
+      vec3 cA = p0;
+      cA = mix(cA, p1, step(0.5, idxA));
+      cA = mix(cA, p2, step(1.5, idxA));
+      cA = mix(cA, p3, step(2.5, idxA));
+      cA = mix(cA, p4, step(3.5, idxA));
+      cA = mix(cA, p5, step(4.5, idxA));
+      cA = mix(cA, p6, step(5.5, idxA));
+      cA = mix(cA, p7, step(6.5, idxA));
+      vec3 cB = p0;
+      cB = mix(cB, p1, step(0.5, idxB));
+      cB = mix(cB, p2, step(1.5, idxB));
+      cB = mix(cB, p3, step(2.5, idxB));
+      cB = mix(cB, p4, step(3.5, idxB));
+      cB = mix(cB, p5, step(4.5, idxB));
+      cB = mix(cB, p6, step(5.5, idxB));
+      cB = mix(cB, p7, step(6.5, idxB));
+      return vec4(mix(cA, cB, g), 1.0);
+    }
+    """)
+
+  /// out = subject·(alpha·opacity) + bg·(1 − alpha·opacity),
+  /// opaque. Interior alpha is exactly 1 (solid core), so at
+  /// opacity 1 the background contributes nothing inside the body.
+  static let blend = CIColorKernel(source: """
+    kernel vec4 posterBlend(__sample subject, __sample alpha,
+                            __sample bg, float opacity) {
+      float a = clamp(alpha.r, 0.0, 1.0) * clamp(opacity, 0.0, 1.0);
+      return vec4(subject.rgb * a + bg.rgb * (1.0 - a), 1.0);
+    }
+    """)
+
+  /// Premultiplied styled person over transparency, for
+  /// background-continuity transitions (foreground pair blends
+  /// over a separately-handled plate).
+  static let premultiply = CIColorKernel(source: """
+    kernel vec4 posterPremultiply(__sample subject, __sample alpha,
+                                  float opacity) {
+      float a = clamp(alpha.r, 0.0, 1.0) * clamp(opacity, 0.0, 1.0);
+      return vec4(subject.rgb * a, a);
+    }
+    """)
+
+  /// Premultiplied expansion subject over the plate, opaque:
+  /// out = premult·opacity + bg·(1 − a·opacity). Where the
+  /// mode's alpha is exactly 1 (solid interior) at opacity 1
+  /// the plate contributes nothing.
+  static let overPlate = CIColorKernel(source: """
+    kernel vec4 personOverPlate(__sample premult, __sample bg,
+                                float opacity) {
+      float op = clamp(opacity, 0.0, 1.0);
+      float a = clamp(premult.a, 0.0, 1.0) * op;
+      return vec4(premult.rgb * op + bg.rgb * (1.0 - a), 1.0);
+    }
+    """)
+
+  /// Scale a premultiplied layer's opacity (continuity
+  /// foreground pair).
+  static let scaleOpacity = CIColorKernel(source: """
+    kernel vec4 personScaleOpacity(__sample premult, float opacity) {
+      float op = clamp(opacity, 0.0, 1.0);
+      return vec4(premult.rgb * op, clamp(premult.a, 0.0, 1.0) * op);
+    }
+    """)
+
+  /// Layered-effect blend: accumulated (opaque) + one layer's
+  /// premultiplied subject. Unpremultiply for the blend colour,
+  /// mix by subject alpha x layer opacity — outside the matte
+  /// (alpha 0) the accumulated frame passes through exactly.
+  static let layerBlend = CIColorKernel(source: """
+    kernel vec4 personLayerBlend(__sample base, __sample premult,
+                                 float opacity, float mode) {
+      float a = clamp(premult.a, 0.0, 1.0);
+      float w = a * clamp(opacity, 0.0, 1.0);
+      vec3 top = a > 0.001 ? clamp(premult.rgb / a, 0.0, 1.0) : vec3(0.0);
+      vec3 b = clamp(base.rgb, 0.0, 1.0);
+      vec3 blended = top;
+      if (mode > 2.5) {
+        blended = mix(2.0 * b * top, 1.0 - 2.0 * (1.0 - b) * (1.0 - top),
+                      step(0.5, b));
+      } else if (mode > 1.5) {
+        blended = b * top;
+      } else if (mode > 0.5) {
+        blended = 1.0 - (1.0 - b) * (1.0 - top);
+      }
+      return vec4(mix(b, blended, w), 1.0);
+    }
+    """)
+
+  /// Opaque frame mix (effect intensity).
+  static let imageMix = CIColorKernel(source: """
+    kernel vec4 personImageMix(__sample a, __sample b, float amount) {
+      float t = clamp(amount, 0.0, 1.0);
+      return vec4(mix(a.rgb, b.rgb, t), 1.0);
+    }
+    """)
+
+  /// Matte edge band as grayscale: alpha minus eroded alpha.
+  /// Interior (both 1) and far outside (both 0) are exactly 0.
+  static let band = CIColorKernel(source: """
+    kernel vec4 personBand(__sample alpha, __sample eroded) {
+      float b = clamp(alpha.r - eroded.r, 0.0, 1.0);
+      return vec4(b, b, b, 1.0);
+    }
+    """)
+
+  /// Neon: interior (filmed person when `filmed`, else dark or
+  /// hollow), glow layered over it, sharpened ring/band layered
+  /// over both. Output is premultiplied. Deep interior away
+  /// from the glow tail is exactly the filmed colour (or
+  /// interior colour) at alpha 1, or exactly transparent when
+  /// hollow. Filmed colour is multiplied by the centred matte,
+  /// so no old-room colour enters outside the silhouette.
+  static let neon = CIColorKernel(source: """
+    kernel vec4 personNeon(__sample fg, __sample alpha,
+                           __sample band, __sample glow,
+                           vec3 neonColor, vec3 interiorColor,
+                           float glowStrength, float hollow,
+                           float filmed) {
+      float a = clamp(alpha.r, 0.0, 1.0);
+      float b = smoothstep(0.04, 0.55, clamp(band.r, 0.0, 1.0));
+      float g = clamp(glow.r, 0.0, 1.0) * clamp(glowStrength, 0.0, 1.0);
+      float interiorA = a * mix(1.0 - hollow, 1.0, filmed);
+      vec3 premult = mix(interiorColor, fg.rgb, filmed) * interiorA;
+      float outA = interiorA;
+      premult = neonColor * g + premult * (1.0 - g);
+      outA = g + outA * (1.0 - g);
+      premult = neonColor * b + premult * (1.0 - b);
+      outA = b + outA * (1.0 - b);
+      return vec4(premult, clamp(outA, 0.0, 1.0));
+    }
+    """)
+
+  /// RGB split: red from the +offset sample gated by the
+  /// +offset matte, green centred, blue from −offset gated by
+  /// the −offset matte. Interior (all mattes 1) is the filmed
+  /// colour exactly; fringe channels exist only where the
+  /// shifted matte says person, so no old-room colour is ever
+  /// shifted into frame. Output premultiplied, alpha = max of
+  /// the three mattes.
+  static let rgbSplit = CIColorKernel(source: """
+    kernel vec4 personRgbSplit(__sample fg, __sample alpha,
+                               __sample fgR, __sample alphaR,
+                               __sample fgB, __sample alphaB) {
+      float a = clamp(alpha.r, 0.0, 1.0);
+      float aR = clamp(alphaR.r, 0.0, 1.0);
+      float aB = clamp(alphaB.r, 0.0, 1.0);
+      vec3 premult = vec3(fgR.r * aR, fg.g * a, fgB.b * aB);
+      return vec4(premult, max(a, max(aR, aB)));
+    }
+    """)
+
+  /// Sticker: drop shadow under a dilated-matte outline ring
+  /// under the filmed subject. Interior (alpha 1) is the filmed
+  /// colour exactly; the ring is solid outline colour; the
+  /// shadow only darkens plate pixels outside both. Output
+  /// premultiplied (shadow is black at partial alpha, which
+  /// darkens whatever plate it composites over).
+  static let sticker = CIColorKernel(source: """
+    kernel vec4 personSticker(__sample fg, __sample alpha,
+                              __sample dilated, __sample shadow,
+                              vec3 outlineColor,
+                              float shadowStrength) {
+      float a = clamp(alpha.r, 0.0, 1.0);
+      float ring = smoothstep(0.08, 0.65,
+                              clamp(dilated.r - a, 0.0, 1.0));
+      float sh = clamp(shadow.r, 0.0, 1.0)
+        * clamp(shadowStrength, 0.0, 1.0);
+      vec3 premult = vec3(0.0, 0.0, 0.0);
+      float outA = sh;
+      premult = outlineColor * ring + premult * (1.0 - ring);
+      outA = ring + outA * (1.0 - ring);
+      premult = fg.rgb * a + premult * (1.0 - a);
+      outA = a + outA * (1.0 - a);
+      return vec4(premult, clamp(outA, 0.0, 1.0));
+    }
+    """)
+
+  /// Echo: silhouette clones (translated mattes e1…e6, constant
+  /// clone colour) layered farthest-first behind the filmed
+  /// subject; copies past `count` weigh zero. Clone opacity:
+  /// exact `opacity` (nearest) fading ×`decay` per step when
+  /// opacity >= 0 (app payloads), else the legacy
+  /// 0.9 × decay^copy. Subject interior (alpha 1) is the filmed
+  /// colour exactly and fully covers clones behind it. Output
+  /// premultiplied.
+  static let echo = CIColorKernel(source: """
+    kernel vec4 personEcho(__sample fg, __sample alpha,
+                           __sample e1, __sample e2, __sample e3,
+                           __sample e4, __sample e5, __sample e6,
+                           vec3 cloneColor, float count,
+                           float decay, float opacity) {
+      vec3 premult = vec3(0.0, 0.0, 0.0);
+      float outA = 0.0;
+      float ca;
+      float base = mix(0.9 * decay, opacity, step(0.0, opacity));
+      ca = clamp(e6.r, 0.0, 1.0) * step(6.0, count)
+        * base * pow(decay, 5.0);
+      premult = cloneColor * ca + premult * (1.0 - ca);
+      outA = ca + outA * (1.0 - ca);
+      ca = clamp(e5.r, 0.0, 1.0) * step(5.0, count)
+        * base * pow(decay, 4.0);
+      premult = cloneColor * ca + premult * (1.0 - ca);
+      outA = ca + outA * (1.0 - ca);
+      ca = clamp(e4.r, 0.0, 1.0) * step(4.0, count)
+        * base * pow(decay, 3.0);
+      premult = cloneColor * ca + premult * (1.0 - ca);
+      outA = ca + outA * (1.0 - ca);
+      ca = clamp(e3.r, 0.0, 1.0) * step(3.0, count)
+        * base * pow(decay, 2.0);
+      premult = cloneColor * ca + premult * (1.0 - ca);
+      outA = ca + outA * (1.0 - ca);
+      ca = clamp(e2.r, 0.0, 1.0) * step(2.0, count)
+        * base * pow(decay, 1.0);
+      premult = cloneColor * ca + premult * (1.0 - ca);
+      outA = ca + outA * (1.0 - ca);
+      ca = clamp(e1.r, 0.0, 1.0) * step(1.0, count)
+        * base * pow(decay, 0.0);
+      premult = cloneColor * ca + premult * (1.0 - ca);
+      outA = ca + outA * (1.0 - ca);
+      float a = clamp(alpha.r, 0.0, 1.0);
+      premult = fg.rgb * a + premult * (1.0 - a);
+      outA = a + outA * (1.0 - a);
+      return vec4(premult, clamp(outA, 0.0, 1.0));
+    }
+    """)
+
+  /// Halftone: rotated dot grid anchored to the canvas origin.
+  /// Dot radius comes from the toned luminance at the CELL
+  /// CENTRE (classic screen: one dot size per cell), coverage
+  /// is gated by the matte at the destination pixel so the
+  /// silhouette edge stays exact. Ink coverage = 1 − toned
+  /// luminance (dark areas grow dots); `invert` flips it.
+  /// Gaps are transparent (plate shows) unless paperFill fills
+  /// them with paper colour inside the matte. Output
+  /// premultiplied. A cell straddling the silhouette edge reads
+  /// centre luminance that may include old-room pixels — that
+  /// can only resize that cell's dot, and the dot is
+  /// matte-gated, so no old-room colour reaches the output.
+  static let halftone = CIKernel(source: """
+    kernel vec4 personHalftone(sampler fg, sampler alpha,
+                               vec3 inkColor, vec3 paperColor,
+                               float cellPx, float cosA, float sinA,
+                               float threshold, float contrast,
+                               float invert, float paperFill,
+                               vec2 origin) {
+      vec2 dc = destCoord() - origin;
+      vec2 q = vec2(dc.x * cosA - dc.y * sinA,
+                    dc.x * sinA + dc.y * cosA) / cellPx;
+      vec2 cell = floor(q);
+      vec2 centerQ = (cell + vec2(0.5, 0.5)) * cellPx;
+      vec2 center = vec2(centerQ.x * cosA + centerQ.y * sinA,
+                         -centerQ.x * sinA + centerQ.y * cosA);
+      vec4 centerFg = sample(fg, samplerTransform(fg, origin + center));
+      float luma = dot(centerFg.rgb, vec3(0.2126, 0.7152, 0.0722));
+      float t = clamp((luma - threshold) * contrast + 0.5, 0.0, 1.0);
+      float inkAmt = mix(1.0 - t, t, invert);
+      float radius = 0.56 * sqrt(clamp(inkAmt, 0.0, 1.0));
+      float d = length(q - (cell + vec2(0.5, 0.5)));
+      float aa = 1.2 / cellPx;
+      float dotCov = (1.0 - smoothstep(radius - aa, radius + aa, d))
+        * smoothstep(0.002, 0.03, inkAmt);
+      float a = clamp(sample(alpha, samplerCoord(alpha)).r, 0.0, 1.0);
+      float cov = dotCov * a;
+      vec3 premult = inkColor * cov
+        + paperColor * (a - cov) * paperFill;
+      float outA = cov + (a - cov) * paperFill;
+      return vec4(premult, clamp(outA, 0.0, 1.0));
+    }
+    """)
+
+  /// Splatter: stencil-ramp subject (precomputed by the subject
+  /// kernel) with its matte edge dissolved by deterministic
+  /// two-scale hash noise, plus ink droplet discs thrown just
+  /// outside the edge. `prox` is the blurred matte: ~0.5 at the
+  /// boundary, 1 deep inside, 0 far outside. The dissolve weight
+  /// peaks at the boundary and is exactly 0 deep inside, so the
+  /// interior keeps alpha exactly 1 and the ramp colour exact;
+  /// droplets live only where prox says "near the subject" and
+  /// fade out with distance. Hash inputs are cell coordinates
+  /// and the `seed` param only — no time, no unseeded random;
+  /// same seed + frame = same pattern in preview and export.
+  /// Output premultiplied.
+  static let splatter = CIKernel(source: """
+    kernel vec4 personSplatter(sampler subject, sampler alpha,
+                               sampler prox, vec3 inkColor,
+                               float cellPx, float amount,
+                               float seed, vec2 origin) {
+      vec2 dc = destCoord() - origin;
+      float a = clamp(sample(alpha, samplerCoord(alpha)).r, 0.0, 1.0);
+      float p = clamp(sample(prox, samplerCoord(prox)).r, 0.0, 1.0);
+      vec3 subj = sample(subject, samplerCoord(subject)).rgb;
+      // Coarse hash cell (Hoskins-style fract hash, inlined —
+      // CIKL helper functions are avoided on purpose).
+      vec2 cell = floor(dc / cellPx);
+      float seedOff = seed * 0.1731;
+      vec3 p3 = fract(vec3(cell.x, cell.y, cell.x) * 0.1031
+                      + vec3(seedOff, seedOff, seedOff));
+      float pd = dot(p3, vec3(p3.y, p3.z, p3.x) + vec3(33.33, 33.33, 33.33));
+      p3 = p3 + vec3(pd, pd, pd);
+      float h1 = fract((p3.x + p3.y) * p3.z);
+      // Fine hash cell, offset so the scales decorrelate.
+      vec2 cell2 = floor(dc / (cellPx * 0.37) + vec2(19.19, 19.19));
+      float seedOff2 = (seed + 7.7) * 0.1731;
+      vec3 q3 = fract(vec3(cell2.x, cell2.y, cell2.x) * 0.1031
+                      + vec3(seedOff2, seedOff2, seedOff2));
+      float qd = dot(q3, vec3(q3.y, q3.z, q3.x) + vec3(33.33, 33.33, 33.33));
+      q3 = q3 + vec3(qd, qd, qd);
+      float h2 = fract((q3.x + q3.y) * q3.z);
+      float n = h1 * 0.65 + h2 * 0.35;
+      float edgeW = clamp(1.0 - abs(p - 0.5) * 2.2, 0.0, 1.0);
+      float cut = clamp(amount, 0.0, 1.0) * edgeW * 0.85;
+      float keep = smoothstep(cut - 0.10, cut + 0.10,
+                              n + (1.0 - edgeW));
+      float subjA = a * keep;
+      // Droplet disc per coarse cell, centre jittered by hash,
+      // gated by hash and by proximity to the subject.
+      vec2 cellCenter = (cell + vec2(0.5, 0.5)) * cellPx;
+      vec2 jitter = vec2(h2 - 0.5, h1 - 0.5) * cellPx * 0.7;
+      float dd = length(dc - (cellCenter + jitter)) / (cellPx * 0.5);
+      float disc = 1.0 - smoothstep(0.55, 0.95, dd);
+      float gate = smoothstep(0.58, 0.72, h1)
+        * smoothstep(0.015, 0.10, p)
+        * (1.0 - smoothstep(0.35, 0.55, p));
+      float dropA = disc * gate * clamp(amount, 0.0, 1.0)
+        * (1.0 - subjA);
+      vec3 premult = subj * subjA + inkColor * dropA;
+      return vec4(premult, clamp(subjA + dropA, 0.0, 1.0));
+    }
+    """)
+}

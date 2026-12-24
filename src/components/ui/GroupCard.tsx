@@ -15,6 +15,8 @@ export function GroupCard({ children, style }: { children: ReactNode; style?: St
 const styles = StyleSheet.create({
   card: {
     backgroundColor: colors.card,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.separator,
     borderRadius: radius.lg,
     padding: spacing.lg,
     marginHorizontal: spacing.xl,

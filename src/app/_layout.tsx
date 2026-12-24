@@ -3,6 +3,7 @@ import { StatusBar } from 'expo-status-bar';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import { ErrorBoundary } from '../components/ErrorBoundary';
 import { StudioProvider } from '../store/StudioContext';
 import { colors } from '../theme';
 
@@ -15,6 +16,10 @@ import { colors } from '../theme';
  */
 export default function RootLayout() {
   return (
+    // Outermost: a throw in the store, navigator, or any screen lands
+    // on the dark-editor fallback + retry, never a blank app
+    // (src/components/ErrorBoundary.tsx).
+    <ErrorBoundary>
     <GestureHandlerRootView style={{ flex: 1, backgroundColor: colors.base }}>
       <SafeAreaProvider>
         <StudioProvider>
@@ -30,10 +35,10 @@ export default function RootLayout() {
             <Stack.Screen name="project/editor" options={{ animation: 'slide_from_bottom' }} />
             <Stack.Screen name="project/export" options={{ animation: 'slide_from_bottom' }} />
             <Stack.Screen name="project/mix-master" options={{ animation: 'slide_from_bottom' }} />
-            <Stack.Screen name="project/extra-styles" options={{ animation: 'slide_from_bottom' }} />
           </Stack>
         </StudioProvider>
       </SafeAreaProvider>
     </GestureHandlerRootView>
+    </ErrorBoundary>
   );
 }

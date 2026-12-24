@@ -1,7 +1,8 @@
-import { Ionicons } from '@expo/vector-icons';
-import { useState } from 'react';
+import Ionicons from '@expo/vector-icons/Ionicons';
+import { useCallback, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
+import { hapticSelection } from '../lib/haptics';
 import { colors, radius, spacing, type as typeScale } from '../theme';
 
 /**
@@ -36,12 +37,13 @@ export function DropdownPicker<T extends string | number>({
   accessibilityLabel,
 }: DropdownPickerProps<T>) {
   const [open, setOpen] = useState(false);
+  const toggleOpen = useCallback(() => setOpen((was) => !was), []);
   const selected = value !== null ? options.find((o) => o.value === value) : undefined;
   return (
     <View>
       <Pressable
-        style={styles.row}
-        onPress={() => setOpen((was) => !was)}
+        style={({ pressed }) => [styles.row, pressed && styles.rowPressed]}
+        onPress={toggleOpen}
         accessibilityRole="button"
         accessibilityLabel={accessibilityLabel}
         accessibilityState={{ expanded: open }}>
@@ -64,13 +66,20 @@ export function DropdownPicker<T extends string | number>({
                 key={String(option.value)}
                 disabled={option.disabled}
                 onPress={() => {
+                  // Map §3.9: no haptic on open, tap on pick. Action
+                  // lists (value null) always count as a pick.
+                  if (!isSelected) hapticSelection();
                   onChange(option.value);
                   setOpen(false);
                 }}
                 accessibilityRole="button"
                 accessibilityLabel={option.description ? `${option.label} — ${option.description}` : option.label}
                 accessibilityState={{ selected: isSelected, disabled: !!option.disabled }}
-                style={[styles.optionRow, option.disabled && styles.optionDisabled]}>
+                style={({ pressed }) => [
+                  styles.optionRow,
+                  pressed && !option.disabled && styles.rowPressed,
+                  option.disabled && styles.optionDisabled,
+                ]}>
                 <View style={styles.text}>
                   <Text style={[styles.optionLabel, isSelected && styles.optionLabelSelected]}>
                     {option.label}
@@ -91,22 +100,32 @@ export function DropdownPicker<T extends string | number>({
   );
 }
 
+// NOTE: not wrapped in memo() — see SegmentedControl: a generic
+// memo cast loses JSX type instantiation under this TS version.
+// Callers pass hoisted options + stable onChange; the shell
+// re-render is a find() + one row (options render only when open).
+
 const styles = StyleSheet.create({
   row: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
     backgroundColor: colors.card,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.separator,
     borderRadius: radius.md,
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
     minHeight: 52,
   },
+  rowPressed: { backgroundColor: colors.elevated },
   text: { flex: 1, gap: 1 },
   value: { ...typeScale.subhead, color: colors.label, fontWeight: '600' },
   description: { ...typeScale.footnote, color: colors.labelSecondary },
   list: {
     backgroundColor: colors.card,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.separator,
     borderRadius: radius.md,
     paddingVertical: spacing.xs,
     marginTop: spacing.xs,
@@ -115,11 +134,13 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.separator,
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
     minHeight: 48,
   },
   optionDisabled: { opacity: 0.4 },
-  optionLabel: { ...typeScale.subhead, color: colors.label, fontWeight: '600' },
-  optionLabelSelected: { color: colors.accent },
+  optionLabel: { ...typeScale.subhead, color: colors.labelSecondary, fontWeight: '600' },
+  optionLabelSelected: { color: colors.label },
 });

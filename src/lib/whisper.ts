@@ -27,6 +27,14 @@ import {
   modelState as nativeModelState,
   transcribe as nativeTranscribe,
 } from '../../modules/mvmt-whisper/src/index';
+import { withInactivityTimeout, withTimeout } from './asyncGuard';
+
+/** No download progress for this long = hung/stalled, not slow. */
+export const MODEL_DOWNLOAD_INACTIVITY_TIMEOUT_MS = 120_000;
+/** No transcription progress for this long = hung native call. */
+export const TRANSCRIBE_INACTIVITY_TIMEOUT_MS = 180_000;
+/** The native state query is a file check — seconds, not minutes. */
+const MODEL_STATE_TIMEOUT_MS = 10_000;
 
 export interface WhisperWordTiming {
   text: string;
@@ -53,12 +61,6 @@ export class WhisperUnavailableError extends Error {
   }
 }
 
-function assertAvailable(): void {
-  if (!isWhisperAvailable()) {
-    throw new WhisperUnavailableError();
-  }
-}
-
 const clamp01 = (value: number): number => Math.min(1, Math.max(0, value));
 
 // `modelState()` is synchronous (the UI renders from it), while the
@@ -75,56 +77,125 @@ export function modelState(): WhisperModelState {
   return cachedState;
 }
 
-/** Queries the native module and refreshes the cached `modelState()`. */
+/**
+ * Queries the native module and refreshes the cached `modelState()`.
+ * NEVER throws — callers ask for a state value, so failure IS a
+ * state: 'absent' when the module isn't linked, 'error' when the
+ * native query rejects or hangs (previously both threw, and a
+ * rejected query left `cachedState` stale forever).
+ */
 export async function refreshModelState(): Promise<WhisperModelState> {
-  assertAvailable();
-  const state = await nativeModelState();
-  cachedState = state === 'failed' ? 'error' : state;
+  if (!isWhisperAvailable()) {
+    cachedState = 'absent';
+    return cachedState;
+  }
+  try {
+    const state = await withTimeout(nativeModelState(), MODEL_STATE_TIMEOUT_MS, 'Model check');
+    cachedState = state === 'failed' ? 'error' : state;
+  } catch {
+    cachedState = 'error';
+  }
   return cachedState;
 }
 
-export async function ensureModel(onProgress?: (fraction: number) => void): Promise<void> {
-  assertAvailable();
-  const subscription = onProgress
-    ? addModelDownloadProgressListener(({ progress }) => {
+// In-flight dedupe: concurrent ensureModel/transcribe calls share
+// one native operation instead of racing two downloads / two
+// transcriptions of the same file. Entries clear on settle, so a
+// failure never blocks a retry.
+let ensureInFlight: Promise<void> | null = null;
+let ensureTouch: (() => void) | null = null;
+const transcribeInFlight = new Map<string, Promise<WhisperSegment[]>>();
+let transcribeTouch: (() => void) | null = null;
+/** Different files transcribe one at a time — the native engine is
+ * a single model instance; parallel calls would contend, not speed. */
+let transcribeChain: Promise<unknown> = Promise.resolve();
+
+export function ensureModel(onProgress?: (fraction: number) => void): Promise<void> {
+  if (!isWhisperAvailable()) return Promise.reject(new WhisperUnavailableError());
+  // Always subscribed (even without a UI callback): progress events
+  // are what keep the inactivity timeout from killing a legitimately
+  // slow download.
+  const subscription = addModelDownloadProgressListener(({ progress }) => {
+    cachedState = 'downloading';
+    ensureTouch?.();
+    onProgress?.(clamp01(progress));
+  });
+  if (!ensureInFlight) {
+    const run = (async () => {
+      // Prime the cache with the real state first, so `modelState()`
+      // reads 'downloading' (not a stale 'absent') during a long fetch.
+      const before = await refreshModelState();
+      if (before !== 'ready') {
         cachedState = 'downloading';
-        onProgress(clamp01(progress));
-      })
-    : null;
-  try {
-    // Prime the cache with the real state first, so `modelState()`
-    // reads 'downloading' (not a stale 'absent') during a long fetch.
-    const before = await refreshModelState();
-    if (before !== 'ready') {
-      cachedState = 'downloading';
-    }
-    await nativeEnsureModel();
-    cachedState = 'ready';
-  } catch (error) {
-    cachedState = 'error';
-    throw error;
-  } finally {
-    subscription?.remove();
+      }
+      // Inactivity timeout: progress events reset the clock, so a
+      // slow-but-moving 488MB download is never killed — only a
+      // hung/stalled one, which previously spun the UI forever.
+      const guarded = withInactivityTimeout(
+        nativeEnsureModel(),
+        MODEL_DOWNLOAD_INACTIVITY_TIMEOUT_MS,
+        'Model download',
+      );
+      ensureTouch = guarded.touch;
+      // Even with no progress listener attached, the download
+      // starting counts as activity at t=0 (the timer arms on
+      // creation); a caller WITH a listener keeps it alive.
+      await guarded.promise;
+      cachedState = 'ready';
+    })().catch((error) => {
+      cachedState = 'error';
+      throw error;
+    });
+    ensureInFlight = run;
+    const clear = () => {
+      if (ensureInFlight === run) {
+        ensureInFlight = null;
+        ensureTouch = null;
+      }
+    };
+    run.then(clear, clear);
   }
+  return ensureInFlight.finally(() => subscription.remove());
 }
 
-export async function transcribe(
+export function transcribe(
   audioUri: string,
   onProgress?: (fraction: number) => void,
 ): Promise<WhisperSegment[]> {
-  assertAvailable();
+  if (!isWhisperAvailable()) return Promise.reject(new WhisperUnavailableError());
   if (!audioUri) {
-    throw new Error('transcribe requires an audio file URI.');
+    return Promise.reject(new Error('transcribe requires an audio file URI.'));
   }
-  const subscription = onProgress
-    ? addTranscribeProgressListener(({ progress }) => {
-        onProgress(clamp01(progress));
-      })
-    : null;
-  try {
-    const result = await nativeTranscribe(audioUri);
-    return result.segments;
-  } finally {
-    subscription?.remove();
+  const subscription = addTranscribeProgressListener(({ progress }) => {
+    transcribeTouch?.();
+    onProgress?.(clamp01(progress));
+  });
+  let run = transcribeInFlight.get(audioUri);
+  if (!run) {
+    run = transcribeChain.then(async () => {
+      const guarded = withInactivityTimeout(
+        nativeTranscribe(audioUri),
+        TRANSCRIBE_INACTIVITY_TIMEOUT_MS,
+        'Transcription',
+      );
+      transcribeTouch = guarded.touch;
+      try {
+        const result = await guarded.promise;
+        if (!result || !Array.isArray(result.segments)) {
+          throw new Error('Transcription returned no segments.');
+        }
+        return result.segments;
+      } finally {
+        transcribeTouch = null;
+      }
+    });
+    transcribeInFlight.set(audioUri, run);
+    const clear = () => {
+      if (transcribeInFlight.get(audioUri) === run) transcribeInFlight.delete(audioUri);
+    };
+    run.then(clear, clear);
+    // The chain never rejects, whatever one transcription does.
+    transcribeChain = run.catch(() => {});
   }
+  return run.finally(() => subscription.remove());
 }

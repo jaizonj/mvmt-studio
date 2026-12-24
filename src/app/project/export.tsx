@@ -1,14 +1,25 @@
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
+import { File } from 'expo-file-system';
 import { router } from 'expo-router';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
+import Animated, {
+  Easing,
+  useAnimatedProps,
+  useReducedMotion,
+  useSharedValue,
+  withDelay,
+  withTiming,
+} from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import Svg, { Circle, Path } from 'react-native-svg';
 
 import { LyricsOverlay } from '../../components/LyricsOverlay';
 import { NativePreview } from '../../components/NativePreview';
 import { useLyricFonts } from '../../components/useLyricFonts';
-import { WatermarkOverlay } from '../../components/WatermarkOverlay';
+import { AspectPanel } from '../../components/AspectPanel';
 import { SegmentedControl } from '../../components/SegmentedControl';
+import { WatermarkOverlay } from '../../components/WatermarkOverlay';
 import {
   addExportProgressListener,
   cancelExport,
@@ -21,27 +32,61 @@ import {
 } from '../../lib/compositor';
 import {
   edlDurationSeconds,
-  edlToCompositeRequest,
   edlWithTakeCanvas,
+  maskRequiredTakeIds,
+  tryEdlToCompositeRequest,
   secondsToFrames,
   validateEdl,
   type AssetMeasure,
   type Edl,
 } from '../../lib/edl';
 import {
-  estimateExportBytes,
+  estimateTargetSizeBytes,
   formatFileSize,
   TIER_DEFAULT_VIDEO_BITRATE_BPS,
 } from '../../lib/exportSize';
+import {
+  estimateExportTier,
+  EXPORT_TIERS,
+  EXPORT_TIER_ORDER,
+  tierVideoBitrateBps,
+  withTierMaskRecipe,
+  type ExportTierId,
+} from '../../lib/exportTiers';
 import { useEqSongUri } from '../../lib/autoEq';
-import { useExtraStyleScene } from '../../lib/extra-styles/useExtraStyleScene';
+import {
+  backgroundRequestForTake,
+  prepareBundledBackgroundAssets,
+  requestNeedsBundledBackgroundArtwork,
+  requestTransparentFallback,
+  resolveBundledBackgroundArtworkForRequest,
+  useBundledBackgroundAssetsVersion,
+  withBeatPulseTiming,
+  withPerTakeLooks,
+} from '../../lib/backgrounds';
+import {
+  cancelPersonMasks,
+  ensurePersonMasks,
+  getPersonMaskState,
+  pinPersonMasksForExport,
+  unpinPersonMasksForExport,
+} from '../../lib/personMasks';
+import { exportCanvasForAspect, previewSizeForAspect } from '../../lib/framing';
+import {
+  THERMAL_WATCHDOG_IDLE,
+  thermalWatchdogStep,
+  userPlateRefs,
+} from '../../lib/isolationDiagnostics';
 import { useMixMasterSongUri } from '../../lib/mixMaster';
 import { resolveLookParams } from '../../lib/looks';
 import { buildCompositeLyrics } from '../../lib/lyrics';
-import { saveToPhotoLibrary, shareFile } from '../../lib/media';
+import { announce } from '../../lib/announce';
+import { hapticError, hapticImpact, hapticSelection, hapticSuccess } from '../../lib/haptics';
+import { deleteExportFile, saveToPhotoLibrary, shareFile } from '../../lib/media';
 import { validateAgainstAssets } from '../../lib/shuffleEdl';
 import { resolveWatermarkUri } from '../../lib/watermark';
 import { useStudio } from '../../store/StudioContext';
+import { TickStore, useTickValue } from '../../lib/tickStore';
 import type { ExportQualityPref } from '../../types';
 import { colors, formatTime, radius, spacing, type as typeScale } from '../../theme';
 
@@ -67,30 +112,225 @@ import { colors, formatTime, radius, spacing, type as typeScale } from '../../th
 
 type RenderPhase = 'idle' | 'rendering' | 'done' | 'cancelled' | 'error';
 
+/** Chip row (dark-v2): teal selected chip, dark unselected chips. */
+function ChipRow<T extends string | number>({
+  options, value, onChange, accessibilityLabel,
+}: {
+  options: readonly { value: T; label: string }[];
+  value: T;
+  onChange: (value: T) => void;
+  accessibilityLabel: string;
+}) {
+  return (
+    <View style={styles.chipRow} accessibilityLabel={accessibilityLabel}>
+      {options.map((option) => {
+        const selected = option.value === value;
+        return (
+          <Pressable
+            key={String(option.value)}
+            accessibilityRole="button"
+            accessibilityLabel={option.label}
+            accessibilityState={{ selected }}
+            onPress={() => { if (option.value !== value) hapticSelection(); onChange(option.value); }}
+            style={[styles.chip, selected && styles.chipSelected]}>
+            <Text style={[styles.chipText, selected && styles.chipTextSelected]}>{option.label}</Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+const AnimatedCircle = Animated.createAnimatedComponent(Circle);
+const AnimatedPath = Animated.createAnimatedComponent(Path);
+
+/**
+ * Motion-3 export progress ring: the same real, monotonic engine
+ * progress the old linear bar showed, drawn as a ring with the
+ * percent in the middle. Between whole-percent updates the ring
+ * eases to the new value (350ms) instead of stepping; Reduce Motion
+ * sets it directly. Progress semantics are unchanged.
+ */
+function ExportProgressRing({ progress }: { progress: number }) {
+  const reducedMotion = useReducedMotion();
+  const animated = useSharedValue(0);
+  const SIZE = 52;
+  const STROKE = 5;
+  const R = (SIZE - STROKE) / 2;
+  const CIRCUMFERENCE = 2 * Math.PI * R;
+
+  useEffect(() => {
+    animated.value = reducedMotion
+      ? progress
+      : withTiming(progress, { duration: 350, easing: Easing.out(Easing.cubic) });
+  }, [progress, reducedMotion, animated]);
+
+  const ringProps = useAnimatedProps(() => ({
+    strokeDashoffset: CIRCUMFERENCE * (1 - Math.min(1, Math.max(0, animated.value))),
+  }));
+
+  return (
+    <View
+      style={styles.progressRingWrap}
+      accessibilityRole="progressbar"
+      accessibilityValue={{
+        min: 0,
+        max: 100,
+        now: Math.round(progress * 100),
+        text: `${Math.round(progress * 100)} percent`,
+      }}>
+      <Svg width={SIZE} height={SIZE}>
+        <Circle
+          cx={SIZE / 2}
+          cy={SIZE / 2}
+          r={R}
+          stroke={colors.elevated}
+          strokeWidth={STROKE}
+          fill="none"
+        />
+        <AnimatedCircle
+          cx={SIZE / 2}
+          cy={SIZE / 2}
+          r={R}
+          stroke={colors.accent}
+          strokeWidth={STROKE}
+          strokeLinecap="round"
+          fill="none"
+          strokeDasharray={CIRCUMFERENCE}
+          animatedProps={ringProps}
+          transform={`rotate(-90 ${SIZE / 2} ${SIZE / 2})`}
+        />
+      </Svg>
+      <Text style={styles.progressRingPercent}>{Math.round(progress * 100)}%</Text>
+    </View>
+  );
+}
+
+/**
+ * Motion-3 success check: the completion tick draws itself — circle
+ * first, then the check stroke — once, on mount. Reduce Motion
+ * shows it fully drawn. Decorative: the "Your video is ready"
+ * title and the announce() call carry the meaning.
+ */
+function SuccessCheck() {
+  const reducedMotion = useReducedMotion();
+  const circleProgress = useSharedValue(0);
+  const checkProgress = useSharedValue(0);
+  const CIRCLE_LENGTH = 2 * Math.PI * 19;
+  const CHECK_LENGTH = 22.3;
+
+  useEffect(() => {
+    if (reducedMotion) {
+      circleProgress.value = 1;
+      checkProgress.value = 1;
+      return;
+    }
+    circleProgress.value = withTiming(1, { duration: 480, easing: Easing.out(Easing.cubic) });
+    checkProgress.value = withDelay(
+      320,
+      withTiming(1, { duration: 320, easing: Easing.out(Easing.cubic) }),
+    );
+  }, [reducedMotion, circleProgress, checkProgress]);
+
+  const circleProps = useAnimatedProps(() => ({
+    strokeDashoffset: CIRCLE_LENGTH * (1 - circleProgress.value),
+  }));
+  const checkProps = useAnimatedProps(() => ({
+    strokeDashoffset: CHECK_LENGTH * (1 - checkProgress.value),
+  }));
+
+  return (
+    <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+      <Svg width={44} height={44} viewBox="0 0 44 44">
+        <AnimatedCircle
+          cx={22}
+          cy={22}
+          r={19}
+          stroke={colors.success}
+          strokeWidth={3}
+          strokeLinecap="round"
+          fill="none"
+          strokeDasharray={CIRCLE_LENGTH}
+          animatedProps={circleProps}
+          transform="rotate(-90 22 22)"
+        />
+        <AnimatedPath
+          d="M14.5 22.5 L19.5 27.5 L30 16.5"
+          stroke={colors.success}
+          strokeWidth={3.5}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          fill="none"
+          strokeDasharray={CHECK_LENGTH}
+          animatedProps={checkProps}
+        />
+      </Svg>
+    </View>
+  );
+}
+
 let exportIdCounter = 0;
 
-/** Quality → output size. 'high' keeps the project's own canvas. */
-const QUALITY_CANVAS: Record<ExportQualityPref, { width: number; height: number } | null> = {
-  high: null,
-  // TikTok's canvas is always 1080×1920, whatever the takes were
-  // shot at — its uploader downscales anything larger anyway.
-  tiktok: { width: 1080, height: 1920 },
-  balanced: { width: 720, height: 1280 },
-  small: { width: 540, height: 960 },
-};
-
-const QUALITY_CAPTIONS: Record<ExportQualityPref, string> = {
-  high: 'Best quality · 60fps, bigger file.',
-  tiktok: 'For TikTok · 1080 × 1920 · 60fps · H.264 — the shape its uploader handles best.',
-  balanced: 'A good size for sharing · 30fps.',
-  small: 'Smaller file, softer picture · 30fps.',
-};
 
 interface ValidatedCut {
   sig: string;
   edl: Edl;
   /** How many cuts validation had to trim or drop (count only — the raw reasons stay internal). */
   issues: number;
+}
+
+
+/**
+ * Playhead/progress leaves (perf audit 2026-12-24, P0): preview
+ * position ticks at 4Hz and render progress at whole-percent
+ * steps; as screen state both re-rendered the whole export screen
+ * (stage, options, completion card). They now live in TickStores
+ * and only these leaves subscribe. Display only.
+ */
+function LiveLyricsOverlay({
+  positionStore,
+  lyrics,
+  width,
+  height,
+}: {
+  positionStore: TickStore<number>;
+  lyrics: React.ComponentProps<typeof LyricsOverlay>['lyrics'];
+  width: number;
+  height?: number;
+}) {
+  const positionSeconds = useTickValue(positionStore);
+  return (
+    <LyricsOverlay lyrics={lyrics} positionSeconds={positionSeconds} width={width} height={height} />
+  );
+}
+
+function StageTransportProgress({
+  positionStore,
+  totalSeconds,
+}: {
+  positionStore: TickStore<number>;
+  totalSeconds: number;
+}) {
+  const position = useTickValue(positionStore);
+  return (
+    <>
+      <Text style={styles.stageTime}>{formatTime(position)}</Text>
+      <View style={styles.transportTrack}>
+        <View
+          style={[
+            styles.transportFill,
+            { width: `${totalSeconds > 0 ? Math.min(100, Math.max(0, (position / totalSeconds) * 100)) : 0}%` },
+          ]}
+        />
+      </View>
+      <Text style={styles.stageTime}>{formatTime(totalSeconds)}</Text>
+    </>
+  );
+}
+
+function LiveExportProgressRing({ progressStore }: { progressStore: TickStore<number> }) {
+  const progress = useTickValue(progressStore);
+  return <ExportProgressRing progress={progress} />;
 }
 
 export default function ExportScreen() {
@@ -111,6 +351,7 @@ export default function ExportScreen() {
     mixMasterEnabled,
     mixMasterStages,
     watermarkEnabled,
+    setWatermarkEnabled,
   } = studio;
 
   // The controlled tiers (everything except High) render at a KNOWN
@@ -120,6 +361,14 @@ export default function ExportScreen() {
     exportQuality === 'tiktok' || exportQuality === 'balanced' || exportQuality === 'small'
       ? TIER_DEFAULT_VIDEO_BITRATE_BPS[exportQuality]
       : null;
+
+  // HQ export tier (docs/HQ-EXPORT.md): the render-pipeline axis,
+  // orthogonal to Format above. Standard = historical single
+  // pass; HQ = clean stage -> grade/lyrics burn-in pass; Max =
+  // HQ + 1.25x supersampled stage (Lanczos downscale) + hi-res
+  // offline mask. Session-only like exportQuality.
+  const [exportTier, setExportTier] = useState<ExportTierId>('standard');
+  const tierConfig = EXPORT_TIERS[exportTier];
 
   // The project's look, resolved to the one numeric param set the
   // engine applies (null = no grade). Shared with the Editor through
@@ -171,13 +420,16 @@ export default function ExportScreen() {
     void (async () => {
       try {
         const uniqueIds = [...new Set(edl.segments.map((s) => s.takeId))];
-        const measures: AssetMeasure[] = [];
-        for (const takeId of uniqueIds) {
-          const uri = takeUri(takeId);
-          if (!uri) throw new Error(`Take ${takeId} has no file.`);
-          const info = await inspectAsset(uri);
-          measures.push({ takeId, durationFrames: secondsToFrames(info.durationSeconds, edl.fps) });
-        }
+        // Independent native measures — run them together instead
+        // of serialising one bridge round-trip per take.
+        const measures: AssetMeasure[] = await Promise.all(
+          uniqueIds.map(async (takeId) => {
+            const uri = takeUri(takeId);
+            if (!uri) throw new Error(`Take ${takeId} has no file.`);
+            const info = await inspectAsset(uri);
+            return { takeId, durationFrames: secondsToFrames(info.durationSeconds, edl.fps) };
+          }),
+        );
         if (!alive) return;
         const result = validateEdl(edl, measures);
         setNativeCut({ sig: edlSig, edl: result.edl, issues: result.errors.length });
@@ -192,20 +444,6 @@ export default function ExportScreen() {
 
   const cut: ValidatedCut | null =
     nativeCut && nativeCut.sig === edlSig ? nativeCut : fallbackCut;
-
-  // Extra Styles 2.0: the same scene the Editor preview carries
-  // (same hook, same preparation — here over the VALIDATED cut,
-  // so the scene's duration matches the render). The request
-  // below rides the handle; handleRender awaits an in-flight
-  // preparation before rendering, so a tap during preparation
-  // waits for the scene instead of racing it — and a failed
-  // preparation exports without the scene, with the state shown
-  // below, never a stall.
-  const extraStyleScene = useExtraStyleScene({
-    project: activeProject,
-    edl: cut?.edl ?? null,
-    takeUriById: takeUri,
-  });
 
   // Lyrics: the project's song-frame lines mapped to composition
   // seconds against the cut's own region start — the payload rides
@@ -236,12 +474,25 @@ export default function ExportScreen() {
     };
   }, [watermarkEnabled]);
 
+  // Bundled background artwork resolves async to a file URI; the
+  // version bump rebuilds the request so a gradient-fallback build
+  // swaps in the real still/loop before preview/render.
+  const bundledBackgroundAssetsVersion = useBundledBackgroundAssetsVersion();
+  // Pre-resolve bundled catalog artwork on mount so the stage
+  // preview (and the render gate below) start from the real
+  // still/loop, not the gradient fallback (cached/deduped).
+  useEffect(() => {
+    void prepareBundledBackgroundAssets();
+  }, []);
+
   // ---- The ONE request: preview and render consume exactly this.
   const request = useMemo<CompositeRequest | null>(() => {
     if (!cut || cut.edl.segments.length === 0) return null;
     try {
       const effectiveEdl = edlWithTakeCanvas(cut.edl, takes);
-      const base = edlToCompositeRequest(effectiveEdl, takeUri, {
+      // Non-throwing build: a missing take is a null request (the
+      // "can't be exported" state below), never a render throw.
+      const built = tryEdlToCompositeRequest(effectiveEdl, takeUri, {
         watermarkEnabled,
         watermarkImageUri: watermarkEnabled ? watermarkUri : null,
         // Export frame rate follows the quality tier (Jaizon):
@@ -260,11 +511,24 @@ export default function ExportScreen() {
         // rides the same shared request (it is the full song at the
         // same duration, so nothing else about the request changes).
         audioUri: songUri,
+        // Person-masking backgrounds: same per-take payload the
+        // editor preview carries, so export matches preview.
+        framing: studio.framing,
+        takePersonTransform: (takeId) => takes.find((t) => t.id === takeId)?.personTransform,
+        takeBackground: (takeId) =>
+          backgroundRequestForTake(takes.find((t) => t.id === takeId), studio.framing, { takes }),
+        // Keyframe tracks: identical to the editor preview build.
+        keyframes: studio.keyframes,
       });
-      // 'high' (null) renders at the cut's canvas — which follows the
-      // takes, so 4K takes export at 4K; the other tiers are explicit
-      // canvases the user picked (TikTok always 1080×1920).
-      const canvas = QUALITY_CANVAS[exportQuality] ?? effectiveEdl.canvas;
+      if (!built.request) return null;
+      const base = built.request;
+      // High 9:16 renders at the cut's canvas — which follows the
+      // takes, so 4K takes export at 4K. Every other aspect/tier
+      // uses the aspect's exact export canvas, tier-scaled.
+      const canvas =
+        exportQuality === 'high' && studio.framing.aspect === '9:16'
+          ? effectiveEdl.canvas
+          : exportCanvasForAspect(studio.framing.aspect, exportQuality);
       // The canvas override is applied HERE, on the single shared
       // request, so the preview the user approves is framed identically
       // to the file the exporter writes (see header note).
@@ -277,26 +541,51 @@ export default function ExportScreen() {
       // this request stays truthful; nobody should "fix" the preview
       // to match the transcode — the picture is identical, only the
       // file's encoding differs.
+      // Effective bitrate: the tier's transparency rate floors
+      // the Format rate (a tier never lowers a chosen rate); a
+      // target file size overrides both. HQ/Max always carry a
+      // known rate — pass 2 is an explicit encode, never
+      // encoder-chosen. Tier fields are RENDER-ONLY like size
+      // control: the preview composition ignores them.
+      const frameRate = exportQuality === 'high' || exportQuality === 'tiktok' ? 60 : 30;
+      const tierBitrate = tierVideoBitrateBps(exportTier, canvas, frameRate);
+      const effectiveBitrate =
+        controlledBitrate === null && tierBitrate === null
+          ? null
+          : Math.max(controlledBitrate ?? 0, tierBitrate ?? 0);
       const sizeControl =
-        controlledBitrate === null
+        effectiveBitrate === null
           ? {}
           : {
               exportCodec: 'h264' as const,
               ...(exportTargetSizeMB > 0
                 ? { exportTargetSizeMB }
-                : { exportVideoBitrate: controlledBitrate }),
+                : { exportVideoBitrate: effectiveBitrate }),
             };
-      return {
-        ...base,
-        canvasWidth: canvas.width,
-        canvasHeight: canvas.height,
-        lyrics: lyricsPayload,
-        // Extra Styles 2.0: the scene handle rides as a spread
-        // field (edlToCompositeRequest is owned by another
-        // workstream; CompositeRequest already carries it).
-        extraStyleSceneHandle: extraStyleScene.handle ?? null,
-        ...sizeControl,
-      };
+      const tierControl =
+        exportTier === 'standard'
+          ? {}
+          : { exportTier, exportSupersample: tierConfig.supersample };
+      // Beat-pulse phase per clip (assumed grid, cut-anchored) —
+      // stamped on the ONE shared request, exactly as the Editor
+      // stamps its preview, so preview == export. Per-take looks
+      // likewise: a take's own look stamps its clips
+      // (look + lookIsOverride, null = explicitly ungraded) over
+      // the project grade above, identically to the Editor.
+      return withPerTakeLooks(
+        withBeatPulseTiming(
+          {
+            ...base,
+            canvasWidth: canvas.width,
+            canvasHeight: canvas.height,
+            lyrics: lyricsPayload,
+            ...sizeControl,
+            ...tierControl,
+          },
+          { fps: effectiveEdl.fps },
+        ),
+        takes,
+      );
     } catch {
       return null;
     }
@@ -312,8 +601,12 @@ export default function ExportScreen() {
     autoVolume,
     songUri,
     controlledBitrate,
+    exportTier,
+    tierConfig.supersample,
     exportTargetSizeMB,
-    extraStyleScene.handle,
+    studio.framing,
+    studio.keyframes,
+    bundledBackgroundAssetsVersion,
   ]);
 
   const requestKey = useMemo(() => (request ? JSON.stringify(request) : ''), [request]);
@@ -321,19 +614,54 @@ export default function ExportScreen() {
   const cutCount = cut?.edl.segments.length ?? 0;
 
   // Live size estimate for the controlled tiers, from the same math
-  // the engine applies (src/lib/exportSize.ts): a chosen target IS
-  // the estimate; otherwise the tier's known bitrate over the cut's
-  // duration. High renders at an encoder-chosen rate — no estimate.
-  const estimateBytes = useMemo(() => {
-    if (controlledBitrate === null || totalSeconds <= 0) return null;
-    if (exportTargetSizeMB > 0) return exportTargetSizeMB * 1_000_000;
-    return estimateExportBytes(controlledBitrate, totalSeconds);
-  }, [controlledBitrate, exportTargetSizeMB, totalSeconds]);
+  // the engine applies (src/lib/exportSize.ts): a chosen target goes
+  // through the encoder floor (estimateTargetSizeBytes), so a long
+  // cut at a small target estimates ABOVE the target rather than
+  // promising a size the floor forbids (critic P1-2); otherwise the
+  // tier's known bitrate over the cut's duration. High renders at an
+  // encoder-chosen rate — no estimate.
+  const tierEstimate = useMemo(() => {
+    if (!request || totalSeconds <= 0) return null;
+    // Standard + High is the one uncontrolled render (encoder-
+    // chosen rate): no size promise. Every other combination
+    // renders at a known bitrate, so the estimate is measured
+    // factors only: duration x (video + audio bitrate) / 8, and
+    // render work in pixel-passes vs Standard.
+    if (exportTier === 'standard' && controlledBitrate === null && exportTargetSizeMB <= 0) {
+      return null;
+    }
+    return estimateExportTier({
+      tier: exportTier,
+      delivery: {
+        width: request.canvasWidth ?? 1080,
+        height: request.canvasHeight ?? 1920,
+      },
+      frameRate: request.frameRate ?? 30,
+      durationSeconds: totalSeconds,
+      formatBitrateBps: controlledBitrate,
+      targetSizeMB: exportTargetSizeMB,
+    });
+  }, [request, totalSeconds, exportTier, controlledBitrate, exportTargetSizeMB]);
+  // A chosen target overrides the tier estimate with the floored
+  // target math — estimateExportTier reports the raw target, which
+  // the 800 kbps video floor + 192 kbps audio can make unreachable.
+  const targetEstimateBytes =
+    exportTargetSizeMB > 0 && totalSeconds > 0
+      ? estimateTargetSizeBytes(exportTargetSizeMB, totalSeconds)
+      : null;
+  const estimateBytes = targetEstimateBytes ?? tierEstimate?.bytes ?? null;
+  const targetSizeFloored =
+    targetEstimateBytes !== null && targetEstimateBytes > exportTargetSizeMB * 1_000_000 * 1.02;
 
   // ---- Preview transport (display state only — the native player owns timing).
-  const [stageWidth, setStageWidth] = useState(0);
+  const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
+  const stageFrameSize = previewSizeForAspect(
+    studio.framing.aspect,
+    Math.max(1, stageSize.width),
+    Math.max(1, stageSize.height),
+  );
   const [paused, setPaused] = useState(true);
-  const [position, setPosition] = useState(0);
+  const [positionStore] = useState(() => new TickStore(0));
   const [previewStatus, setPreviewStatus] = useState<PreviewStatus>('loading');
   const [previewNonce, setPreviewNonce] = useState(0);
 
@@ -342,21 +670,70 @@ export default function ExportScreen() {
   // render attempt — so it is kept in a ref seeded without impure
   // calls during render; the counter guarantees uniqueness.
   const exportIdRef = useRef('export-0');
+  // Synchronous in-flight guard: phase state alone cannot stop a
+  // double-tap starting two native renders before re-render.
+  const renderingRef = useRef(false);
+  const progressShownRef = useRef(0);
+  const [cancelling, setCancelling] = useState(false);
   const [phase, setPhase] = useState<RenderPhase>('idle');
-  const [progress, setProgress] = useState(0);
+  const [progressStore] = useState(() => new TickStore(0));
+  const setProgress = progressStore.set;
   const [result, setResult] = useState<CompositeResult | null>(null);
   const [renderedKey, setRenderedKey] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [savedKey, setSavedKey] = useState<string | null>(null);
   const [saveNote, setSaveNote] = useState<string | null>(null);
+  // Prep gates (masking QA P0-3 + bundled-artwork gate): non-null
+  // while export waits for background artwork / precomputed
+  // person masks; shown in place of the rendering label so the
+  // wait is visible, never silent.
+  const [prepNote, setPrepNote] = useState<string | null>(null);
+  // "More" disclosure in the bottom panel (file size / Auto EQ /
+  // watermark) — collapsed at rest so the panel is presets + aspect
+  // + two rows. Layout only; every control keeps its store wiring.
+  const [moreOpen, setMoreOpen] = useState(false);
+  // Set by Cancel / unmount; checked after the mask gate so a
+  // render never starts after the user abandoned the export
+  // during mask preparation (cancelExport alone cannot stop a
+  // render that has not started yet).
+  const exportCancelledRef = useRef(false);
+  const maskGateTakeIdsRef = useRef<string[]>([]);
+  // Takes whose cached mattes are pinned against eviction for the
+  // in-flight render (unpinned in handleRender's finally).
+  const pinnedMaskTakesRef = useRef<{ id: string; uri: string }[]>([]);
+  // Recipe the pinned mattes were pinned under (Max hi-res), so
+  // unpin releases the same cache directories.
+  const pinnedMaskOptionsRef = useRef<Parameters<typeof pinPersonMasksForExport>[1]>({});
 
   // Real engine progress, filtered to the render this screen started.
   useEffect(() => {
     const sub = addExportProgressListener((event) => {
-      if (event.exportId === exportIdRef.current) setProgress(event.progress);
+      if (event.exportId !== exportIdRef.current) return;
+      // Monotonic, whole-percent only: later stages (repair,
+      // flatten, corrective pass) report on their own scale and
+      // must never move the bar backwards, and sub-percent
+      // updates only re-render this screen (preview included).
+      const next = Math.max(progressShownRef.current, Math.min(1, Math.max(0, event.progress)));
+      if (Math.round(next * 100) !== Math.round(progressShownRef.current * 100)) {
+        progressShownRef.current = next;
+        setProgress(next);
+      } else {
+        progressShownRef.current = next;
+      }
     });
     return () => sub.remove();
-  }, []);
+  }, [setProgress]);
+
+  // Leaving mid-render abandons it: cancel natively instead of
+  // letting an orphan render finish into caches with nobody to
+  // deliver it to (and setState on an unmounted screen).
+  useEffect(
+    () => () => {
+      exportCancelledRef.current = true;
+      if (renderingRef.current) void cancelExport(exportIdRef.current).catch(() => undefined);
+    },
+    [],
+  );
 
   // A completion is only valid for the exact cut that produced it: if
   // the EDL (or quality) changed since the render, the completion is
@@ -365,33 +742,190 @@ export default function ExportScreen() {
   const saved = showCompletion && savedKey === renderedKey;
 
   const handleRender = async () => {
-    if (!request) return;
+    if (!request || renderingRef.current) return;
+    hapticImpact('light');
+    renderingRef.current = true;
+    exportCancelledRef.current = false;
+    // The preview player decoding the same composition competes
+    // with the encoder for the media engine — pause it.
+    setPaused(true);
     // A fresh id per render: progress events and cancellation are keyed
     // by it, so a late event from an earlier render can never leak in.
     exportIdCounter += 1;
     exportIdRef.current = `export-${Date.now()}-${exportIdCounter}`;
+    progressShownRef.current = 0;
     setProgress(0);
+    setCancelling(false);
     setErrorMessage(null);
     setSaveNote(null);
+    setPrepNote(null);
     setPhase('rendering');
     try {
-      // Extra Styles 2.0: a tap during scene preparation waits for
-      // it (usually under a second) and renders WITH the scene when
-      // it lands. A failed preparation exports without the scene —
-      // the state row below already says so, so this is not silent.
+      // Bundled-artwork gate: a catalog background whose artwork
+      // URI had not resolved when the request was built would
+      // render the gradient fallback plate and report success —
+      // the file silently differing from the chosen poster. Wait
+      // for the artwork of every catalog background in the
+      // request (visible label), patch the resolved URIs into
+      // the render request, and if any still fails stop with a
+      // visible error instead of shipping the gradient. Runs
+      // before the mask gate so a doomed export does no mask work.
       let renderRequest = request;
-      if (extraStyleScene.status === 'preparing') {
-        const handle = await extraStyleScene.awaitReady();
-        if (handle) renderRequest = { ...request, extraStyleSceneHandle: handle };
+      if (requestNeedsBundledBackgroundArtwork(request)) {
+        setPrepNote('Preparing background artwork…');
+        announce('Preparing background artwork before export.');
+        const artwork = await resolveBundledBackgroundArtworkForRequest(request);
+        if (exportCancelledRef.current) {
+          throw new Error('The export was cancelled.');
+        }
+        setPrepNote(null);
+        if (artwork.unresolvedLabels.length > 0) {
+          throw new Error(
+            `Background artwork (${artwork.unresolvedLabels.join(', ')}) couldn't be loaded, ` +
+              'so the export was stopped instead of rendering a plain gradient. ' +
+              'Try again, or pick a different background in the Editor.',
+          );
+        }
+        renderRequest = artwork.request;
       }
+      // Missing user-plate gate (QA P1-6): a deleted My Video/
+      // Photo/Poster (or background clip) file used to render
+      // a silent near-black gradient and report success. Stop
+      // with a visible error naming the plate instead — same
+      // contract as the bundled-artwork gate above. Runs
+      // before the mask gate so a doomed export does no work.
+      const missingPlates = userPlateRefs(renderRequest.clips).filter((plate) => {
+        try {
+          return !new File(plate.uri).exists;
+        } catch {
+          return true;
+        }
+      });
+      if (missingPlates.length > 0) {
+        throw new Error(
+          `Background file missing (${[...new Set(missingPlates.map((plate) => plate.label))].join(', ')}), ` +
+            'so the export was stopped instead of rendering a plain dark background. ' +
+            'Pick the background again in the Editor, or choose a different one.',
+        );
+      }
+      // Max reads the hi-res matte: stamp its recipe onto the
+      // RENDER request only (preview keeps the standard matte —
+      // the tier caption/docs say so). The gate below prepares
+      // exactly this recipe.
+      renderRequest = withTierMaskRecipe(renderRequest, exportTier);
+      const tierMaskOptions = exportTier === 'max' ? { ...tierConfig.mask } : {};
+      // Mask gate (masking QA P0-3 + critic P1-1): which matte
+      // renders used to depend on timing — export started while a
+      // background take's masks were still preparing silently
+      // used live Vision (or no mask) and reported success, so
+      // preview ≠ export by luck; and continuity/occlusion/
+      // person-only/background-cut transitions on background-LESS
+      // clips were never prepared or gated at all, rendering live
+      // Vision in preview AND export forever. Now export WAITS
+      // for the precomputed masks of every take the request
+      // reads a mask for (maskRequiredTakeIds mirrors the native
+      // stage; the same cache preview reads once ready), and if
+      // preparation fails / is deferred / is cancelled the export
+      // stops with a visible error instead of delivering an
+      // unmasked or live-masked file. Cancel during the wait
+      // cancels the preparations the export is waiting on.
+      const maskTakeIds = maskRequiredTakeIds(renderRequest.clips);
+      if (maskTakeIds.length > 0) {
+        maskGateTakeIdsRef.current = maskTakeIds;
+        setPrepNote(
+          exportTier === 'max' ? 'Preparing hi-res person masks…' : 'Preparing person masks…',
+        );
+        announce('Preparing person masks before export.');
+        const failed: string[] = [];
+        for (const takeId of maskTakeIds) {
+          const take = takes.find((t) => t.id === takeId);
+          // Thermal-pause timeout (QA P1-6): prepare pauses
+          // while the phone is hot and this gate used to wait
+          // indefinitely. Poll the stage: show the pause, and
+          // a continuous pause past the timeout stops the
+          // export with a visible error. The Cancel button
+          // stays live the whole wait either way.
+          let watchdog = THERMAL_WATCHDOG_IDLE;
+          let thermalTimedOut = false;
+          const poll = take
+            ? setInterval(() => {
+                const stage = getPersonMaskState(takeId).stage;
+                const step = thermalWatchdogStep(watchdog, stage, Date.now());
+                watchdog = step.state;
+                if (stage === 'paused-thermal') {
+                  setPrepNote('Preparing person masks — paused to let the phone cool…');
+                }
+                if (step.timedOut && !thermalTimedOut) {
+                  thermalTimedOut = true;
+                  cancelPersonMasks(takeId);
+                }
+              }, 2000)
+            : null;
+          const ready = take
+            ? await ensurePersonMasks(take, {
+                priority: 'high',
+                verifyReady: true,
+                ...tierMaskOptions,
+              }).finally(() => {
+                if (poll) clearInterval(poll);
+              })
+            : null;
+          if (thermalTimedOut) {
+            throw new Error(
+              'Person mask preparation stayed paused because the phone is hot, ' +
+                'so the export was stopped instead of waiting indefinitely. ' +
+                'Let the phone cool down, then export again.',
+            );
+          }
+          if (exportCancelledRef.current) {
+            throw new Error('The export was cancelled.');
+          }
+          if (!ready) {
+            failed.push(take ? getPersonMaskState(takeId).status : 'missing take');
+          }
+        }
+        setPrepNote(null);
+        if (failed.length > 0) {
+          throw new Error(
+            `Person masks couldn't be prepared (${[...new Set(failed)].join(', ')}), ` +
+              'so the export was stopped instead of rendering your background or ' +
+              'masked transition without the prepared matte. ' +
+              'Try again, or remove the background / masked transition in the Editor.',
+          );
+        }
+      }
+      // Export lease (matte-cache audit P1): pin the gated mattes
+      // against LRU eviction for the whole render — a concurrent
+      // precompute sweep must not delete a matte between the gate
+      // and the last frame. Unpinned in the finally below.
+      const maskTakes = maskTakeIds
+        .map((takeId) => takes.find((t) => t.id === takeId))
+        .filter((t): t is NonNullable<typeof t> => !!t);
+      if (maskTakes.length > 0) {
+        const unpinned = await pinPersonMasksForExport(maskTakes, tierMaskOptions);
+        if (unpinned.length > 0) {
+          throw new Error(
+            'Person masks were evicted before the export could start, ' +
+              'so the export was stopped instead of rendering without the prepared matte. ' +
+              'Try again, or remove the background / masked transition in the Editor.',
+          );
+        }
+        pinnedMaskTakesRef.current = maskTakes;
+        pinnedMaskOptionsRef.current = tierMaskOptions;
+      }
+      // A new render supersedes the previous delivered file —
+      // deleted only once the artwork + mask gates have passed,
+      // so a stopped export leaves the previous file intact.
+      deleteExportFile(result?.uri);
       const rendered = await renderVideo({ ...renderRequest, exportId: exportIdRef.current });
       setResult(rendered);
-      // Keyed by the request that actually rendered (which may
-      // carry a scene handle that landed after the tap) — the live
-      // requestKey converges to the same value once the hook's
-      // state lands, so the completion stays valid.
+      // Keyed to the request actually rendered: if the artwork
+      // gate patched URIs in, the version bump rebuilds the memo
+      // request to match, so the completion stays valid.
       setRenderedKey(JSON.stringify(renderRequest));
       setPhase('done');
+      hapticSuccess();
+      announce('Your video is ready. Save to Photos or Share.');
       // Stamp the project Exported (Studio Continue card + Projects state line).
       studio.markProjectExported();
     } catch (error) {
@@ -403,12 +937,29 @@ export default function ExportScreen() {
       } else {
         setErrorMessage(message);
         setPhase('error');
+        hapticError();
+        announce(`Export failed. ${message}`);
       }
+    } finally {
+      if (pinnedMaskTakesRef.current.length > 0) {
+        void unpinPersonMasksForExport(pinnedMaskTakesRef.current, pinnedMaskOptionsRef.current);
+        pinnedMaskTakesRef.current = [];
+      }
+      renderingRef.current = false;
+      setCancelling(false);
+      setPrepNote(null);
+      maskGateTakeIdsRef.current = [];
     }
   };
 
   const handleCancel = () => {
-    void cancelExport(exportIdRef.current);
+    if (cancelling) return;
+    hapticSelection();
+    setCancelling(true);
+    exportCancelledRef.current = true;
+    // Unblock the mask gate if export is still waiting on it.
+    for (const takeId of maskGateTakeIdsRef.current) cancelPersonMasks(takeId);
+    void cancelExport(exportIdRef.current).catch(() => undefined);
   };
 
   const handleSaveToPhotos = async () => {
@@ -416,14 +967,18 @@ export default function ExportScreen() {
     if (await saveToPhotoLibrary(result.uri)) {
       setSavedKey(renderedKey);
       setSaveNote(null);
+      hapticSuccess();
+      announce('Saved to Photos.');
     } else {
+      hapticError();
       setSaveNote("Photos permission wasn't granted — you can share the video instead.");
     }
   };
 
   const handleShare = async () => {
     if (!result || !showCompletion) return;
-    if (!(await shareFile(result.uri, 'video/mp4'))) {
+    hapticSelection();
+    if (!(await shareFile(result.uri, 'video/mp4', { dialogTitle: `Share ${activeProject?.name ?? 'video'}` }))) {
       setSaveNote("Sharing isn't available on this device.");
     }
   };
@@ -440,12 +995,10 @@ export default function ExportScreen() {
 
   return (
     <View style={styles.root}>
+      {!readyState ? (
       <ScrollView
         style={{ flex: 1 }}
-        contentContainerStyle={
-          readyState ? { flexGrow: 1 } : { paddingTop: insets.top + spacing.md, paddingBottom: spacing.xxl }
-        }>
-        {!readyState ? (
+        contentContainerStyle={{ paddingTop: insets.top + spacing.md, paddingBottom: spacing.xxl }}>
         <View style={styles.header}>
           <Pressable
             onPress={() => router.back()}
@@ -453,13 +1006,12 @@ export default function ExportScreen() {
             accessibilityRole="button"
             accessibilityLabel="Back to Editor"
             style={styles.backButton}>
-            <Ionicons name="chevron-back" size={26} color={colors.accent} />
+            <Ionicons name="chevron-back" size={26} color={colors.label} />
             <Text style={styles.backText}>Editor</Text>
           </Pressable>
           <Text style={styles.largeTitle}>Export</Text>
           <Text style={styles.headerSubtitle}>{subtitle}</Text>
         </View>
-        ) : null}
 
         {noTakes ? (
           <View style={[styles.section, styles.emptyCard]}>
@@ -471,7 +1023,8 @@ export default function ExportScreen() {
             <Pressable
               style={styles.primaryButton}
               onPress={() => router.replace('/project/record')}
-              accessibilityRole="button">
+              accessibilityRole="button"
+              accessibilityLabel="Back to Record">
               <Text style={styles.primaryButtonText}>Back to Record</Text>
             </Pressable>
           </View>
@@ -485,7 +1038,8 @@ export default function ExportScreen() {
             <Pressable
               style={styles.primaryButton}
               onPress={() => router.replace('/project/editor')}
-              accessibilityRole="button">
+              accessibilityRole="button"
+              accessibilityLabel="Go to Editor">
               <Text style={styles.primaryButtonText}>Go to Editor</Text>
             </Pressable>
           </View>
@@ -496,7 +1050,7 @@ export default function ExportScreen() {
             <Text style={styles.emptyBody}>
               Making the finished video needs the full MVMT app. Your project and cut are saved on this phone.
             </Text>
-            <Pressable style={styles.primaryButton} onPress={() => router.back()} accessibilityRole="button">
+            <Pressable style={styles.primaryButton} onPress={() => router.back()} accessibilityRole="button" accessibilityLabel="Back to Editor">
               <Text style={styles.primaryButtonText}>Back to Editor</Text>
             </Pressable>
           </View>
@@ -510,28 +1064,51 @@ export default function ExportScreen() {
             <Pressable
               style={styles.primaryButton}
               onPress={() => router.replace('/project/editor')}
-              accessibilityRole="button">
+              accessibilityRole="button"
+              accessibilityLabel="Go to Editor">
               <Text style={styles.primaryButtonText}>Go to Editor</Text>
             </Pressable>
           </View>
-        ) : (
+        ) : null}
+      </ScrollView>
+      ) : (
           <View style={styles.readyWrap}>
-            {/* Near-fullscreen final preview — the same request the
-                render will use. The chrome floats on the video: a top
-                bar (back button + title pill) and the transport pill
-                along the stage's bottom edge. Buttons on the picture
-                is the point of this layout. */}
-            <View style={styles.stage} onLayout={(e) => setStageWidth(e.nativeEvent.layout.width)}>
-              <NativePreview
-                request={request}
-                requestKey={`${requestKey}#${previewNonce}`}
-                paused={paused}
-                onProgress={(pos) => setPosition(pos)}
-                onStatus={setPreviewStatus}
-                style={styles.stagePreview}
-              />
-              <WatermarkOverlay enabled={watermarkEnabled} width={stageWidth} />
-              <LyricsOverlay lyrics={lyricsPayload} positionSeconds={position} width={stageWidth} />
+            {/* Pinned final preview — the same request the render will
+                use. It never scrolls: the bottom panel scrolls
+                internally and the primary stays pinned below it. The
+                one "Export" title lives in the stage's top bar. */}
+            <View
+              style={styles.stage}
+              onLayout={(e) =>
+                setStageSize({
+                  width: e.nativeEvent.layout.width,
+                  height: e.nativeEvent.layout.height,
+                })
+              }>
+              {/* Frame shaped to the project aspect, centred in the
+                  stage, so the approved framing is the file's. */}
+              <View
+                style={[styles.stageFrame, stageFrameSize]}>
+                <NativePreview
+                  request={request}
+                  requestKey={`${requestKey}#${previewNonce}`}
+                  paused={paused}
+                  onProgress={positionStore.set}
+                  onStatus={setPreviewStatus}
+                  style={StyleSheet.absoluteFill}
+                />
+                <WatermarkOverlay
+                  enabled={watermarkEnabled}
+                  width={stageFrameSize.width}
+                  height={stageFrameSize.height}
+                />
+                <LiveLyricsOverlay
+                  positionStore={positionStore}
+                  lyrics={lyricsPayload}
+                  width={stageFrameSize.width}
+                  height={stageFrameSize.height}
+                />
+              </View>
               {previewStatus === 'loading' ? (
                 <View style={styles.previewLoading} pointerEvents="none">
                   <ActivityIndicator color={colors.label} />
@@ -558,21 +1135,14 @@ export default function ExportScreen() {
               <View style={styles.stageTransport}>
                 <Pressable
                   style={styles.stagePlayButton}
+                  hitSlop={8}
+                  disabled={phase === 'rendering'}
                   onPress={() => setPaused((p) => !p)}
                   accessibilityRole="button"
                   accessibilityLabel={paused ? 'Play preview' : 'Pause preview'}>
-                  <Ionicons name={paused ? 'play' : 'pause'} size={19} color={colors.label} />
+                  <Ionicons name={paused ? 'play' : 'pause'} size={19} color={colors.base} />
                 </Pressable>
-                <Text style={styles.stageTime}>{formatTime(position)}</Text>
-                <View style={styles.transportTrack}>
-                  <View
-                    style={[
-                      styles.transportFill,
-                      { width: `${totalSeconds > 0 ? Math.min(100, Math.max(0, (position / totalSeconds) * 100)) : 0}%` },
-                    ]}
-                  />
-                </View>
-                <Text style={styles.stageTime}>{formatTime(totalSeconds)}</Text>
+                <StageTransportProgress positionStore={positionStore} totalSeconds={totalSeconds} />
               </View>
             </View>
 
@@ -588,6 +1158,13 @@ export default function ExportScreen() {
                 </Pressable>
               </View>
             ) : null}
+            {request && requestTransparentFallback(request) ? (
+              <Text style={[styles.noteSection, styles.validationNote]}>
+                Transparent background: the checkerboard is preview only — MP4 can&apos;t carry
+                transparency, so this export uses {requestTransparentFallback(request)} behind
+                you. Change it in Editor → Background.
+              </Text>
+            ) : null}
             {cut && cut.issues > 0 ? (
               <Text style={[styles.noteSection, styles.validationNote]}>
                 {cut.issues} {cut.issues === 1 ? 'cut was' : 'cuts were'} trimmed to fit their takes.
@@ -597,8 +1174,9 @@ export default function ExportScreen() {
             {showCompletion && result ? (
               /* Completion — replaces the options area. The facts shown
                  are MEASURED from the written file, never requested. */
-              <View style={[styles.section, styles.belowStage, styles.card, styles.completionCard]}>
-                <Ionicons name="checkmark-circle" size={44} color={colors.success} />
+              <View style={styles.panel}>
+              <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.completionCard}>
+                <SuccessCheck />
                 <Text style={styles.completionTitle}>Your video is ready</Text>
                 <Text style={styles.completionFacts}>
                   {formatTime(result.durationSeconds)} · {result.width} × {result.height}
@@ -606,6 +1184,18 @@ export default function ExportScreen() {
                     ? ` · ${formatFileSize(result.fileSizeBytes)}`
                     : ''}
                 </Text>
+                {result.appliedExportTier === 'hq' || result.appliedExportTier === 'max' ? (
+                  <Text style={styles.completionFacts}>
+                    {result.appliedExportTier === 'max'
+                      ? 'Max render — supersampled stage, Lanczos downscale'
+                      : 'HQ render — two-pass grade + lyrics'}
+                  </Text>
+                ) : null}
+                {controlledBitrate !== null && result.appliedVideoBitrate == null ? (
+                  <Text style={styles.completionFacts}>
+                    Size control couldn&apos;t be applied, so this is the full-size render.
+                  </Text>
+                ) : null}
                 {typeof result.appliedGainDb === 'number' && Math.abs(result.appliedGainDb) >= 0.1 ? (
                   <Text style={styles.completionFacts}>
                     Volume adjusted {result.appliedGainDb >= 0 ? '+' : ''}
@@ -633,16 +1223,18 @@ export default function ExportScreen() {
                 </Pressable>
                 {saveNote ? <Text style={styles.saveNote}>{saveNote}</Text> : null}
                 <View style={styles.completionLinks}>
-                  <Pressable hitSlop={8} onPress={() => router.back()} accessibilityRole="button">
+                  <Pressable hitSlop={12} onPress={() => router.back()} accessibilityRole="button" accessibilityLabel="Back to Editor">
                     <Text style={styles.linkText}>Back to Editor</Text>
                   </Pressable>
-                  <Pressable hitSlop={8} onPress={() => router.dismissAll()} accessibilityRole="button">
+                  <Pressable hitSlop={12} onPress={() => router.dismissAll()} accessibilityRole="button" accessibilityLabel="Done">
                     <Text style={styles.linkText}>Done</Text>
                   </Pressable>
                 </View>
+              </ScrollView>
               </View>
             ) : phase === 'error' ? (
-              <View style={[styles.section, styles.belowStage, styles.card, styles.failureCard]}>
+              <View style={styles.panel}>
+              <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.failureCard}>
                 <Ionicons name="alert-circle" size={30} color={colors.danger} />
                 <Text style={styles.failureTitle}>That didn&apos;t work</Text>
                 <Text style={styles.failureBody}>{errorMessage}</Text>
@@ -653,16 +1245,33 @@ export default function ExportScreen() {
                   accessibilityLabel="Try rendering again">
                   <Text style={styles.primaryButtonText}>Try again</Text>
                 </Pressable>
+              </ScrollView>
               </View>
             ) : (
-              <View style={[styles.section, styles.belowStage]}>
+              <View style={styles.panel}>
+                <ScrollView showsVerticalScrollIndicator={false}>
                 {phase === 'cancelled' ? (
                   <Text style={styles.cancelledNote}>Export cancelled — nothing was saved.</Text>
                 ) : null}
-                <View style={styles.card}>
+                <View
+                  pointerEvents={phase === 'rendering' ? 'none' : 'auto'}
+                  style={phase === 'rendering' ? styles.controlDisabled : undefined}>
                   <View style={styles.optionBlock}>
-                    <Text style={styles.optionLabel}>Quality</Text>
-                    <SegmentedControl<ExportQualityPref>
+                    <Text style={styles.optionLabel}>Render quality</Text>
+                    <SegmentedControl<ExportTierId>
+                      options={EXPORT_TIER_ORDER.map((id) => ({
+                        value: id,
+                        label: EXPORT_TIERS[id].label,
+                      }))}
+                      value={exportTier}
+                      onChange={setExportTier}
+                      accessibilityLabel="Render quality tier"
+                    />
+                    <Text style={styles.blockHint}>{tierConfig.caption}</Text>
+                  </View>
+                  <View style={styles.optionBlock}>
+                    <Text style={styles.optionLabel}>Format</Text>
+                    <ChipRow<ExportQualityPref>
                       options={[
                         { value: 'high', label: 'High' },
                         { value: 'tiktok', label: 'TikTok' },
@@ -675,67 +1284,18 @@ export default function ExportScreen() {
                     />
                   </View>
                   <View style={styles.optionBlock}>
-                    <Text style={styles.optionLabel}>File size</Text>
-                    <View
-                      pointerEvents={controlledBitrate === null ? 'none' : 'auto'}
-                      style={controlledBitrate === null ? styles.controlDisabled : undefined}>
-                      <SegmentedControl<number>
-                        options={[
-                          { value: 0, label: 'Off' },
-                          { value: 10, label: '10 MB' },
-                          { value: 20, label: '20 MB' },
-                          { value: 25, label: '25 MB' },
-                          { value: 50, label: '50 MB' },
-                        ]}
-                        value={exportTargetSizeMB}
-                        onChange={setExportTargetSizeMB}
-                        accessibilityLabel="Target file size"
-                      />
-                    </View>
-                    {controlledBitrate === null ? (
-                      <Text style={styles.blockHint}>
-                        Size control applies to TikTok, Balanced and Small — High keeps the
-                        encoder&apos;s full quality.
-                      </Text>
-                    ) : exportTargetSizeMB > 0 ? (
-                      <Text style={styles.blockHint}>
-                        The render is fitted to about {exportTargetSizeMB} MB.
-                      </Text>
-                    ) : null}
+                    <Text style={styles.optionLabel}>Aspect</Text>
+                    <AspectPanel compact />
                   </View>
                   <View style={styles.optionBlock}>
                     <View style={styles.switchRow}>
-                      <View style={styles.switchText}>
-                        <Text style={styles.optionLabel}>Auto volume</Text>
-                        <Text style={styles.blockHint}>
-                          Levels the song to the platform loudness, so posts don&apos;t come out
-                          quiet or blasted.
-                        </Text>
-                      </View>
+                      <Text style={styles.optionLabel}>Auto volume</Text>
                       <Switch
                         value={autoVolume}
-                        onValueChange={setAutoVolume}
+                        onValueChange={(v) => { hapticSelection(); setAutoVolume(v); }}
                         trackColor={{ true: colors.accent, false: colors.elevated }}
-                        thumbColor={autoVolume ? colors.onAccent : colors.label}
+                        thumbColor={colors.label}
                         accessibilityLabel="Auto volume"
-                      />
-                    </View>
-                  </View>
-                  <View style={styles.optionBlock}>
-                    <View style={styles.switchRow}>
-                      <View style={styles.switchText}>
-                        <Text style={styles.optionLabel}>Auto EQ</Text>
-                        <Text style={styles.blockHint}>
-                          Tames harsh frequencies — the song is listened to and the shrill
-                          bands are pulled down. Cuts only, never boosts.
-                        </Text>
-                      </View>
-                      <Switch
-                        value={autoEqEnabled}
-                        onValueChange={setAutoEqEnabled}
-                        trackColor={{ true: colors.accent, false: colors.elevated }}
-                        thumbColor={autoEqEnabled ? colors.onAccent : colors.label}
-                        accessibilityLabel="Auto EQ"
                       />
                     </View>
                   </View>
@@ -748,46 +1308,113 @@ export default function ExportScreen() {
                       <View style={styles.switchText}>
                         <Text style={styles.optionLabel}>Mix &amp; Master</Text>
                         <Text style={styles.blockHint}>
-                          {mixMasterEnabled
-                            ? 'On — tap to tune the stages and A/B the result.'
-                            : 'Dynamic EQ + Master EQ, tuned per moment of the song.'}
+                          {mixMasterEnabled ? 'On' : 'Off'}
                         </Text>
                       </View>
                       <Ionicons name="chevron-forward" size={20} color={colors.labelSecondary} />
                     </Pressable>
                   </View>
-                  <View style={styles.optionBlock}>
-                    <Pressable
-                      style={styles.switchRow}
-                      onPress={() => router.push('/project/extra-styles')}
-                      accessibilityRole="button"
-                      accessibilityLabel="Extra Styles">
-                      <View style={styles.switchText}>
-                        <Text style={styles.optionLabel}>Extra Style</Text>
-                        <Text style={styles.blockHint}>
-                          {extraStyleScene.status === 'preparing'
-                            ? `${extraStyleScene.styleName ?? 'Style'} — preparing…`
-                            : extraStyleScene.status === 'failed'
-                              ? 'Couldn’t be prepared on this device — exporting without it.'
-                              : extraStyleScene.styleName
-                                ? `${extraStyleScene.styleName} — tap to change it.`
-                                : 'None — tap to browse animated scenes for this video.'}
-                        </Text>
+                  <Pressable
+                    style={styles.moreRow}
+                    onPress={() => { hapticSelection(); setMoreOpen((open) => !open); }}
+                    accessibilityRole="button"
+                    accessibilityState={{ expanded: moreOpen }}
+                    accessibilityLabel="More export options">
+                    <Text style={styles.moreText}>More</Text>
+                    <Ionicons
+                      name={moreOpen ? 'chevron-up' : 'chevron-down'}
+                      size={18}
+                      color={colors.labelSecondary}
+                    />
+                  </Pressable>
+                  {moreOpen ? (
+                    <>
+                      <View style={styles.optionBlock}>
+                        <Text style={styles.optionLabel}>File size</Text>
+                        <View
+                          pointerEvents={
+                            controlledBitrate === null && exportTier === 'standard'
+                              ? 'none'
+                              : 'auto'
+                          }
+                          style={
+                            controlledBitrate === null && exportTier === 'standard'
+                              ? styles.controlDisabled
+                              : undefined
+                          }>
+                          <ChipRow<number>
+                            options={[
+                              { value: 0, label: 'Off' },
+                              { value: 10, label: '10 MB' },
+                              { value: 20, label: '20 MB' },
+                              { value: 25, label: '25 MB' },
+                              { value: 50, label: '50 MB' },
+                            ]}
+                            value={exportTargetSizeMB}
+                            onChange={setExportTargetSizeMB}
+                            accessibilityLabel="Target file size"
+                          />
+                        </View>
+                        {controlledBitrate === null && exportTier === 'standard' ? (
+                          <Text style={styles.blockHint}>
+                            Applies to TikTok, Balanced and Small — High keeps full quality.
+                          </Text>
+                        ) : exportTargetSizeMB > 0 ? (
+                          <Text style={styles.blockHint}>
+                            {targetSizeFloored && estimateBytes !== null
+                              ? `This cut is too long to fit ${exportTargetSizeMB} MB at usable quality — expect about ${formatFileSize(estimateBytes)}.`
+                              : `The render is fitted to about ${exportTargetSizeMB} MB.`}
+                          </Text>
+                        ) : null}
                       </View>
-                      <Ionicons name="chevron-forward" size={20} color={colors.labelSecondary} />
-                    </Pressable>
-                  </View>
+                      <View style={styles.optionBlock}>
+                        <View style={styles.switchRow}>
+                          <View style={styles.switchText}>
+                            <Text style={styles.optionLabel}>Auto EQ</Text>
+                            {mixMasterEnabled ? (
+                              <Text style={styles.blockHint}>Replaced by Mix &amp; Master</Text>
+                            ) : null}
+                          </View>
+                          <Switch
+                            value={autoEqEnabled}
+                            disabled={mixMasterEnabled}
+                            onValueChange={(v) => { hapticSelection(); setAutoEqEnabled(v); }}
+                            trackColor={{ true: colors.accent, false: colors.elevated }}
+                            thumbColor={colors.label}
+                            accessibilityLabel="Auto EQ"
+                          />
+                        </View>
+                      </View>
+                      <View style={styles.optionBlock}>
+                        <View style={styles.switchRow}>
+                          <Text style={styles.optionLabel}>Watermark</Text>
+                          <Switch
+                            value={watermarkEnabled}
+                            onValueChange={(v) => { hapticSelection(); setWatermarkEnabled(v); }}
+                            trackColor={{ true: colors.accent, false: colors.elevated }}
+                            thumbColor={colors.label}
+                            accessibilityLabel="Watermark"
+                          />
+                        </View>
+                      </View>
+                    </>
+                  ) : null}
                 </View>
                 <Text style={styles.qualityCaption}>
-                  {request.canvasWidth} × {request.canvasHeight} · {request.frameRate} fps · Portrait · Song only —
-                  your takes&apos; camera sound is off · {QUALITY_CAPTIONS[exportQuality]}
+                  {request.canvasWidth} × {request.canvasHeight} · {request.frameRate} fps · {studio.framing.aspect}
                   {estimateBytes !== null ? ` · File ≈ ${formatFileSize(estimateBytes)}` : ''}
+                  {tierEstimate && tierEstimate.workFactor > 1
+                    ? ` · Render work ≈ ${tierEstimate.workFactor.toFixed(1)}× Standard`
+                    : ''}
+                  {exportTier === 'max' && tierEstimate
+                    ? ` · Stage ${tierEstimate.stageCanvas.width} × ${tierEstimate.stageCanvas.height}`
+                    : ''}
                 </Text>
+                </ScrollView>
               </View>
             )}
           </View>
-        )}
-      </ScrollView>
+      )}
 
       {/* Action band — one primary action, per the stage pattern. While
           rendering, real progress replaces the button. */}
@@ -796,21 +1423,18 @@ export default function ExportScreen() {
           {phase === 'rendering' ? (
             <View>
               <View style={styles.progressRow}>
-                <Text style={styles.progressLabel}>Rendering your video…</Text>
-                <Text style={styles.progressPercent}>{Math.round(progress * 100)}%</Text>
-              </View>
-              <View
-                style={styles.progressTrack}
-                accessibilityRole="progressbar"
-                accessibilityValue={{ min: 0, max: 100, now: Math.round(progress * 100), text: `${Math.round(progress * 100)} percent` }}>
-                <View style={[styles.progressFill, { width: `${Math.round(progress * 100)}%` }]} />
+                <LiveExportProgressRing progressStore={progressStore} />
+                <Text style={styles.progressLabel}>
+                  {prepNote ?? 'Rendering your video…'}
+                </Text>
               </View>
               <Pressable
                 style={styles.cancelButton}
                 onPress={handleCancel}
+                disabled={cancelling}
                 accessibilityRole="button"
                 accessibilityLabel="Cancel export">
-                <Text style={styles.cancelText}>Cancel</Text>
+                <Text style={styles.cancelText}>{cancelling ? 'Cancelling…' : 'Cancel'}</Text>
               </Pressable>
             </View>
           ) : (
@@ -818,8 +1442,8 @@ export default function ExportScreen() {
               style={styles.primaryButton}
               onPress={() => void handleRender()}
               accessibilityRole="button"
-              accessibilityLabel="Save video">
-              <Text style={styles.primaryButtonText}>Save video</Text>
+              accessibilityLabel="Export">
+              <Text style={styles.primaryButtonText}>Export</Text>
             </Pressable>
           )}
         </View>
@@ -829,10 +1453,10 @@ export default function ExportScreen() {
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: colors.groupedBackground },
+  root: { flex: 1, backgroundColor: colors.base },
   header: { paddingHorizontal: spacing.xl, marginBottom: spacing.lg },
-  backButton: { flexDirection: 'row', alignItems: 'center', marginLeft: -6, marginBottom: spacing.xs },
-  backText: { color: colors.accent, fontSize: 17 },
+  backButton: { flexDirection: 'row', alignItems: 'center', marginLeft: -6, marginBottom: spacing.md },
+  backText: { color: colors.label, fontSize: 17 },
   largeTitle: { ...typeScale.largeTitle, color: colors.label },
   headerSubtitle: { ...typeScale.subhead, color: colors.labelSecondary, marginTop: 2 },
   section: { paddingHorizontal: spacing.xl, marginBottom: spacing.xl },
@@ -840,9 +1464,8 @@ const styles = StyleSheet.create({
   emptyCard: {
     alignItems: 'center',
     gap: spacing.sm,
-    backgroundColor: colors.card,
-    borderRadius: radius.lg,
-    padding: spacing.xl,
+    paddingVertical: spacing.xxxl,
+    paddingHorizontal: spacing.xl,
     marginHorizontal: spacing.xl,
   },
   emptyTitle: { ...typeScale.headline, color: colors.label },
@@ -854,25 +1477,35 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: spacing.sm,
     backgroundColor: colors.accent,
-    borderRadius: radius.md,
+    borderRadius: radius.lg,
     paddingHorizontal: spacing.lg,
-    paddingVertical: 14,
+    paddingVertical: 16,
   },
   primaryButtonText: { ...typeScale.headline, color: colors.onAccent },
   primaryButtonConfirmed: { backgroundColor: colors.elevated },
   confirmedButtonText: { color: colors.success },
 
-  // ---- Near-fullscreen stage (ready state only) ----
+  // ---- Preview stage on black (ready state only) ----
   readyWrap: { flex: 1 },
-  stage: { flex: 1, minHeight: 360, backgroundColor: '#000', position: 'relative' },
-  stagePreview: { flex: 1, borderRadius: 0 },
+  stage: {
+    flex: 1,
+    minHeight: 300,
+    backgroundColor: '#000',
+    position: 'relative',
+    marginHorizontal: spacing.md,
+    borderRadius: radius.lg,
+    overflow: 'hidden',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stageFrame: { position: 'relative', overflow: 'hidden', borderRadius: radius.md },
   stageTopBar: {
     position: 'absolute',
     top: 0,
     left: 0,
     right: 0,
     flexDirection: 'row',
-    alignItems: 'flex-start',
+    alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: spacing.md,
   },
@@ -880,9 +1513,6 @@ const styles = StyleSheet.create({
     width: 44,
     height: 44,
     borderRadius: 22,
-    backgroundColor: colors.material,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.materialBorder,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -890,17 +1520,10 @@ const styles = StyleSheet.create({
   stageTitlePill: {
     flex: 1,
     flexShrink: 1,
-    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: spacing.sm,
-    backgroundColor: colors.material,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.materialBorder,
-    borderRadius: radius.pill,
     paddingHorizontal: spacing.md,
     paddingVertical: 10,
-    marginHorizontal: spacing.md,
   },
   stageTitle: { ...typeScale.headline, color: colors.label },
   stageSubtitle: { ...typeScale.footnote, color: colors.labelSecondary, flexShrink: 1 },
@@ -913,8 +1536,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: spacing.md,
     backgroundColor: colors.material,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.materialBorder,
     borderRadius: radius.pill,
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
@@ -923,7 +1544,7 @@ const styles = StyleSheet.create({
     width: 36,
     height: 36,
     borderRadius: 18,
-    backgroundColor: colors.materialBorder,
+    backgroundColor: colors.label,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -950,12 +1571,12 @@ const styles = StyleSheet.create({
   previewLoadingText: { ...typeScale.footnote, color: colors.labelSecondary },
   transportTrack: {
     flex: 1,
-    height: 4,
+    height: 3,
     borderRadius: radius.pill,
     backgroundColor: colors.elevated,
     overflow: 'hidden',
   },
-  transportFill: { height: '100%', backgroundColor: colors.label, borderRadius: radius.pill },
+  transportFill: { height: '100%', backgroundColor: colors.accent, borderRadius: radius.pill },
   inlineNote: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -966,23 +1587,61 @@ const styles = StyleSheet.create({
   inlineNoteAction: { ...typeScale.footnote, color: colors.accent, fontWeight: '600' },
   validationNote: { ...typeScale.footnote, color: colors.labelSecondary, marginTop: spacing.md },
 
+  // ---- Bottom panel ----
+  // Bottom panel: pinned under the preview, scrolls internally when
+  // "More" expands — the preview and primary never move.
+  panel: {
+    backgroundColor: colors.card,
+    borderTopLeftRadius: radius.sheet,
+    borderTopRightRadius: radius.sheet,
+    paddingHorizontal: spacing.xl,
+    paddingTop: spacing.lg,
+    paddingBottom: spacing.md,
+    marginTop: spacing.md,
+    flexShrink: 1,
+    maxHeight: '64%',
+  },
+  moreRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    minHeight: 48,
+  },
+  moreText: { ...typeScale.headline, color: colors.labelSecondary },
   card: {
     backgroundColor: colors.card,
     borderRadius: radius.lg,
     paddingHorizontal: spacing.lg,
     paddingVertical: spacing.sm,
   },
-  optionBlock: { paddingVertical: spacing.md, gap: spacing.sm },
+  optionBlock: {
+    paddingVertical: spacing.md,
+    gap: spacing.sm,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.separator,
+  },
   optionLabel: { ...typeScale.headline, color: colors.label },
   controlDisabled: { opacity: 0.45 },
   blockHint: { ...typeScale.footnote, color: colors.labelSecondary, lineHeight: 17 },
   switchRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.md },
   switchText: { flex: 1, gap: 2 },
+  chipRow: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
+  chip: {
+    backgroundColor: colors.elevated,
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: 10,
+    minHeight: 44,
+    justifyContent: 'center',
+  },
+  chipSelected: { backgroundColor: colors.accent },
+  chipText: { ...typeScale.headline, color: colors.label },
+  chipTextSelected: { color: colors.onAccent },
   qualityCaption: {
     ...typeScale.footnote,
-    color: colors.labelSecondary,
+    color: colors.labelTertiary,
     marginTop: spacing.md,
-    marginLeft: spacing.xs,
+    lineHeight: 17,
   },
   cancelledNote: { ...typeScale.footnote, color: colors.labelSecondary, marginBottom: spacing.md },
 
@@ -993,6 +1652,7 @@ const styles = StyleSheet.create({
     color: colors.labelSecondary,
     fontVariant: ['tabular-nums'],
     marginBottom: spacing.md,
+    textAlign: 'center',
   },
   completionAction: { alignSelf: 'stretch', marginTop: spacing.sm },
   secondaryButton: {
@@ -1001,9 +1661,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: spacing.sm,
     backgroundColor: colors.elevated,
-    borderRadius: radius.md,
+    borderRadius: radius.lg,
     paddingHorizontal: spacing.lg,
-    paddingVertical: 14,
+    paddingVertical: 16,
   },
   secondaryButtonText: { ...typeScale.headline, color: colors.label },
   saveNote: { ...typeScale.footnote, color: colors.labelSecondary, textAlign: 'center', marginTop: spacing.sm },
@@ -1019,27 +1679,24 @@ const styles = StyleSheet.create({
   failureBody: { ...typeScale.subhead, color: colors.labelSecondary, lineHeight: 21, textAlign: 'center' },
 
   actionBand: {
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.separator,
-    backgroundColor: colors.groupedBackground,
+    backgroundColor: colors.card,
     paddingHorizontal: spacing.xl,
-    paddingTop: spacing.md,
+    paddingTop: spacing.sm,
   },
   progressRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
+    gap: spacing.md,
     marginBottom: spacing.sm,
   },
   progressLabel: { ...typeScale.footnote, color: colors.labelSecondary },
-  progressPercent: { ...typeScale.caption, color: colors.label, fontVariant: ['tabular-nums'] },
-  progressTrack: {
-    height: 6,
-    borderRadius: radius.pill,
-    backgroundColor: colors.elevated,
-    overflow: 'hidden',
+  progressRingWrap: { width: 52, height: 52, alignItems: 'center', justifyContent: 'center' },
+  progressRingPercent: {
+    position: 'absolute',
+    ...typeScale.caption,
+    color: colors.label,
+    fontVariant: ['tabular-nums'],
   },
-  progressFill: { height: '100%', backgroundColor: colors.accent, borderRadius: radius.pill },
   cancelButton: { alignItems: 'center', paddingVertical: spacing.md },
   cancelText: { ...typeScale.subhead, color: colors.accent, fontWeight: '600' },
 });

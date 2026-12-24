@@ -1,4 +1,4 @@
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { StyleSheet, Text, View } from 'react-native';
 
 import { colors, radius, spacing, type as typeScale } from '../../theme';
@@ -40,6 +40,8 @@ export function EmptyState({ icon, title, body, actionLabel, onAction, actionIco
 const styles = StyleSheet.create({
   card: {
     backgroundColor: colors.card,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.separator,
     borderRadius: radius.lg,
     paddingVertical: spacing.xxl,
     paddingHorizontal: spacing.xl,

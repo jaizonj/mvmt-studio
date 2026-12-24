@@ -1,7 +1,8 @@
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import type { ReactNode } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
+import { hapticSelection } from '../lib/haptics';
 import { colors, radius, spacing, type as typeScale } from '../theme';
 
 /**
@@ -36,8 +37,11 @@ export function CollapsibleSection({
   return (
     <View style={styles.section}>
       <Pressable
-        style={styles.header}
-        onPress={onToggle}
+        style={({ pressed }) => [styles.header, pressed && styles.headerPressed]}
+        onPress={() => {
+          hapticSelection();
+          onToggle();
+        }}
         accessibilityRole="button"
         accessibilityLabel={accessibilityLabel ?? `${title} section`}
         accessibilityState={{ expanded: open }}>
@@ -61,6 +65,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: spacing.sm,
     backgroundColor: colors.card,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.separator,
     borderRadius: radius.md,
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
@@ -68,6 +74,7 @@ const styles = StyleSheet.create({
   },
   title: { ...typeScale.headline, color: colors.label, fontSize: 17 },
   summary: { ...typeScale.footnote, color: colors.labelSecondary, flex: 1, textAlign: 'right' },
+  headerPressed: { opacity: 0.7 },
   body: { gap: spacing.sm, marginTop: spacing.sm },
   bodyHidden: { display: 'none' },
 });

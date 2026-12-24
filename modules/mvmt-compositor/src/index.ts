@@ -2,6 +2,11 @@ import { requireNativeView, requireOptionalNativeModule } from 'expo';
 import { createElement, type ComponentType } from 'react';
 import type { ViewStyle } from 'react-native';
 
+// Matte-cache recipe single source (src/lib/matteCache.ts); the
+// Swift engine mirrors it and tests/matte-cache.test.cjs fails on
+// drift. Bridge defaults below read from it — no second literals.
+import { PERSON_MASK_RECIPE } from '../../../src/lib/matteCache';
+
 /**
  * MvmtCompositor — MVMT Studio's native media engine (iOS only).
  *
@@ -15,6 +20,408 @@ import type { ViewStyle } from 'react-native';
  * linked — `isCompositorAvailable()` is false and every function throws
  * or no-ops with a clear error instead of crashing.
  */
+
+/**
+ * Person-masking background for ONE clip (Editor → Background): the
+ * engine segments the person out of the clip and composites them
+ * over this background. Resolved by src/lib/backgrounds.ts from the
+ * take's stored TakeBackground — catalog entries with bundled
+ * artwork arrive as catalogId + the entry's require()d still/loop
+ * resolved to a local file `uri` (expo-asset, src/lib/backgrounds.ts)
+ * + gradient colours/poster title as the fallback plate; user
+ * media as a sandbox `uri`. Absent on a clip = no masking,
+ * original footage. Consumed natively by the Transitions.swift
+ * per-clip stage (preview + export first pass, same code): the
+ * person is cut out with the PRECOMPUTED per-take mask cache
+ * (preparePersonMasksNative; live segmentation only as interim
+ * fallback while a cache prepares), refined through
+ * MaskEdgeRefiner (levels/core/guided-snap/choke/feather/
+ * despill/light-wrap), and composited over this plate BEFORE
+ * any transition blend.
+ */
+export interface CompositeClipBackground {
+  kind:
+    | 'location'
+    | 'poster'
+    | 'video'
+    | 'photo'
+    | 'solid'
+    | 'gradient'
+    | 'blurred'
+    | 'transparent'
+    | 'clip';
+  /** Catalog id for bundled locations/posters. */
+  catalogId?: string;
+  /** file:// URI: user video/photo/poster image, or a bundled
+   *  catalog still/animated loop resolved via expo-asset. Native
+   *  picks the video plate by kind 'video' or mp4/mov/m4v
+   *  extension, so bundled loops keep their picker kind. */
+  uri?: string;
+  /** Fallback gradient, top → bottom (#RRGGBB) — rendered only
+   *  when no `uri` plate loads; never black. */
+  gradientTop?: string;
+  gradientBottom?: string;
+  /** Poster title text, drawn on the gradient fallback plate
+   *  only — never over loaded artwork. */
+  posterTitle?: string;
+  /** Solid plate colour (#RRGGBB, kind 'solid'); for kind
+   *  'transparent' the solid colour EXPORT builds render (the
+   *  MP4 writer carries no alpha). */
+  color?: string;
+  /** Two-colour gradient plate (kind 'gradient'). */
+  gradientStart?: string;
+  gradientEnd?: string;
+  gradientDirection?: 'vertical' | 'horizontal' | 'diagonal' | 'diagonal-up';
+  /** Blurred-original plate (kind 'blurred'): blur + dim amounts
+   *  0..1 applied to the clip's own frame behind the sharp
+   *  masked person. */
+  blurAmount?: number;
+  dimAmount?: number;
+  /** Timeline-clip plate (kind 'clip'): source take id, for
+   *  identity/diagnostics — the plate itself is `uri`, resolved
+   *  by JS from the take reference and sampled like user video. */
+  sourceTakeId?: string;
+  /** Kind 'transparent' only: render the checkerboard plate in
+   *  PREVIEW builds. Export builds ignore it and render the
+   *  solid `color` fallback — preview/export differ here by
+   *  design and the UI discloses it before rendering. */
+  transparentPreview?: boolean;
+  /** Mask Edge slider, -2 (tight) .. +2 (soft), default 0. Native
+   *  resolves it to choke/feather radii in MaskEdgeQuality.swift
+   *  (MaskEdgeResolved) — preview and export identically. */
+  edge: number;
+  /** Light match 0..1: edge light wrap only (wrap =
+   *  lightMatch x 0.5 unless edgeDetail.wrap overrides).
+   *  Subject colour match is composite.colorMatch. */
+  lightMatch: number;
+  /** Pro edge overrides (BackgroundPanel "Edge detail"), SPARSE:
+   *  absent field = spec default, absent object = untouched edge
+   *  (payload byte-identical to pre-expansion). Mirrors EdgeDetail
+   *  in src/lib/maskEdge.ts; native record
+   *  CompositeEdgeDetailRecord (Transitions.swift) maps them onto
+   *  MaskEdgeParams. contract: extra choke px@1080w, −2 (expand)
+   *  ..+2 (contract), default 0. soften: feather-sigma multiplier
+   *  0..2, default 1. decontaminate: despill strength 0..1,
+   *  default 0.8. snap: guided-snap strength 0..1, default 1.
+   *  wrap: light-wrap amount 0..1 SEPARATE from lightMatch —
+   *  absent = derived clamp(lightMatch)×0.5 (historical), present
+   *  = absolute. */
+  edgeDetail?: {
+    contract?: number;
+    soften?: number;
+    decontaminate?: number;
+    snap?: number;
+    wrap?: number;
+  };
+  /** Pro compositing match (BackgroundPanel "Composite"):
+   *  ABSENT = OFF (pre-existing projects unchanged); present
+   *  = absent fields take subtle defaults (shadow 0.35 /
+   *  shadowOffset 0.35 / colorMatch 0.3), new backgrounds
+   *  stamp them explicitly. Mirrors
+   *  BackgroundCompositeConfig in src/lib/compositeMatch.ts;
+   *  native CompositeMatchRecord + ProCompositor
+   *  (CompositeMatch.swift) render contact/ambient shadow
+   *  from the matte and plate-temperature gains on the person.
+   *  Light wrap is edgeDetail.wrap, not duplicated here. */
+  composite?: {
+    shadow?: number;
+    shadowOffset?: number;
+    colorMatch?: number;
+  };
+  /** Masked-person scale (Editor → Frame), 0.5..1.6, default 1. */
+  personScale?: number;
+  /** Person offset, fractions of canvas w/h (+right/+down). */
+  personOffsetX?: number;
+  personOffsetY?: number;
+  /** Background plate fit: 'fill' (crop, default) | 'fit' (letterbox). */
+  backgroundFit?: 'fill' | 'fit';
+  /** Seamless-loop period (seconds) for bundled animated
+   *  backgrounds (kind 'poster' + bundled mp4 `uri`, catalog
+   *  animated-* in src/lib/backgrounds.ts). Native reads the
+   *  plate on the poster-run-local clock and wraps sampling
+   *  bucket-exactly at this period, so the loop never restarts
+   *  at a cut and never holds its last frame. Absent = not a
+   *  loop plate (user video loops by its own duration,
+   *  clip-local, as before). */
+  loopSeconds?: number;
+  /** Effective animated-loop speed 0.25..2 (slider speed, or the
+   *  beat-sync-quantized value — src/lib/loopSpeed.ts). Sent
+   *  explicitly with loopSeconds, even at 1. Native plate phase
+   *  = runLocalClock * amount * loopSpeed modulo loopSeconds
+   *  (amount = morph/bloom; 1 settled, 0 frozen poster frame)
+   *  (Transitions.swift videoBackgroundFrame); the same value
+   *  rides poster.speed for the shader layer — one speed. */
+  loopSpeed?: number;
+  /** Precomputed-mask recipe the take's cache was built with
+   *  (preparePersonMasksNative). Must match or the stage finds
+   *  no cache and falls back to live segmentation. Defaults
+   *  15 fps / 'auto' (HQ ladder; matteCache.ts recipe, emitted
+   *  explicitly by backgrounds.ts). */
+  maskFps?: number;
+  maskQuality?: PersonMaskQuality;
+  /** Stored mask short edge of the recipe (540 standard, 1080
+   *  Max hi-res — src/lib/exportTiers.ts). Part of the cache key;
+   *  absent = 540. */
+  maskShortEdge?: number;
+  /** Moving-poster animation; only when kind is 'poster'. All
+   *  motion is a pure function of composition/clip time
+   *  (Ken Burns zoom/pan, parallax + person counter-parallax,
+   *  grain/light sweep, beat pulse) — preview == export. */
+  poster?: {
+    /** Slow pan/zoom drift amount, 0..1. */
+    drift: number;
+    grainLightSweep: boolean;
+    beatPulse: boolean;
+    /** Decor-element parallax drift 0..1, subtle (default 0.25). */
+    elementDrift: number;
+    /** Beat-pulse strength 0..1, subtle-capped natively (~2% scale). */
+    beatPulseAmount: number;
+    /** Parallax amplitude 0..1; absent = elementDrift. */
+    parallax?: number;
+    /** Song tempo for the beat pulse; absent = no pulse. */
+    bpm?: number;
+    /** Phase-clock seconds of a beat. */
+    beatOffsetSeconds?: number;
+    /** Master animate switch, resolved by JS (absent stored =
+     *  true). false = still plate: shader layer off and loop
+     *  plates freeze on their poster frame. */
+    animate?: boolean;
+    /** JS-driven shader morph amount 0..1 (preview switch);
+     *  omit in export so the native bloom ramp plays. */
+    animationAmount?: number;
+    /** Effective animation speed 0.25..2 — the ONE speed slider:
+     *  shader phase clock here, loop plate phase via loopSpeed
+     *  (same value). Resolved by JS, absent = 1. */
+    speed?: number;
+    /** Bloom-in duration seconds (JS-resolved, default 0.8). */
+    bloomSeconds?: number;
+    /** Shader glow/depth/shimmer/halftone strengths 0..1
+     *  (native defaults when absent). */
+    glow?: number;
+    depth?: number;
+    shimmer?: number;
+    halftone?: number;
+    /** Beat-sync was applied to speed/loopSpeed (informational;
+     *  native only reads the effective speed). */
+    beatSync?: boolean;
+  };
+  /** Poster/stencil person render mode over this plate; absent =
+   *  person as filmed. Translated from the stored config by
+   *  personRenderPayload (src/lib/posterStencil.ts — the single
+   *  JS→native translation point), rendered natively by
+   *  PosterStencil.swift through the core/soft matte. */
+  render?: CompositePersonRender;
+  /** Layered person-effect stack (<= 3, bottom first), sent ONLY
+   *  for a real stack — a legacy single effect / equivalent
+   *  one-layer stack collapses to `render` above, byte-identical
+   *  (personEffectPayload, src/lib/posterStencil.ts). Each layer's
+   *  render block is translated by personRenderPayload, the same
+   *  single translation point. Native chains the layers through
+   *  PosterStencilRenderer, blending each premultiplied subject
+   *  over the accumulated frame (alpha-weighted; plate outside
+   *  the matte untouched). When present it is authoritative and
+   *  `render` is omitted. */
+  renderLayers?: CompositePersonEffectLayer[];
+  /** Keyframe automation for this clip (docs/KEYFRAMES.md):
+   *  sparse song-frame tracks the native stage evaluates per
+   *  frame (personScale / effectIntensity / posterGlow /
+   *  posterDepth / edge / lightMatch). Stamped per segment by
+   *  edlToCompositeRequest with the segment's song frame; absent
+   *  = every param static (byte-identical legacy payload). Speed
+   *  keyframes never ride here — JS resolves them at the segment
+   *  frame into clip.speed. */
+  keyframes?: CompositeKeyframes;
+  /** Matte engine override (src/lib/chromaKey.ts, rendered by
+   *  ChromaKey.swift in the same per-clip stage): absent = AI
+   *  person segmentation only; 'chroma' = colour key only (no
+   *  AI mask read); 'combined' = chroma matte intersect/union
+   *  the AI matte. Sent fully resolved, identical in preview
+   *  and export; the resulting matte feeds MaskEdgeRefiner
+   *  exactly like the AI matte. */
+  keying?: CompositeKeying;
+}
+
+/** One layer of a person-effect stack (mirrors
+ *  PersonEffectLayerRecord in ios/Transitions.swift). */
+export interface CompositePersonEffectLayer {
+  render: CompositePersonRender;
+  /** Layer opacity 0..1 (multiplies subject alpha). */
+  opacity: number;
+  blend: 'normal' | 'screen' | 'multiply' | 'overlay';
+}
+
+/** Keyframe tracks for one clip (mirrors KeyframesRecord in
+ *  ios/Transitions.swift; spec src/lib/keyframes.ts). Keys are
+ *  song frames; the stage evaluates at
+ *  songFrameAtClipStart + (compositionTime - clipStart) * fps. */
+export interface CompositeKeyframes {
+  /** Project fps the song frames are counted at (30). */
+  fps: number;
+  /** Song frame at this segment's timeline start
+   *  (regionStartFrame + timelineStartFrame). */
+  songFrameAtClipStart: number;
+  keys: CompositeKeyframe[];
+}
+
+export interface CompositeKeyframe {
+  param:
+    | 'personScale'
+    | 'effectIntensity'
+    | 'posterGlow'
+    | 'posterDepth'
+    | 'edge'
+    | 'lightMatch';
+  /** Song frame (integer >= 0). */
+  frame: number;
+  value: number;
+  /** Curve arriving at this key from the previous one. */
+  easing: 'linear' | 'ease-in' | 'ease-out' | 'ease-in-out' | 'hold';
+}
+
+/** Chroma-key config for one clip's background (mirrors
+ *  KeyingRecord in ios/ChromaKey.swift field-for-field).
+ *  Native clamps every field again defensively. */
+export interface CompositeKeying {
+  mode: 'chroma' | 'combined';
+  /** Key colour (#RRGGBB): green/blue preset or custom. */
+  keyColor: string;
+  /** Hue-deviation tolerance 0..1 (default 0.35). */
+  tolerance: number;
+  /** Alpha-ramp width past the tolerance 0..1 (default 0.35). */
+  softness: number;
+  /** Spill suppression strength 0..1 (default 0.7). */
+  spill: number;
+  /** Shadow preservation 0..1 (default 0.4; 0 keys shadows out). */
+  shadow: number;
+  /** Combined-mode combination (ignored in chroma mode). */
+  combine: 'intersect' | 'union';
+}
+
+/**
+ * How the masked person is rendered over the background plate
+ * (mirrors PersonRenderRecord in ios/PosterStencil.swift
+ * field-for-field; the Swift file header is the exact contract).
+ * This is the NATIVE vocabulary — the stored/UI config
+ * (src/lib/posterStencil.ts PersonRenderConfig) uses different
+ * mode ids ('neon-outline'/'ink-splatter'/'echo-clone') and
+ * per-mode prefixed fields, and personRenderPayload there is the
+ * single translation point into this shape. Never send a stored
+ * config across the bridge as-is.
+ * 'silhouette' = solid `color`; 'stencil' = luminance posterized
+ * into `levels` bands around `threshold`, mapped
+ * shadow→highlight; 'duotone' = smooth shadow→highlight;
+ * 'posterize' = bands over the exact `palette` stops (2..8;
+ * shadow/mid/highlight carry nearest stops for the fallback
+ * 3-stop ramp when palette is empty/short);
+ * 'halftone' = dot grid (ink `color`, paper `highlightColor`
+ * when `paperFill`); 'neon' = outline ring + glow in `color`
+ * around the filmed subject (`filmedSubject`), or a dark
+ * `shadowColor` / hollow interior when filmedSubject is false;
+ * 'rgb-split' = matte-gated channel offset;
+ * 'splatter' = filmed subject (or stencil ramp when
+ * filmedSubject is false) with hash-dissolved edge + ink
+ * droplets (`color`); 'sticker' = filmed subject in an outline
+ * ring (`color`), drop shadow `shadowStrength`;
+ * 'echo' = filmed subject over offset silhouette clones
+ * (`color`, nearest-clone opacity `echoOpacity`, fading
+ * ×`echoDecay` per step).
+ * Every field is required: app payloads always send the uniform
+ * fully-resolved block (native record defaults exist only for
+ * hand-built/legacy requests, where absent fields default).
+ * Native clamps every field again defensively. Pixel params are
+ * authored at a 1080-wide canvas and scaled natively; angles are
+ * screen-space degrees (0 = frame right, positive toward frame
+ * bottom).
+ */
+export interface CompositePersonRender {
+  mode:
+    | 'silhouette'
+    | 'stencil'
+    | 'duotone'
+    | 'posterize'
+    | 'halftone'
+    | 'neon'
+    | 'rgb-split'
+    | 'splatter'
+    | 'sticker'
+    | 'echo';
+  /** Primary effect colour (#RRGGBB): silhouette fill, halftone
+   *  ink, neon line/glow, splatter droplets, sticker outline,
+   *  echo clones. */
+  color: string;
+  /** Ramp shadow colour / neon dark interior (#RRGGBB);
+   *  posterize = darkest palette stop. */
+  shadowColor: string;
+  /** Posterize fallback-ramp mid colour (#RRGGBB) = palette
+   *  stop nearest 0.5. */
+  midColor: string;
+  /** Ramp highlight / halftone paper colour (#RRGGBB);
+   *  posterize = lightest palette stop. */
+  highlightColor: string;
+  /** Exact posterize palette stops, darkest → lightest,
+   *  #RRGGBB each, 2..8. Read only in posterize mode; empty
+   *  falls back to the shadow→mid→highlight ramp. */
+  palette: string[];
+  /** Luminance pivot 0..1. */
+  threshold: number;
+  /** Contrast around the threshold, 0.25..4. */
+  contrast: number;
+  /** Posterize bands: stencil/splatter 2..8, posterize 2..12
+   *  (app sends 2..8). */
+  levels: number;
+  /** Band-edge anti-aliasing, fraction of one band, 0..0.5. */
+  softness: number;
+  /** Swap shadow/highlight; halftone flips dot coverage. */
+  invert: boolean;
+  /** Subject opacity over the plate, 0..1. */
+  opacity: number;
+  /** Halftone dot cell px @1080w, 4..48. */
+  halftoneScale: number;
+  /** Halftone grid rotation degrees, -90..90. */
+  halftoneAngle: number;
+  /** Halftone paper-filled dot gaps inside the matte. */
+  paperFill: boolean;
+  /** Neon ring / sticker outline px @1080w, 0..48
+   *  (0 = no sticker outline). */
+  outlineWidth: number;
+  /** Neon glow, legacy single-knob approximation 0..1 — used
+   *  only when glowRadius/glowIntensity are absent natively
+   *  (sentinel defaults); app payloads carry the exact pair. */
+  glowStrength: number;
+  /** Neon glow falloff radius px @1080w, 0..80 (0 = no glow). */
+  glowRadius: number;
+  /** Neon glow strength at the ring, 0..1. */
+  glowIntensity: number;
+  /** Neon transparent interior (ignored when filmedSubject). */
+  hollow: boolean;
+  /** Neon/splatter subject is the person as filmed (app
+   *  payloads: true; false = dark neon interior / stencil-ramp
+   *  splatter subject, the pre-reconciliation native look). */
+  filmedSubject: boolean;
+  /** RGB-split offset px @1080w, 0..64. */
+  splitAmount: number;
+  /** RGB-split direction degrees, -180..180. */
+  splitAngle: number;
+  /** Splatter noise cell px @1080w, 4..64. */
+  splatterScale: number;
+  /** Splatter dissolve/droplet amount 0..1. */
+  splatterAmount: number;
+  /** Splatter hash seed, integer 0..9999. */
+  seed: number;
+  /** Echo clone count, integer 1..6. */
+  echoCount: number;
+  /** Echo clone step px @1080w, 0..170. */
+  echoOffset: number;
+  /** Echo clone direction degrees, -180..180. */
+  echoAngle: number;
+  /** Echo opacity fade multiplier per step, 0.1..0.95
+   *  (app sends the JS factor 0.65). */
+  echoDecay: number;
+  /** Echo nearest-clone opacity 0..1, exact. */
+  echoOpacity: number;
+  /** Sticker drop-shadow strength 0..1 (app sends 0). */
+  shadowStrength: number;
+}
 
 export interface CompositeClipInput {
   /** Clip source: a `file://` URI or an absolute file path. */
@@ -47,6 +454,91 @@ export interface CompositeClipInput {
   transitionInKind?: 'dip' | 'crossfade';
   /** Effective half-width of the transition, seconds. */
   transitionInHalfSeconds?: number;
+  /**
+   * True catalog id chosen in the transition inspector
+   * (src/lib/transitions.ts — 32 classic/music/masked entries).
+   * `transitionInKind` above is the renderable fallback the
+   * current Swift builder understands (dip, else crossfade);
+   * when the builder learns the catalog kernels it should prefer
+   * this id + the resolved fields below (spec
+   * docs/TRANSITION-ENGINE.md §3.2); the Swift builder prefers it
+   * and routes the boundary through the GPU transition engine,
+   * keeping `transitionInKind` as the legacy fallback spelling.
+   */
+  transitionInStyleKind?: string;
+  /** Complete resolved catalog params (+ intensity/direction). */
+  transitionInParams?: Record<string, number | string | boolean>;
+  /** Same params as JSON — the form the Swift Record consumes
+   *  (Expo records have no mixed-value dictionary field). */
+  transitionInParamsJson?: string;
+  /** Resolved progress curve name. */
+  transitionInEasing?: string;
+  transitionInMotionBlur?: number;
+  transitionInFocalX?: number;
+  transitionInFocalY?: number;
+  transitionInColorHex?: string;
+  /** Beat-aligned peak offset from the boundary, EDL frames
+   *  (absent = peak on the boundary). */
+  transitionInPeakOffsetFrames?: number;
+  /** Deterministic noise seed for glitch/burn-style kernels. */
+  transitionInSeed?: number;
+  /** Effect strength 0..1 (inspector Intensity slider). */
+  transitionInIntensity?: number;
+  /** Travel direction for slide / push / whip. */
+  transitionInDirection?: 'left' | 'right' | 'up' | 'down';
+  /** Auto Mode picked this transition (kind already resolved). */
+  transitionInAuto?: boolean;
+  /**
+   * Background mode across this clip's entry boundary
+   * (transitions.ts): 'continuity' = stable location, one shared
+   * background holds still while only the performer transitions;
+   * 'person-only' / 'background-only' / 'background-cut' are the
+   * other masked modes. Absent = 'with-clip' (the background
+   * transitions with the clip). Sent even on a hard cut — it is a
+   * boundary property, not an effect property.
+   */
+  transitionBackgroundMode?: 'with-clip' | 'continuity' | 'person-only' | 'background-only' | 'background-cut';
+  /**
+   * Location jump-cut on the beat: swap the background location
+   * hard on the beat nearest the boundary instead of blending.
+   * `locationJumpCutOffsetFrames` is that beat's offset from the
+   * boundary in EDL frames (negative = just before the cut).
+   */
+  locationJumpCutOnBeat?: boolean;
+  locationJumpCutOffsetFrames?: number;
+  /** Person-masking background for this clip; absent = None. */
+  background?: CompositeClipBackground;
+  /**
+   * This clip's OWN resolved look (per-take look, stamped by
+   * withPerTakeLooks in src/lib/backgrounds.ts). Only read when
+   * `lookIsOverride` is true: then it REPLACES the request-level
+   * `look` (the project grade) for this clip's span, and null is
+   * an explicit no-grade (the take's Original) even when the
+   * project is graded. Absent/false `lookIsOverride` = inherit
+   * the request grade, the historical behaviour.
+   */
+  look?: ResolvedLookParams | null;
+  /** True = `look` above (incl. null) overrides the request grade. */
+  lookIsOverride?: boolean;
+  /** Stable take id the precomputed mask cache is keyed by
+   *  (preparePersonMasksNative must use the same id). */
+  takeId?: string;
+  /**
+   * Person placement for this clip (Editor → Frame), resolved
+   * segment > take > project by src/lib/edl.ts: subject scale
+   * 0.5..1.6 and offsets as fractions of canvas width/height
+   * (+right/+down). The builder folds it into the clip's layer
+   * transform ONCE — with a masking background that layer is the
+   * cut-out person (the background plate stays full-canvas and
+   * untransformed); without one it reframes the whole clip.
+   * Absent = identity, the historical aspect-fill transform.
+   * (CompositeClipBackground carries the same fields for the
+   * background payload; the clip-level fields win and the
+   * transform is never applied twice.)
+   */
+  personScale?: number;
+  personOffsetX?: number;
+  personOffsetY?: number;
   /** When true, the clip's own audio is dropped entirely. */
   muted: boolean;
   /** Volume of the clip's own audio when not muted (0–1). */
@@ -194,9 +686,22 @@ export interface CompositeRequest {
   /** Output canvas height in pixels. Default 1920. */
   canvasHeight?: number;
   /**
-   * Requested frame rate. Default 30 (the EDL grid); the native
-   * builder floors the composition's render grid at 60fps, so this
-   * never lowers the render cadence below 60.
+   * Output aspect mode ('9:16' | '16:9' | '4:5' | '1:1' |
+   * '21:9'). Absent = '9:16' (historical). JS sends the mode's
+   * exact export canvas in canvasWidth/Height (1080×1920 /
+   * 1920×1080 / 1080×1350 / 1080×1080 / 2520×1080, tier-scaled
+   * for Balanced/Small); the builder uses it to validate/repair
+   * the canvas ratio and for overlay safe areas, never to
+   * override a tier-scaled canvas back to full size.
+   */
+  aspect?: '9:16' | '16:9' | '4:5' | '1:1' | '21:9';
+  /**
+   * Requested frame rate. Default 30 (the EDL grid). The native
+   * builder renders EXACTLY this cadence
+   * (videoComposition.frameDuration = 1/frameRate) — there is no
+   * native 60fps floor (that floor was reverted with the Edit-screen
+   * crash fix). Callers that want 60 must ask for it: High/TikTok
+   * exports do, and NativePreview floors preview requests at 60.
    */
   frameRate?: number;
   /** Caller-chosen id for progress events + cancellation. Optional. */
@@ -250,6 +755,18 @@ export interface CompositeRequest {
   /** Codec for the size-control transcode. Default 'h264'. */
   exportCodec?: 'h264' | 'hevc' | null;
   /**
+   * HQ export tier (docs/HQ-EXPORT.md, src/lib/exportTiers.ts) —
+   * RENDER-ONLY. 'standard'/absent = historical single pass.
+   * 'hq' = multi-pass: clean stage, then grade+lyrics+watermark
+   * burn-in pass at exportVideoBitrate. 'max' = hq plus a
+   * supersampled stage (exportSupersample) Lanczos-downscaled to
+   * canvasWidth/Height in pass 2. A failed pass 2 on hq/max fails
+   * the export visibly instead of delivering the clean stage.
+   */
+  exportTier?: 'standard' | 'hq' | 'max' | null;
+  /** Stage supersample factor per axis (Max: 1.25). Absent = 1. */
+  exportSupersample?: number | null;
+  /**
    * Auto volume: when true, the engine measures the master song's
    * loudness (K-weighted LUFS + sample peak, BS.1770-style) and gains
    * the song inside the composition to the platform level (−14 LUFS,
@@ -261,18 +778,46 @@ export interface CompositeRequest {
    */
   normalizeVolume?: boolean;
   /**
-   * Extra Styles 2.0 scene handle (docs/EXTRA-STYLES-2.0.md §6):
-   * the handle returned by `prepareExtraStyleScene`. When set, the
-   * preview composition renders the scene through
-   * ExtraStylesCompositor (grade folded in); the export render
-   * applies the scene in its post-render transcode instead — the
-   * proven transcode slot, not a direct export-composition
-   * attachment (the direct path is unproven alongside the
-   * animation tool; the transcode slot already combines a custom
-   * compositor with the tool). Absent = no 2.0 scene, exactly as
-   * before.
+   * Before/after compare INITIAL state (Editor → Scene, src/lib/
+   * previewCompare.ts) — PREVIEW-ONLY. createPreview seeds the new
+   * preview's live compare state from it (so a rebuild mid-compare
+   * never flashes the composite); later changes go through
+   * setPreviewCompare on the existing preview, never a rebuild.
+   * renderVideo strips this field before the bridge and the native
+   * builder installs compare state only on preview builds, so an
+   * export can never render original/matte/split. Absent = off.
    */
-  extraStyleSceneHandle?: string | null;
+  previewCompare?: PreviewComparePayload | null;
+  /**
+   * Animate-switch morph INITIAL state — PREVIEW-ONLY, same
+   * discipline as previewCompare: createPreview seeds the new
+   * preview's live morph state from it (a rebuild mid-morph
+   * never flashes the un-morphed poster); later amount updates
+   * go through setPreviewPosterMorph at rAF rate, never a
+   * rebuild. renderVideo strips it and the native builder
+   * installs morph state only on preview builds, so export
+   * always renders the animate bool + native per-run bloom.
+   * Absent = no morph.
+   */
+  previewPosterMorph?: PreviewPosterMorphPayload | null;
+}
+
+/** Scene-tab compare state as it crosses the bridge. 'original' =
+ *  unmasked footage, 'matte' = refined alpha as B/W, 'split' =
+ *  original left of `splitX` (fraction of canvas width), composite
+ *  right, in the same staged frame. */
+export interface PreviewComparePayload {
+  mode: 'off' | 'original' | 'matte' | 'split';
+  splitX: number;
+}
+
+/** Animate-switch morph state as it crosses the bridge:
+ *  amount 0..1 (0 = frozen poster frame / exact still, 1 =
+ *  full animation; native scales plate clock + drift by it),
+ *  scoped to takeIds (empty = every poster clip). */
+export interface PreviewPosterMorphPayload {
+  amount: number;
+  takeIds: string[];
 }
 
 /**
@@ -324,6 +869,11 @@ export interface CompositeResult {
    * the song couldn't be measured, or it counted as silence.
    */
   appliedGainDb?: number | null;
+  /** Tier that actually rendered the delivered file (echoed from
+   *  the request after pass 2 succeeded; absent in older builds). */
+  appliedExportTier?: string | null;
+  /** Stage supersample actually applied (Max: 1.25). */
+  appliedSupersample?: number | null;
 }
 
 /** Measured facts about a media file, from the native inspector. */
@@ -494,50 +1044,87 @@ export interface PreviewStatusEvent {
   message?: string;
 }
 
-// ---------------------------------------------------------------------------
-// Extra Styles 2.0 — scene-build input (docs/EXTRA-STYLES-2.0.md
-// §3.2). The ONE structured record the scene engine takes: lyric
-// lines + words in COMPOSITION seconds, stored intelligence copied
-// through unconditionally (no activation gate — the v1 Emoji Story
-// failure), params as one JSON string. The native side builds the
-// scene graph from this; per-frame evaluation never crosses the
-// bridge.
-// ---------------------------------------------------------------------------
-
-export interface ExtraStyleSceneWordInput {
-  text: string;
-  startSeconds: number;
-  endSeconds: number;
-}
-
-export interface ExtraStyleSceneLineInput {
-  text: string;
-  startSeconds: number;
-  endSeconds: number;
-  words?: ExtraStyleSceneWordInput[];
-  emoji?: string;
-  tone?: string;
-  emphasisWordIndices?: number[];
-  semanticTags?: string[];
-}
-
-export interface ExtraStyleSceneBuildInput {
-  styleId: string;
-  paramsJson: string;
-  layersJson?: string | null;
-  lines: ExtraStyleSceneLineInput[];
-  seed: number;
-  canvasWidth: number;
-  canvasHeight: number;
-  durationFrames: number;
-  fps?: number;
-  automationJson?: string | null;
-  maskRefJson?: string | null;
-}
-
 type Listener<T> = (event: T) => void;
 interface Subscription {
   remove(): void;
+}
+
+/**
+ * Person-mask precompute (Editor -> Background): masks are computed
+ * OFFLINE per take — Vision segmentation sampled at `fps` (default
+ * 15) at 540x960, stabilized (bidirectional motion-compensated EMA),
+ * optical-flow intermediates baked to 2x fps (30), cached on disk as
+ * an HEVC mask video (~1-4 MB per 30 s take) keyed by take id +
+ * source hash. Preview and export read the same cache; mask lookup
+ * is by TAKE-LOCAL SOURCE TIME only. See
+ * docs/audits/mask-temporal-stability.md and src/lib/personMasks.ts
+ * (queue + progress hook + triggers).
+ */
+export type PersonMaskQuality = 'auto' | 'balanced' | 'accurate' | 'fast';
+
+/** Sparse quality mode (absent = 'auto'): auto = HQ ladder
+ *  (instance union iOS 17+ / semantic accurate below),
+ *  hq = pin semantic accurate, live = pin semantic fast.
+ *  Resolved to PersonMaskQuality in personMasks.ts. */
+export type PersonMaskQualityMode = 'auto' | 'live' | 'hq';
+
+export type PersonMaskStage =
+  | 'queued'
+  | 'segmenting'
+  | 'paused-thermal'
+  | 'stabilizing'
+  | 'baking'
+  | 'cached'
+  | 'done'
+  | 'cancelled'
+  | 'failed'
+  | 'deferred-low-power';
+
+export interface PersonMaskProgressEvent {
+  takeId: string;
+  /** 0..1 across segmenting/stabilizing/baking. */
+  progress: number;
+  stage: PersonMaskStage;
+}
+
+export interface PersonMaskStatus {
+  status: 'ready' | 'preparing' | 'missing';
+  progress?: number;
+  stage?: PersonMaskStage;
+  sampleCount?: number;
+  frameCount?: number;
+  /** Segmentation sample rate the cache was built with. */
+  fps?: number;
+  /** Baked mask rate (2x sample rate). */
+  bakedFps?: number;
+  quality?: PersonMaskQuality;
+  /** Stored mask short edge of the recipe (540 / 1080 Max). */
+  maskShortEdge?: number;
+  /** Which ladder rung produced the samples, by count
+   *  (instance / instance+crowd-semantic / semantic-* /
+   *  empty-verified) — diagnostics, absent on old caches. */
+  segmentationSources?: Record<string, number>;
+  width?: number;
+  height?: number;
+  durationSeconds?: number;
+  cacheBytes?: number;
+  maskVideoUri?: string;
+  cached?: boolean;
+}
+
+export interface PersonMaskPrepareOptions {
+  /** Segmentation sample rate, 5..30 (default 15 -> baked 30). */
+  fps?: number;
+  /** Vision quality tier (default 'auto', the HQ ladder). */
+  quality?: PersonMaskQuality;
+  /** Sparse mode sugar for quality (auto/live/hq); an explicit
+   *  quality wins. Absent = auto. */
+  qualityMode?: PersonMaskQualityMode;
+  /** Stored mask short edge (540 standard; 1080 = Max hi-res
+   *  recipe, src/lib/exportTiers.ts). Part of the cache key. */
+  maskShortEdge?: number;
+  /** Defer instead of running in Low Power Mode. */
+  deferInLowPower?: boolean;
 }
 
 interface NativeMvmtCompositorModule {
@@ -575,32 +1162,54 @@ interface NativeMvmtCompositorModule {
   setCaptureStabilization(enabled: boolean): Promise<void>;
   setCaptureExposureLock(enabled: boolean): Promise<void>;
   createPreview(request: CompositeRequest): Promise<string>;
+  setPreviewQualityMode?(mode: string): Promise<void>;
+  getPreviewQualityDiagnostics?(): Promise<string>;
   setPreviewPaused(previewId: string, paused: boolean): Promise<void>;
+  setPreviewCompare?(previewId: string, mode: string, splitX: number): Promise<void>;
+  setPreviewPosterMorph?(
+    previewId: string,
+    amount: number,
+    takeIdsJson: string,
+  ): Promise<void>;
   seekPreview(previewId: string, seconds: number): Promise<void>;
   releasePreview(previewId: string): Promise<void>;
-  // Extra Styles 2.0 (docs/EXTRA-STYLES-2.0.md §6.6) — the scene
-  // engine's bridge surface. All payloads are JSON strings; the
-  // scene-build input is the one structured record.
-  getExtraStyleCatalog(): Promise<string>;
-  prepareExtraStyleScene(input: ExtraStyleSceneBuildInput): Promise<string>;
-  updateExtraStyleParams(handle: string, paramsJson: string): Promise<void>;
-  prepareAudioAutomation(uri: string): Promise<string | null>;
-  prepareSubjectMasks(takeUri: string): Promise<string | null>;
-  renderExtraStylePreviewFrame(handle: string, frame: number, width: number, height: number): Promise<string | null>;
-  renderExtraStylePreviewClip(
-    handle: string,
-    width: number,
-    height: number,
-    videoUri: string,
-    durationSeconds: number,
+  preparePersonMasks?(
+    takeId: string,
+    takeUri: string,
     fps: number,
+    quality: string,
+    deferInLowPower: boolean,
+    maskShortEdge: number,
   ): Promise<string | null>;
-  releaseExtraStyleScene(handle: string): Promise<void>;
-  getExtraStyleProfile(): Promise<string>;
-  benchmarkExtraStyleNodes(): Promise<string>;
+  personMaskStatus?(
+    takeId: string,
+    takeUri: string,
+    fps: number,
+    quality: string,
+    maskShortEdge: number,
+  ): Promise<string>;
+  cancelPersonMaskPrepare?(takeId: string): Promise<void>;
+  invalidatePersonMaskCache?(takeId: string): Promise<number>;
+  prunePersonMaskCache?(maxBytes: number): Promise<string>;
+  personMaskCacheStats?(): Promise<string>;
+  pinPersonMaskCache?(
+    takeId: string,
+    takeUri: string,
+    fps: number,
+    quality: string,
+    maskShortEdge: number,
+  ): Promise<boolean>;
+  unpinPersonMaskCache?(
+    takeId: string,
+    takeUri: string,
+    fps: number,
+    quality: string,
+    maskShortEdge: number,
+  ): Promise<void>;
   addListener(eventName: 'onExportProgress', listener: Listener<ExportProgressEvent>): Subscription;
   addListener(eventName: 'onPreviewProgress', listener: Listener<PreviewProgressEvent>): Subscription;
   addListener(eventName: 'onPreviewStatus', listener: Listener<PreviewStatusEvent>): Subscription;
+  addListener(eventName: 'onPersonMaskProgress', listener: Listener<PersonMaskProgressEvent>): Subscription;
 }
 
 // Optional require: null (never throws) in Expo Go or any build where the
@@ -636,6 +1245,15 @@ export async function renderVideo(request: CompositeRequest): Promise<CompositeR
   const mod = requireModule();
   if (!request.clips || request.clips.length === 0) {
     throw new Error('MvmtCompositor.renderVideo requires at least one clip.');
+  }
+  // Export safety: previewCompare is a preview-only field (Scene-tab
+  // before/after). Strip it here so it never crosses the bridge on
+  // an export; native also ignores it on export builds (second lock).
+  if (request.previewCompare !== undefined || request.previewPosterMorph !== undefined) {
+    const stripped = { ...request };
+    delete stripped.previewCompare;
+    delete stripped.previewPosterMorph;
+    return mod.renderVideo(stripped);
   }
   return mod.renderVideo(request);
 }
@@ -1027,9 +1645,139 @@ export async function createPreview(request: CompositeRequest): Promise<string> 
   return mod.createPreview(request);
 }
 
+/**
+ * Preview quality mode (Settings → Preview quality). Preview
+ * ONLY: native adaptation sheds preview passes/canvas under
+ * thermal or measured frame-time pressure; exports always render
+ * full quality. Best-effort: no-ops in Expo Go and older builds.
+ */
+export type PreviewQualityMode = 'auto' | 'performance' | 'quality';
+
+export async function setPreviewQualityModeNative(
+  mode: PreviewQualityMode,
+): Promise<void> {
+  if (!nativeModule || typeof nativeModule.setPreviewQualityMode !== 'function') return;
+  try {
+    await nativeModule.setPreviewQualityMode(mode);
+  } catch {
+    // Older build without the function: preview stays full quality.
+  }
+}
+
+/**
+ * Measured preview frame-time counters from the native
+ * compositors (graph build + synchronous render per frame;
+ * decode/display excluded). Null when unavailable. Numbers are
+ * exactly what was counted — `previewFrames: 0` means nothing
+ * measured yet, not a rate.
+ */
+export interface PreviewQualityDiagnostics {
+  mode: PreviewQualityMode;
+  tier: 'full' | 'balanced' | 'saver';
+  canvasScale: number;
+  thermalState: string;
+  lowPowerMode: boolean;
+  previewFrames: number;
+  exportFrames: number;
+  previewEmaMs: number;
+  previewMaxMs: number;
+  previewOverBudgetFrames: number;
+  previewHistogramMs: number[];
+  tierChanges: number;
+  lastChangeReason: string;
+  memoryWarnings: number;
+}
+
+export async function getPreviewQualityDiagnosticsNative(): Promise<PreviewQualityDiagnostics | null> {
+  if (
+    !nativeModule ||
+    typeof nativeModule.getPreviewQualityDiagnostics !== 'function'
+  ) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(
+      await nativeModule.getPreviewQualityDiagnostics(),
+    );
+    if (!parsed || typeof parsed !== 'object') return null;
+    const d = parsed as Partial<PreviewQualityDiagnostics>;
+    if (typeof d.previewFrames !== 'number' || typeof d.canvasScale !== 'number') {
+      return null;
+    }
+    return {
+      mode: d.mode === 'performance' || d.mode === 'quality' ? d.mode : 'auto',
+      tier: d.tier === 'balanced' || d.tier === 'saver' ? d.tier : 'full',
+      canvasScale: Math.min(1, Math.max(0.25, d.canvasScale)),
+      thermalState: typeof d.thermalState === 'string' ? d.thermalState : 'unknown',
+      lowPowerMode: d.lowPowerMode === true,
+      previewFrames: d.previewFrames,
+      exportFrames: typeof d.exportFrames === 'number' ? d.exportFrames : 0,
+      previewEmaMs: typeof d.previewEmaMs === 'number' ? d.previewEmaMs : 0,
+      previewMaxMs: typeof d.previewMaxMs === 'number' ? d.previewMaxMs : 0,
+      previewOverBudgetFrames:
+        typeof d.previewOverBudgetFrames === 'number' ? d.previewOverBudgetFrames : 0,
+      previewHistogramMs: Array.isArray(d.previewHistogramMs)
+        ? d.previewHistogramMs.filter((n): n is number => typeof n === 'number')
+        : [],
+      tierChanges: typeof d.tierChanges === 'number' ? d.tierChanges : 0,
+      lastChangeReason:
+        typeof d.lastChangeReason === 'string' ? d.lastChangeReason : '',
+      memoryWarnings: typeof d.memoryWarnings === 'number' ? d.memoryWarnings : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function setPreviewPaused(previewId: string, paused: boolean): Promise<void> {
   if (!nativeModule) return;
   return nativeModule.setPreviewPaused(previewId, paused);
+}
+
+/**
+ * Set a live preview's before/after compare state (Scene tab:
+ * hold-to-view-original, Original/Matte/Split chips, split divider
+ * drag). Mutates the preview's native compare state in place — the
+ * next rendered frame reflects it; no composition rebuild, no
+ * playhead move. Best-effort: no-ops in Expo Go and older builds.
+ */
+export async function setPreviewCompare(
+  previewId: string,
+  compare: PreviewComparePayload,
+): Promise<void> {
+  if (!nativeModule || typeof nativeModule.setPreviewCompare !== 'function') return;
+  const splitX =
+    typeof compare.splitX === 'number' && Number.isFinite(compare.splitX)
+      ? Math.min(1, Math.max(0, compare.splitX))
+      : 0.5;
+  return nativeModule.setPreviewCompare(previewId, compare.mode, splitX);
+}
+
+/**
+ * Set a live preview's animate-switch morph amount (still and
+ * loop posters; scoped to takeIds, empty = all poster clips).
+ * Mutates the preview's native morph state in place — the next
+ * rendered frame reflects it; no composition rebuild, no
+ * playhead move. amount=null clears the morph (preview returns
+ * to the animate bool + native bloom). Best-effort: no-ops in
+ * Expo Go and older builds.
+ */
+export async function setPreviewPosterMorph(
+  previewId: string,
+  morph: PreviewPosterMorphPayload | null,
+): Promise<void> {
+  if (!nativeModule || typeof nativeModule.setPreviewPosterMorph !== 'function') return;
+  const amount =
+    morph === null
+      ? -1
+      : typeof morph.amount === 'number' && Number.isFinite(morph.amount)
+        ? Math.min(1, Math.max(0, morph.amount))
+        : -1;
+  return nativeModule.setPreviewPosterMorph(
+    previewId,
+    amount,
+    JSON.stringify(morph?.takeIds ?? []),
+  );
 }
 
 export async function seekPreview(previewId: string, seconds: number): Promise<void> {
@@ -1042,170 +1790,169 @@ export async function releasePreview(previewId: string): Promise<void> {
   return nativeModule.releasePreview(previewId);
 }
 
-// ---------------------------------------------------------------------------
-// Extra Styles 2.0 (docs/EXTRA-STYLES-2.0.md §6.6)
-//
-// The scene engine's bridge surface. Conventions follow the rest
-// of this module: the functions exist only in a linked build
-// (Expo Go → null / no-op / false), long work reports progress
-// and is cancellable by id where it applies, and nothing here
-// ever rejects where a fallback exists — a failed scene build
-// renders without a scene, never a failed preview or export.
-// ---------------------------------------------------------------------------
-
-/** The style catalog, as a JSON string (metadata only — §3.1). */
-export async function getExtraStyleCatalogJson(): Promise<string | null> {
-  if (!nativeModule || typeof nativeModule.getExtraStyleCatalog !== 'function') return null;
+function parsePersonMaskStatus(json: string | null | undefined): PersonMaskStatus | null {
+  if (typeof json !== 'string' || json.length === 0) return null;
   try {
-    const result = await nativeModule.getExtraStyleCatalog();
-    return typeof result === 'string' && result.length > 0 ? result : null;
+    const parsed = JSON.parse(json) as PersonMaskStatus;
+    return parsed && typeof parsed.status === 'string' ? parsed : null;
   } catch {
     return null;
   }
 }
 
 /**
- * Build a scene ahead of time: style id + params + lyric payload
- * + automation/mask references in, a scene handle out. Resolves
- * to the handle, or null when the build failed. This is where
- * load time lives — the caller shows honest progress.
+ * Precompute (or return the cached) person masks for a take.
+ * Cache hit resolves instantly; otherwise this runs the offline
+ * pipeline (progress via addPersonMaskProgressListener, one take
+ * at a time natively, cancellable via cancelPersonMaskPrepareNative).
+ * Resolves to the ready status, or null on failure/cancel/deferral/
+ * missing native module. Never rejects.
  */
-export async function prepareExtraStyleSceneNative(
-  input: ExtraStyleSceneBuildInput,
-): Promise<string | null> {
-  if (!nativeModule || typeof nativeModule.prepareExtraStyleScene !== 'function') return null;
+export async function preparePersonMasksNative(
+  takeId: string,
+  takeUri: string,
+  options: PersonMaskPrepareOptions = {},
+): Promise<PersonMaskStatus | null> {
+  if (!nativeModule || typeof nativeModule.preparePersonMasks !== 'function') return null;
   try {
-    const result = await nativeModule.prepareExtraStyleScene(input);
-    return typeof result === 'string' && result.length > 0 ? result : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Swap params in the compositor store without a rebuild (§6.3):
- * the composition is NOT rebuilt, playback does not restart.
- * Rejects only when the engine is missing or the handle is
- * unknown — callers treat that as "params unchanged".
- */
-export async function updateExtraStyleParamsNative(handle: string, paramsJson: string): Promise<void> {
-  const mod = requireModule();
-  if (typeof mod.updateExtraStyleParams !== 'function') {
-    throw new Error('Extra Styles are not available in this build.');
-  }
-  return mod.updateExtraStyleParams(handle, paramsJson);
-}
-
-/**
- * Audio automation for a song (§9.2): one decode + FFT pass,
- * cached per song. Resolves to the automation JSON, or null when
- * the analysis could not run. Never rejects.
- */
-export async function prepareAudioAutomationNative(uri: string): Promise<string | null> {
-  if (!nativeModule || typeof nativeModule.prepareAudioAutomation !== 'function') return null;
-  try {
-    const result = await nativeModule.prepareAudioAutomation(uri);
-    return typeof result === 'string' && result.length > 0 ? result : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Subject masks for a take (§10.2): person segmentation + face
- * detection precomputed at 2 fps, cached per take. Resolves to
- * the mask-index JSON, or null when unavailable. Never rejects.
- */
-export async function prepareSubjectMasksNative(takeUri: string): Promise<string | null> {
-  if (!nativeModule || typeof nativeModule.prepareSubjectMasks !== 'function') return null;
-  try {
-    const result = await nativeModule.prepareSubjectMasks(takeUri);
-    return typeof result === 'string' && result.length > 0 ? result : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Render one frame of a prepared scene for a card preview
- * (§12.2): the scene over a black frame at the requested size.
- * Resolves to the PNG file URI, or null. Never rejects.
- */
-export async function renderExtraStylePreviewFrameNative(
-  handle: string,
-  frame: number,
-  width: number,
-  height: number,
-): Promise<string | null> {
-  if (!nativeModule || typeof nativeModule.renderExtraStylePreviewFrame !== 'function') return null;
-  try {
-    const result = await nativeModule.renderExtraStylePreviewFrame(handle, frame, width, height);
-    return typeof result === 'string' && result.length > 0 ? result : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Render a short looping preview VIDEO of a prepared scene over a
- * background clip (Phase 3, §12.2): the scene over the clip's
- * frames, written as an H.264 mp4 the card UI loops with
- * expo-video. Resolves to the file URI, or null. Best-effort,
- * never rejects.
- */
-export async function renderExtraStylePreviewClipNative(
-  handle: string,
-  width: number,
-  height: number,
-  videoUri: string,
-  durationSeconds: number,
-  fps: number,
-): Promise<string | null> {
-  if (!nativeModule || typeof nativeModule.renderExtraStylePreviewClip !== 'function') return null;
-  try {
-    const result = await nativeModule.renderExtraStylePreviewClip(
-      handle,
-      width,
-      height,
-      videoUri,
-      durationSeconds,
-      fps,
+    const result = await nativeModule.preparePersonMasks(
+      takeId,
+      takeUri,
+      options.fps ?? PERSON_MASK_RECIPE.fps,
+      options.quality ?? PERSON_MASK_RECIPE.quality,
+      options.deferInLowPower ?? false,
+      options.maskShortEdge ?? PERSON_MASK_RECIPE.maskShortEdge,
     );
-    return typeof result === 'string' && result.length > 0 ? result : null;
+    return parsePersonMaskStatus(result);
   } catch {
     return null;
   }
 }
 
-/** Free a prepared scene + its caches. Best-effort, never rejects. */
-export async function releaseExtraStyleSceneNative(handle: string): Promise<void> {
-  if (!nativeModule || typeof nativeModule.releaseExtraStyleScene !== 'function') return;
+/** Cache status for a take without computing. Never rejects. */
+export async function personMaskStatusNative(
+  takeId: string,
+  takeUri: string,
+  options: PersonMaskPrepareOptions = {},
+): Promise<PersonMaskStatus | null> {
+  if (!nativeModule || typeof nativeModule.personMaskStatus !== 'function') return null;
   try {
-    await nativeModule.releaseExtraStyleScene(handle);
+    return parsePersonMaskStatus(
+      await nativeModule.personMaskStatus(
+        takeId,
+        takeUri,
+        options.fps ?? PERSON_MASK_RECIPE.fps,
+        options.quality ?? PERSON_MASK_RECIPE.quality,
+        options.maskShortEdge ?? PERSON_MASK_RECIPE.maskShortEdge,
+      ),
+    );
   } catch {
-    // A stale handle is not an error worth surfacing.
+    return null;
   }
 }
 
-/** Render-time profiler log (§13.1): ms/frame per style, as JSON. */
-export async function getExtraStyleProfileJson(): Promise<string | null> {
-  if (!nativeModule || typeof nativeModule.getExtraStyleProfile !== 'function') return null;
+/** Cancel a queued/running mask preparation. Best-effort. */
+export async function cancelPersonMaskPrepareNative(takeId: string): Promise<void> {
+  if (!nativeModule || typeof nativeModule.cancelPersonMaskPrepare !== 'function') return;
   try {
-    const result = await nativeModule.getExtraStyleProfile();
-    return typeof result === 'string' && result.length > 0 ? result : null;
+    await nativeModule.cancelPersonMaskPrepare(takeId);
+  } catch {
+    // Nothing to cancel is not an error worth surfacing.
+  }
+}
+
+/** Delete every cached mask sequence for a take. Returns dirs removed. */
+export async function invalidatePersonMaskCacheNative(takeId: string): Promise<number> {
+  if (!nativeModule || typeof nativeModule.invalidatePersonMaskCache !== 'function') return 0;
+  try {
+    return await nativeModule.invalidatePersonMaskCache(takeId);
+  } catch {
+    return 0;
+  }
+}
+
+/** LRU-prune the mask cache to `maxBytes` (default 600 MB). */
+export async function prunePersonMaskCacheNative(
+  maxBytes: number = PERSON_MASK_RECIPE.cacheCeilingBytes,
+): Promise<{ removed: number; bytesFreed: number; bytesRemaining: number } | null> {
+  if (!nativeModule || typeof nativeModule.prunePersonMaskCache !== 'function') return null;
+  try {
+    const json = await nativeModule.prunePersonMaskCache(maxBytes);
+    return typeof json === 'string' ? JSON.parse(json) : null;
   } catch {
     return null;
   }
 }
 
-/** The Metal spike benchmark (§6.5): CI vs Metal frame times, as JSON. */
-export async function benchmarkExtraStyleNodesJson(): Promise<string | null> {
-  if (!nativeModule || typeof nativeModule.benchmarkExtraStyleNodes !== 'function') return null;
+/** Measured mask-cache totals for the diagnostics readout
+ *  (Settings / Scene). Read-only — never prunes. Null when the
+ *  native side predates it; the UI says so instead of guessing. */
+export interface PersonMaskCacheStats {
+  entries: number;
+  validEntries: number;
+  totalBytes: number;
+}
+
+export async function personMaskCacheStatsNative(): Promise<PersonMaskCacheStats | null> {
+  if (!nativeModule || typeof nativeModule.personMaskCacheStats !== 'function') return null;
   try {
-    const result = await nativeModule.benchmarkExtraStyleNodes();
-    return typeof result === 'string' && result.length > 0 ? result : null;
+    const parsed: unknown = JSON.parse(await nativeModule.personMaskCacheStats());
+    if (!parsed || typeof parsed !== 'object') return null;
+    const d = parsed as Partial<PersonMaskCacheStats>;
+    if (
+      typeof d.entries !== 'number' ||
+      typeof d.validEntries !== 'number' ||
+      typeof d.totalBytes !== 'number'
+    ) {
+      return null;
+    }
+    return { entries: d.entries, validEntries: d.validEntries, totalBytes: d.totalBytes };
   } catch {
     return null;
+  }
+}
+
+/**
+ * Export lease: pin a take's cached matte against LRU eviction /
+ * invalidation until the matching unpin. False when no complete
+ * cache exists to pin (or the native side predates pinning — then
+ * the export gate's ready check is the only guard, as before).
+ */
+export async function pinPersonMaskCacheNative(
+  takeId: string,
+  takeUri: string,
+  options: PersonMaskPrepareOptions = {},
+): Promise<boolean> {
+  if (!nativeModule || typeof nativeModule.pinPersonMaskCache !== 'function') return true;
+  try {
+    return await nativeModule.pinPersonMaskCache(
+      takeId,
+      takeUri,
+      options.fps ?? PERSON_MASK_RECIPE.fps,
+      options.quality ?? PERSON_MASK_RECIPE.quality,
+      options.maskShortEdge ?? PERSON_MASK_RECIPE.maskShortEdge,
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function unpinPersonMaskCacheNative(
+  takeId: string,
+  takeUri: string,
+  options: PersonMaskPrepareOptions = {},
+): Promise<void> {
+  if (!nativeModule || typeof nativeModule.unpinPersonMaskCache !== 'function') return;
+  try {
+    await nativeModule.unpinPersonMaskCache(
+      takeId,
+      takeUri,
+      options.fps ?? PERSON_MASK_RECIPE.fps,
+      options.quality ?? PERSON_MASK_RECIPE.quality,
+      options.maskShortEdge ?? PERSON_MASK_RECIPE.maskShortEdge,
+    );
+  } catch {
+    // Best-effort: a leaked pin only defers eviction of one take.
   }
 }
 
@@ -1222,4 +1969,17 @@ export function addPreviewProgressListener(listener: Listener<PreviewProgressEve
 export function addPreviewStatusListener(listener: Listener<PreviewStatusEvent>): Subscription {
   if (!nativeModule) return { remove: () => {} };
   return nativeModule.addListener('onPreviewStatus', listener);
+}
+
+export function addPersonMaskProgressListener(
+  listener: Listener<PersonMaskProgressEvent>,
+): Subscription {
+  if (!nativeModule || typeof nativeModule.addListener !== 'function') {
+    return { remove: () => {} };
+  }
+  try {
+    return nativeModule.addListener('onPersonMaskProgress', listener);
+  } catch {
+    return { remove: () => {} };
+  }
 }

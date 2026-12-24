@@ -38,16 +38,25 @@ jobs:
       - name: Install JS dependencies
         run: npm ci
 
+      # Stamp the iOS build number (expo.ios.buildNumber ->
+      # CFBundleVersion) from the CI run number, so every IPA is
+      # uniquely identifiable and installs as newer than the last.
+      # Runner checkout only — app.json in the repo is untouched.
+      # Re-runs of the same run keep the same build number.
+      - name: Stamp iOS build number from CI run
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          node -e "const fs=require('fs');const config=JSON.parse(fs.readFileSync('app.json','utf8'));config.expo.ios=config.expo.ios||{};config.expo.ios.buildNumber=String(process.env.BUILD_NUMBER);fs.writeFileSync('app.json',JSON.stringify(config,null,2)+'\n');console.log('iOS buildNumber (CFBundleVersion):',config.expo.ios.buildNumber);"
+
       # Quality gate (QA audit A-09): unit tests, typecheck and lint must
       # pass before any macOS archive time is spent — a red gate fails
-      # the build here instead of shipping a broken IPA.
+      # the build here instead of shipping a broken IPA. `npm test`
+      # discovers and runs every test:* script in package.json, so a
+      # new suite is gated automatically with no workflow edit.
       - name: Gate — unit tests, typecheck, lint
         run: |
-          npm run test:shuffle
-          npm run test:edl
-          npm run test:lyrics
-          npm run test:library
-          npm run test:mixmaster
+          npm test
           npx tsc --noEmit
           npx expo lint
           # Bundle smoke test: catches unresolved require() asset paths
@@ -66,8 +75,13 @@ jobs:
           xcodebuild -version
 
       - name: Build the app archive with signing OFF
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
         run: |
           cd ios
+          # CURRENT_PROJECT_VERSION repeats the app.json stamp above so
+          # CFBundleVersion carries the CI run number even if prebuild
+          # leaves it as a build-setting placeholder.
           xcodebuild \
             -workspace MVMTStudio.xcworkspace \
             -scheme MVMTStudio \
@@ -75,6 +89,7 @@ jobs:
             -destination 'generic/platform=iOS' \
             -archivePath "$RUNNER_TEMP/MVMTStudio.xcarchive" \
             archive \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
 
       - name: Package the unsigned .ipa

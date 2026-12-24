@@ -22,26 +22,36 @@
  */
 import { useEffect, useState } from 'react';
 
+import { memoizedPromise } from './asyncGuard';
 import { isCompositorAvailable, prepareEqSong } from './compositor';
 
-/** Session memo: one native preparation per song URI, ever. */
+/** Session memo: one native preparation per song URI. Failures are
+ * evicted (see memoizedPromise) so a transient native error does not
+ * poison Auto EQ for the rest of the session. */
 const preparations = new Map<string, Promise<string>>();
 
 /**
  * Kick off (or recall) the native Auto EQ preparation for a song.
  * Resolves to the URI composition builds should use — the
  * EQ-rendered copy when the song measured harsh, the original
- * otherwise (and on any failure). Never rejects.
+ * otherwise (and on any failure). Never rejects: a native failure
+ * resolves the original URI and evicts the memo entry, so the next
+ * caller retries instead of re-awaiting a cached rejection.
  */
 export function prepareEqSongUri(uri: string): Promise<string> {
-  const existing = preparations.get(uri);
-  if (existing) return existing;
-  const promise = (async () => {
-    if (!isCompositorAvailable()) return uri;
-    return prepareEqSong(uri);
-  })();
-  preparations.set(uri, promise);
-  return promise;
+  return memoizedPromise(
+    preparations,
+    uri,
+    async () => {
+      // Unavailable throws into the fallback (original URI) WITHOUT
+      // caching, so a later-available engine can still engage; a
+      // successful preparation — including "no correction needed",
+      // which returns the original — stays cached as before.
+      if (!isCompositorAvailable()) throw new Error('Compositor unavailable');
+      return prepareEqSong(uri);
+    },
+    { fallback: () => uri, maxEntries: 4 },
+  );
 }
 
 /**
@@ -51,7 +61,7 @@ export function prepareEqSongUri(uri: string): Promise<string> {
  */
 export function warmUpEqSong(uri: string | null | undefined): void {
   if (!uri) return;
-  void prepareEqSongUri(uri);
+  void prepareEqSongUri(uri).catch(() => {});
 }
 
 /**
@@ -72,11 +82,13 @@ export function useEqSongUri(
   useEffect(() => {
     if (!originalUri || !enabled) return;
     let alive = true;
-    void prepareEqSongUri(originalUri).then((uri) => {
-      if (alive && uri !== originalUri) {
-        setResolved({ forUri: originalUri, uri });
-      }
-    });
+    void prepareEqSongUri(originalUri)
+      .then((uri) => {
+        if (alive && uri !== originalUri) {
+          setResolved({ forUri: originalUri, uri });
+        }
+      })
+      .catch(() => {});
     return () => {
       alive = false;
     };

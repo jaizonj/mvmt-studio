@@ -36,6 +36,7 @@
 import { useEffect, useState } from 'react';
 import { Directory, File, Paths } from 'expo-file-system';
 
+import { memoizedPromise } from './asyncGuard';
 import {
   exportMixMasterAac,
   getMixMasterProfile,
@@ -56,7 +57,10 @@ import {
   type MixMasterExportFormat,
 } from './mixMasterExport';
 
-/** Session memo: one native preparation per song URI + stage settings, ever. */
+/** Session memo: one native preparation per song URI + stage
+ * settings. Failures are evicted (see memoizedPromise) so a
+ * transient native error does not poison Mix & Master for the
+ * rest of the session. */
 const preparations = new Map<string, Promise<string>>();
 
 /**
@@ -64,7 +68,9 @@ const preparations = new Map<string, Promise<string>>();
  * song with these stage settings. Resolves to the URI composition
  * builds should use — the processed copy when either stage has
  * anything to do, the original otherwise (and on any failure).
- * Never rejects.
+ * Never rejects: a native failure resolves the original URI and
+ * evicts the memo entry, so the next caller retries instead of
+ * re-awaiting a cached rejection.
  */
 export function prepareMixMasterSongUri(
   uri: string,
@@ -72,20 +78,24 @@ export function prepareMixMasterSongUri(
 ): Promise<string> {
   const resolved = resolveMixMasterStageSettings(stages);
   const key = `${uri}|${mixMasterStageSettingsKey(resolved)}`;
-  const existing = preparations.get(key);
-  if (existing) return existing;
-  const promise = (async () => {
-    if (!isCompositorAvailable()) return uri;
-    return prepareMixMasterSong(
-      uri,
-      resolved.correctiveEnabled,
-      resolved.correctiveIntensity,
-      resolved.masterEnabled,
-      resolved.masterIntensity,
-    );
-  })();
-  preparations.set(key, promise);
-  return promise;
+  return memoizedPromise(
+    preparations,
+    key,
+    async () => {
+      // Unavailable throws into the fallback (original URI) WITHOUT
+      // caching, so a later-available engine can still engage; a
+      // successful preparation stays cached as before.
+      if (!isCompositorAvailable()) throw new Error('Compositor unavailable');
+      return prepareMixMasterSong(
+        uri,
+        resolved.correctiveEnabled,
+        resolved.correctiveIntensity,
+        resolved.masterEnabled,
+        resolved.masterIntensity,
+      );
+    },
+    { fallback: () => uri, maxEntries: 4 },
+  );
 }
 
 /** One exported processed song: the file the share sheet opens. */
@@ -128,11 +138,23 @@ export async function exportMixMasterSongFile(
       (name) => new File(dir, name).exists,
     );
     const destination = new File(dir, fileName);
-    if (format === 'wav') {
-      await new File(processedUri).copy(destination);
-    } else {
-      const transcoded = await exportMixMasterAac(processedUri, destination.uri);
-      if (!transcoded) return null;
+    try {
+      if (format === 'wav') {
+        await new File(processedUri).copy(destination);
+      } else {
+        const transcoded = await exportMixMasterAac(processedUri, destination.uri);
+        if (!transcoded) throw new Error('AAC transcode failed');
+      }
+    } catch (error) {
+      // A failed copy/transcode can leave a partial destination —
+      // remove it, or the name resolver skips that name forever and
+      // a truncated file sits in Documents/exports looking real.
+      try {
+        if (destination.exists) destination.delete();
+      } catch {
+        /* best effort */
+      }
+      throw error;
     }
     return { uri: destination.uri, fileName, format };
   } catch {
@@ -150,7 +172,7 @@ export function warmUpMixMasterSong(
   stages?: Partial<MixMasterStageSettings> | null,
 ): void {
   if (!uri) return;
-  void prepareMixMasterSongUri(uri, stages);
+  void prepareMixMasterSongUri(uri, stages).catch(() => {});
 }
 
 /**
@@ -212,10 +234,12 @@ export function useMixMasterProfile(
   useEffect(() => {
     if (!originalUri || !enabled) return;
     let alive = true;
-    void loadMixMasterProfile(originalUri, resolvedStages).then((profile) => {
-      if (!alive) return;
-      setLoaded({ key, profile });
-    });
+    void loadMixMasterProfile(originalUri, resolvedStages)
+      .then((profile) => {
+        if (!alive) return;
+        setLoaded({ key, profile });
+      })
+      .catch(() => {});
     return () => {
       alive = false;
     };
@@ -258,12 +282,14 @@ export function useMixMasterSongUri(
   useEffect(() => {
     if (!originalUri || !enabled) return;
     let alive = true;
-    void prepareMixMasterSongUri(originalUri, resolvedStages).then((uri) => {
-      if (!alive) return;
-      setResolved(
-        uri !== originalUri ? { forUri: originalUri, forSettings: settingsKey, uri } : null,
-      );
-    });
+    void prepareMixMasterSongUri(originalUri, resolvedStages)
+      .then((uri) => {
+        if (!alive) return;
+        setResolved(
+          uri !== originalUri ? { forUri: originalUri, forSettings: settingsKey, uri } : null,
+        );
+      })
+      .catch(() => {});
     return () => {
       alive = false;
     };

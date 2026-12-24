@@ -1,7 +1,22 @@
 import type { CameraType } from 'expo-camera';
 
-import type { ExtraStyleState } from './lib/extra-styles/types';
+import type { BackgroundCompositeConfig } from './lib/compositeMatch';
+import type { KeyingConfig } from './lib/chromaKey';
+import type { EdgeDetail } from './lib/maskEdge';
 import type { MixMasterStageSettings } from './lib/mixMasterCurve';
+import type { KeyframeTracks } from './lib/keyframes';
+import type { PersonEffectLayer, PersonRenderConfig } from './lib/posterStencil';
+
+export type { BackgroundCompositeConfig } from './lib/compositeMatch';
+export type { KeyingConfig, KeyingMode } from './lib/chromaKey';
+export type { EdgeDetail } from './lib/maskEdge';
+export type { Keyframe, KeyframeEasing, KeyframeParam, KeyframeTracks } from './lib/keyframes';
+export type {
+  PersonEffectBlend,
+  PersonEffectLayer,
+  PersonRenderConfig,
+  PersonRenderMode,
+} from './lib/posterStencil';
 
 /** An audio file the user picked to perform to. Kept in the app's documents folder. */
 export interface AudioTrack {
@@ -11,6 +26,244 @@ export interface AudioTrack {
   name: string;
   /** Duration in seconds once the player has loaded it, if known. */
   durationSeconds?: number;
+}
+
+/** Moving-poster animation (kind 'poster' backgrounds only —
+ *  poster-hq / poster-art / posters / animated loops / user-image
+ *  posters; ambient location video and My Video are unaffected). */
+export interface PosterAnimation {
+  /** Master poster-animation switch for STILL posters: shader
+   *  layer + drift, grain/light sweep, element drift and beat
+   *  pulse all gate on this natively (false = exact still).
+   *  Absent = ON (posters come alive by default; the user
+   *  switches it off) — only `false` is stored. The payload
+   *  always carries it resolved (poster.animate, explicit true
+   *  selects the shader layer over legacy). Video-loop plates
+   *  skip the shader while playing but respect the switch
+   *  (user clarify): animate:false sends the loop's still
+   *  poster frame instead of the video, and the preview switch
+   *  morph scales the loop plate clock by amount (0 = frozen
+   *  poster frame). Export sends this bool only; native blooms
+   *  once per poster run (adjacent same plate+config). */
+  animate?: boolean;
+  /** Slow pan/zoom drift amount, 0 (still) .. 1. */
+  drift: number;
+  /** Film grain + periodic light sweep across the poster. */
+  grainLightSweep: boolean;
+  /** Subtle scale/brightness pulse on the beat. */
+  beatPulse: boolean;
+  /** Decor-element parallax drift, 0 (locked) .. 1 — kept subtle:
+   *  native maps 1 to only a few % of canvas width, elements and the
+   *  masked person counter-drifting. Default 0.25. */
+  elementDrift: number;
+  /** Beat-pulse strength 0..1 when `beatPulse` is on — subtle by
+   *  design (native caps the scale bump at ~2%). Default 0.3. */
+  beatPulseAmount: number;
+  /** THE one poster-animation speed, 0.25..2 (1 = authored
+   *  rate): governs the shader motion (drift / sweep / pulse
+   *  phase) and, on animated loop posters, the plate phase
+   *  (runLocalTime * effectiveSpeed modulo the loop period)
+   *  alike — one slider, no separate loop speed. Absent = 1, so
+   *  old projects are unchanged. Payload poster.speed is the
+   *  EFFECTIVE speed (beat-quantized when beatSync is on and
+   *  the plate has a loop period; src/lib/backgrounds.ts
+   *  loopSpeedForPoster), identical in preview and export. */
+  speed?: number;
+  /** Beat-sync the speed: effective speed is quantized so one
+   *  loop spans a whole number of beats on the assumed 120 BPM
+   *  grid (src/lib/beatGrid.ts ASSUMED_BEAT_BPM — no measured
+   *  tempo exists yet). Only meaningful on loop plates.
+   *  Absent/false = slider speed. */
+  beatSync?: boolean;
+  /** "Poster comes alive" bloom duration in seconds when
+   *  animation starts (poster-run start): the native bloom-in
+   *  ramp length. Absent = 0.8. Sanitize clamps 0.05..3
+   *  (native clamp); no UI slider (config-only). Payload always
+   *  carries it resolved (poster.bloomSeconds). */
+  bloomSeconds?: number;
+  /** Shader-layer amounts 0..1 (PosterAnimation.swift): glow /
+   *  depth / shimmer absent = native defaults 0.55 / 0.6 / 0.35,
+   *  payload sends them resolved. Halftone absent = 0 (off) —
+   *  set only where the poster style suits a halftone pulse
+   *  (graphic/print catalog entries carry the default; a stored
+   *  value overrides, stored 0 forces it off). No UI sliders. */
+  glow?: number;
+  depth?: number;
+  shimmer?: number;
+  halftone?: number;
+}
+
+/**
+ * Person-masking background for one take: the subject is cut out
+ * (native person segmentation) and composited over this instead of
+ * the room behind them. Absent on a take = None (original footage).
+ * 'location' = bundled scene, 'poster' = bundled still or user image
+ * animated per `poster`, 'video'/'photo' = the user's own media
+ * (sandbox copy in `uri`), 'solid'/'gradient' = colour plates,
+ * 'blurred' = own frame blurred behind the sharp person,
+ * 'transparent' = checkerboard preview / solid-colour export
+ * fallback, 'clip' = another take as the plate. Catalog + defaults
+ * + hydration guard live
+ * in src/lib/backgrounds.ts; the request payload is
+ * CompositeClipBackground (modules/mvmt-compositor).
+ */
+export type GradientDirection = 'vertical' | 'horizontal' | 'diagonal' | 'diagonal-up';
+
+export interface TakeBackground {
+  kind:
+    | 'location'
+    | 'poster'
+    | 'video'
+    | 'photo'
+    | 'solid'
+    | 'gradient'
+    | 'blurred'
+    | 'transparent'
+    | 'clip';
+  /** Catalog id when kind is 'location'. */
+  locationId?: string;
+  /** Catalog id when kind is 'poster' and no user image (`uri`) is set. */
+  posterId?: string;
+  /** file:// sandbox URI for 'video'/'photo' and user-image posters. */
+  uri?: string;
+  /** Original file name, display only. */
+  name?: string;
+  /** Solid colour (#RRGGBB) for kind 'solid'; for 'transparent' the
+   *  solid colour exports fall back to (MP4 carries no alpha — the
+   *  checkerboard is preview-only, chosen in BackgroundPanel). */
+  color?: string;
+  /** Two-colour gradient plate (kind 'gradient'), #RRGGBB pair. */
+  gradientStart?: string;
+  gradientEnd?: string;
+  gradientDirection?: GradientDirection;
+  /** Blurred-original plate (kind 'blurred'): blur + dim of the
+   *  clip's own frame behind the sharp masked person, 0..1 each. */
+  blurAmount?: number;
+  dimAmount?: number;
+  /** Timeline-clip plate (kind 'clip'): another take of this
+   *  project used as the background video. Stored as a take id,
+   *  resolved to that take's current URI at request build
+   *  (src/lib/backgroundKinds.ts clipPlateUri). */
+  sourceTakeId?: string;
+  /** Mask Edge slider, -2 (tight) .. +2 (soft), default 0 — the
+   *  one edge control; native maps it to choke + feather radii
+   *  (src/lib/maskEdge.ts). Legacy stored `feather` 0..1 converts
+   *  on hydration in sanitizeTakeBackground. */
+  edge: number;
+  /** Legacy Light match slider 0..1: drives EDGE LIGHT WRAP
+   *  only (wrap = lightMatch x 0.5 unless edgeDetail.wrap
+   *  overrides). Subject colour match is composite.colorMatch
+   *  — the two no longer stack (QA P1-5). */
+  lightMatch: number;
+  /** Pro edge overrides (contract/soften/decontaminate/snap/wrap,
+   *  src/lib/maskEdge.ts EdgeDetail), SPARSE: absent field =
+   *  spec default, absent object = untouched edge (byte-identical
+   *  stored config + payload). Set from BackgroundPanel's
+   *  "Edge detail" disclosure; sanitized in sanitizeTakeBackground. */
+  edgeDetail?: EdgeDetail;
+  /** Pro compositing match (contact/ambient shadow + shadow
+   *  offset + plate colour-temperature match,
+   *  src/lib/compositeMatch.ts). ABSENT = OFF: pre-existing
+   *  stored backgrounds keep their look. PRESENT = opted in
+   *  (new backgrounds stamp the defaults explicitly; absent
+   *  fields inside resolve to shadow 0.35 / offset 0.35 /
+   *  colorMatch 0.3). Set from BackgroundPanel's "Composite"
+   *  disclosure; sanitized in sanitizeTakeBackground. Light
+   *  wrap stays in edgeDetail.wrap / lightMatch. */
+  composite?: BackgroundCompositeConfig;
+  /** Animation settings; only meaningful when kind is 'poster'. */
+  poster?: PosterAnimation;
+  /** Person render effect over this background (silhouette /
+   *  stencil / duotone / halftone / neon-outline / rgb-split /
+   *  posterize / ink-splatter / sticker / echo-clone —
+   *  src/lib/posterStencil.ts, fully-resolved config).
+   *  Absent = person as filmed; 'normal' is never stored. */
+  render?: PersonRenderConfig;
+  /** Layered person effects: stack of <= 3 render configs with
+   *  per-layer opacity/blend, bottom first (src/lib/posterStencil.ts).
+   *  Absent = the legacy single `render` (byte-identical stored
+   *  config + payload). When present, `render` mirrors the bottom
+   *  layer for older builds; the payload builder collapses an
+   *  equivalent one-layer stack back to the legacy `render` block. */
+  renderLayers?: PersonEffectLayer[];
+  /** Matte engine for this background (src/lib/chromaKey.ts):
+   *  absent = AI person segmentation; 'chroma' = colour key
+   *  only (no AI mask prepared/read); 'combined' = chroma
+   *  intersect/union AI. Sparse — only non-default fields. */
+  keying?: KeyingConfig;
+}
+
+/**
+ * Per-take mask settings, owned by the TAKE — not by whichever
+ * background plate happens to be selected. Switching plates (or
+ * clearing the plate to None) must never reset them; they are
+ * mirrored into TakeBackground's edge/lightMatch/edgeDetail/
+ * composite/keying fields on write so the existing panel and
+ * payload keep reading one shape, and resolveTakeEffects
+ * (src/lib/backgrounds.ts) prefers this object when present.
+ * Absent on a take = the background's embedded values (legacy
+ * takes) or the defaults when there is no background either.
+ */
+export interface TakeMaskSettings {
+  /** Mask Edge slider, -2 (tight) .. +2 (soft), default 0. */
+  edge: number;
+  /** Light match 0..1, default 0.5: edge light wrap only. */
+  lightMatch: number;
+  /** Sparse pro edge overrides; absent = spec defaults. */
+  edgeDetail?: EdgeDetail;
+  /** Compositing match; absent = OFF (legacy look), present
+   *  = defaults fill absent fields. See compositeMatch.ts. */
+  composite?: BackgroundCompositeConfig;
+  /** Matte engine; absent = AI person segmentation. */
+  keying?: KeyingConfig;
+}
+
+/**
+ * One patch of a take's effects stack (store applyTakeEffects):
+ * background plate + mask + person effect + look, each owned by
+ * the take. A field that is ABSENT is left exactly as the take
+ * had it — so applying a plate to all takes keeps every take's
+ * own mask/person effect/look. Explicit null clears that layer:
+ * background null = None plate (mask/person effect/look kept),
+ * mask null = back to defaults, personEffect null = Natural,
+ * look null = drop the take's own look and inherit the project
+ * look again (an explicit no-grade take stores the Original
+ * preset instead — see Take.look).
+ */
+export interface TakeEffectsPatch {
+  background?: TakeBackground | null;
+  mask?: TakeMaskSettings | null;
+  personEffect?: PersonRenderConfig | null;
+  /** Layered person-effect stack (<= 3, bottom first). Absent =
+   *  keep the take's stack; null = clear back to the single
+   *  personEffect / Natural. Setting a stack also mirrors its
+   *  bottom layer into personEffect + background.render. */
+  personEffectLayers?: PersonEffectLayer[] | null;
+  look?: ProjectLook | null;
+}
+
+/** Which takes an effects edit targets in the editor UI. */
+export type TakeEffectScope = 'selected' | 'all';
+
+/**
+ * A take's EFFECTIVE effects stack, resolved by
+ * resolveTakeEffects (src/lib/backgrounds.ts): the plate, the
+ * mask settings (defaults filled), the person effect, and the
+ * look that grades this take's clips — its own when set, else
+ * the project's. `lookSource` distinguishes an explicit
+ * Original on the take ('take', renders ungraded even under a
+ * graded project) from inheriting the project grade.
+ */
+export interface ResolvedTakeEffects {
+  background?: TakeBackground;
+  mask: TakeMaskSettings;
+  personEffect?: PersonRenderConfig;
+  /** Effective layered stack when the take carries one (owner
+   *  Take.personEffectLayers, else the plate mirror). Absent =
+   *  legacy single personEffect only. */
+  personEffectLayers?: PersonEffectLayer[];
+  look?: ProjectLook;
+  lookSource: 'take' | 'project' | 'none';
 }
 
 /** One recorded performance of (part of) the track. */
@@ -116,6 +369,54 @@ export interface Take {
    * Older takes have none; the UI falls back to chronological order.
    */
   seq?: number;
+  /**
+   * Person-masking background for this take (Editor → Background).
+   * Undefined = None. Optional so every pre-background take and
+   * persisted project hydrates unchanged; the sanitiser in
+   * src/lib/backgrounds.ts drops/clamps malformed values on load.
+   */
+  background?: TakeBackground;
+  /**
+   * This take's own mask settings (see TakeMaskSettings).
+   * Undefined = read the background's embedded edge/lightMatch/
+   * edgeDetail/composite/keying (every pre-stack take), or the
+   * defaults with no background. Written by the store alongside
+   * the background mirror; survives plate switches and None.
+   */
+  mask?: TakeMaskSettings;
+  /**
+   * This take's own person effect (silhouette / stencil / …),
+   * independent of the plate: clearing the background to None
+   * keeps it, and re-adding a plate renders it again. Undefined
+   * = the background's embedded `render` (legacy takes) or
+   * Natural. Mirrored into background.render on write.
+   */
+  personEffect?: PersonRenderConfig;
+  /**
+   * Layered person-effect stack owner (<= 3 layers, bottom
+   * first, per-layer opacity/blend — src/lib/posterStencil.ts).
+   * Absent = legacy single personEffect (byte-identical). When
+   * present, personEffect + background.render mirror the bottom
+   * layer and background.renderLayers mirrors the whole stack.
+   */
+  personEffectLayers?: PersonEffectLayer[];
+  /**
+   * This take's own look, grading only this take's clips.
+   * Undefined = inherit the project look (Project.look, the
+   * historical behaviour — every pre-stack take). A stored
+   * Original preset is an explicit no-grade for this take even
+   * when the project is graded. Shuffle preserves it for free:
+   * segments reference the take, and the request builders look
+   * the stack up by take id (withPerTakeLooks in
+   * src/lib/backgrounds.ts stamps it per clip).
+   */
+  look?: ProjectLook;
+  /**
+   * Per-take person placement override (see PersonTransform).
+   * Undefined = the project's framing applies. Optional so
+   * pre-framing takes hydrate unchanged; sanitised on load.
+   */
+  personTransform?: PersonTransform;
 }
 
 /**
@@ -140,6 +441,48 @@ export interface ShuffleResultInfo {
 }
 
 export type CountdownSeconds = 0 | 3 | 5 | 10;
+
+/** Output aspect choices (Editor → Frame / Export → Aspect). */
+export type AspectRatioId = '9:16' | '16:9' | '4:5' | '1:1' | '21:9';
+
+/**
+ * Project framing: output aspect + masked-person placement +
+ * background fit. Stored on the project; absent = 9:16 defaults
+ * (src/lib/framing.ts). Person scale/offset apply to the cut-out
+ * subject when a take has a person-masking background; offsets are
+ * fractions of canvas width/height (positive = right / down).
+ */
+/**
+ * Per-clip person placement override (Editor → Frame): scale +
+ * position of the subject layer in the composite. Resolution
+ * order is segment (EdlSegment.personTransform) > take
+ * (Take.personTransform) > project (ProjectFraming person
+ * fields) > identity — see resolvePersonTransform in
+ * src/lib/framing.ts. With a person-masking background it moves
+ * ONLY the cut-out subject (the background plate stays
+ * full-canvas); without one it reframes the whole clip.
+ * Optional everywhere: absent = identity, renders unchanged.
+ */
+export interface PersonTransform {
+  /** Subject scale, 0.2..1.6 (1 = as shot). */
+  scale: number;
+  /** Fraction of canvas width, +right (-0.4..0.4). */
+  offsetX: number;
+  /** Fraction of canvas height, +down (-0.4..0.4). */
+  offsetY: number;
+}
+
+export interface ProjectFraming {
+  aspect: AspectRatioId;
+  /** Subject scale, 0.2..1.6 (1 = as shot). */
+  personScale: number;
+  personOffsetX: number;
+  personOffsetY: number;
+  /** Background plate: 'fill' crops to cover, 'fit' letterboxes. */
+  backgroundFit: 'fill' | 'fit';
+  /** Framing guides / safe zones on previews (never exported). */
+  showGuides: boolean;
+}
 
 /**
  * How often Shuffle changes clip — the target length of each shuffled
@@ -321,20 +664,6 @@ export interface ProjectLyrics {
   favoriteFontIds?: string[];
   favoriteAnimationIds?: string[];
   /**
-   * RETIRED v1 Extra Style template id (Jaizon, 2026-11-13). The
-   * field is kept ONLY so the load-time migration can read it:
-   * StudioContext retires a stored id one-shot via
-   * migrateV1Template (2.0 successor or classic) and clears it.
-   * Nothing in the app sets it any more — undefined = classic.
-   */
-  templateId?: string;
-  /**
-   * RETIRED v1 Extra Styles favorites: template ids hearted in the
-   * (removed) Extra tab. Kept only so old persisted projects still
-   * typecheck; nothing reads or writes it any more.
-   */
-  favoriteTemplateIds?: string[];
-  /**
    * Global fine offset, in song-timeline frames, applied to EVERY
    * line (and word) when the lyrics are rendered — the Lyrics
    * panel's drag bar (Jaizon, 2026-11-11: "if they seem off by half
@@ -411,18 +740,6 @@ export interface Project {
    */
   look?: ProjectLook;
   /**
-   * Extra Styles 2.0: the project's chosen scene style + parameter
-   * values (src/lib/extra-styles/types.ts — ExtraStyleState).
-   * Undefined = no 2.0 style (classic lyrics render, as before);
-   * a state with an empty `styleId` is the favorites-only shell —
-   * the project has hearted styles but none selected (see
-   * toggleFavoriteExtraStyle in StudioContext). A creative choice,
-   * so it is NOT cleared when the track changes. The lyric
-   * interpretation, audio automation, subject masks, and card
-   * previews are derived caches, NOT project fields.
-   */
-  extraStyle?: ExtraStyleState;
-  /**
    * Auto EQ: the engine analyzes this project's song and renders a
    * copy with the harsh frequencies pulled down (cuts only), which
    * composition builds — editor/export preview AND the export
@@ -469,6 +786,17 @@ export interface Project {
    * region, the EDL, the takes and the lyrics all carry over.
    */
   mixMasterSource?: { uri: string; name: string };
+  /**
+   * Output framing (aspect / person placement / background fit —
+   * Editor → Frame). Undefined = 9:16 defaults; the store exposes
+   * the effective value (`framing` in StudioContext).
+   */
+  framing?: ProjectFraming;
+  /** Keyframe automation (src/lib/keyframes.ts, docs/KEYFRAMES.md):
+   *  sparse song-frame tracks for speed / person scale / effect
+   *  intensity / poster glow+depth / edge / light match. Absent =
+   *  every param static (byte-identical stored project + payload). */
+  keyframes?: KeyframeTracks;
   /** When the project's video was last successfully rendered (Export stamps it). */
   exportedAt?: number;
 }
