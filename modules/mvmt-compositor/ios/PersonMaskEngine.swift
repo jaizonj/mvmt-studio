@@ -2482,20 +2482,20 @@ private final class MaskVideoWriter {
     // states a failing bake is in. A raise reads as false.
     var appended = false
     let appendException = personMaskAvTry {
-      appended = adaptor.append(buffer, withPresentationTime: time)
+      appended = self.adaptor.append(buffer, withPresentationTime: time)
     }
     return appendException == nil && appended
   }
 
   func finish() async -> Bool {
-    _ = personMaskAvTry { input.markAsFinished() }
+    _ = personMaskAvTry { self.input.markAsFinished() }
     // finishWriting can raise; if it does, its completion may
     // never fire (hang) or may still fire later (double-resume
     // crash). Resume through a once-flag either way.
     let once = PersonMaskOnceFlag()
     await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
       let finishException = personMaskAvTry {
-        writer.finishWriting {
+        self.writer.finishWriting {
           if once.claim() { continuation.resume() }
         }
       }
@@ -2692,7 +2692,7 @@ final class PersonMaskProvider {
     let time = CMTime(seconds: Double(index) / bakedFps, preferredTimescale: 600)
     var decodedImage: CGImage?
     let decodeException = personMaskAvTry {
-      decodedImage = try? generator.copyCGImage(at: time, actualTime: nil)
+      decodedImage = try? self.generator.copyCGImage(at: time, actualTime: nil)
     }
     decodeLock.unlock()
     let decoded = decodeException == nil ? decodedImage : nil
