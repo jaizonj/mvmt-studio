@@ -812,25 +812,34 @@ export function posterRunIdentity(
   ]);
 }
 
-/** Beat-pulse timing for the poster payload: the tempo + phase
- *  native requires before it will pulse at all (Transitions.swift
- *  gates on bpm > 20 — a payload without bpm renders the toggle
- *  inert). No measured tempo exists yet, so the grid is the
- *  ASSUMED one (beatGrid.ts: ASSUMED_BEAT_BPM, anchored at frame
- *  0 = region/cut start; the panel labels it assumed). A future
+/** Beat timing for the poster payload: the tempo + phase native
+ *  requires before it will pulse at all (Transitions.swift gates
+ *  on bpm > 20 — a payload without bpm renders the toggle inert),
+ *  and the grid a beat-synced loop's quantized loopSpeed was
+ *  derived from. No measured tempo exists in project/track
+ *  analysis yet (analysis.ts runs on DEFAULT_BPM; no stored
+ *  BeatGrid), so the grid is the ASSUMED one (beatGrid.ts:
+ *  ASSUMED_BEAT_BPM, anchored at frame 0 = region/cut start; the
+ *  panel labels both toggles "assumed 120 BPM"). A future
  *  measured grid passes in here and nothing else changes.
  *  `beatOffsetSeconds` is on the COMPOSITION clock (seconds from
  *  cut start to a beat); withBeatPulseTiming below converts it
  *  to the clock each clip's plate actually reads. Undefined
- *  when beatPulse is off — bpm/offset ride the payload ONLY
- *  when the toggle is on. */
+ *  unless beatPulse (still/moving poster + loop plate alike —
+ *  native pulses any poster plate) or beatSync (loop plate) is
+ *  on: bpm/offset ride the payload ONLY then, so untouched
+ *  posters stay byte-identical. Native's pulse additionally
+ *  gates on beatPulse itself, so a beatSync-only payload carries
+ *  the tempo without pulsing. */
 export function beatPulseTiming(
-  poster: Pick<PosterAnimation, 'beatPulse' | 'animate'> | undefined,
+  poster: Pick<PosterAnimation, 'beatPulse' | 'animate' | 'beatSync'> | undefined,
   grid?: BeatGrid,
   fps = 30,
 ): { bpm: number; beatOffsetSeconds: number } | undefined {
-  // Animate switch off = exact still: no pulse timing either.
-  if (!poster?.beatPulse || !posterAnimationOn(poster)) return undefined;
+  // Animate switch off = exact still: no beat timing either.
+  if (!poster || (!poster.beatPulse && !poster.beatSync) || !posterAnimationOn(poster)) {
+    return undefined;
+  }
   const g = sanitizeBeatGrid(grid);
   const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
   return {
@@ -857,7 +866,7 @@ export function beatPulseTiming(
  * Editor preview and Export both run their ONE request through
  * this, so preview == export. Returns the request unchanged
  * (same object) when no clip needs stamping; strips bpm/offset
- * from any poster whose beatPulse is off.
+ * from any poster with neither beatPulse nor beatSync on.
  */
 export function withBeatPulseTiming(
   request: CompositeRequest,
@@ -1576,6 +1585,51 @@ export async function prepareBundledBackgroundAssets(): Promise<void> {
   await Promise.all([...moduleIds].map((id) => resolveBundledAssetUri(id)));
 }
 
+/**
+ * Pre-resolve the bundled artwork THIS PROJECT actually uses —
+ * every catalog entry named by a take's background (poster or
+ * ambient location), all aspect/animate variants of those few
+ * entries only, never the whole catalog. Editor open calls this
+ * so the preview's first build already carries real artwork
+ * URIs instead of the gradient bridge, and an aspect/animate
+ * flip never re-enters the fallback. Returns the labels whose
+ * artwork failed to resolve: the caller names them in a visible
+ * error (preview chip; export stops outright via
+ * resolveBundledBackgroundArtworkForRequest) — a missing asset
+ * is never a silent gradient. User-media plates (uri set) and
+ * gradient-only entries are skipped. Safe to call repeatedly;
+ * resolution is cached/deduped and failures retry next call.
+ */
+export async function prepareBundledBackgroundAssetsForTakes(
+  takes: readonly Take[],
+): Promise<string[]> {
+  const entries = new Map<string, BackgroundCatalogEntry>();
+  for (const take of takes) {
+    const bg = resolveTakeEffects(take).background;
+    if (!bg || bg.uri) continue;
+    const entry = catalogEntryById(
+      bg.kind === 'location' ? bg.locationId : bg.kind === 'poster' ? bg.posterId : undefined,
+    );
+    if (entry) entries.set(entry.id, entry);
+  }
+  const unresolved: string[] = [];
+  await Promise.all(
+    [...entries.values()].map(async (entry) => {
+      const moduleIds = [
+        entry.image,
+        entry.imageHorizontal,
+        entry.video,
+        entry.videoVertical,
+        entry.videoHorizontal,
+      ].filter((id): id is number => id !== undefined);
+      if (moduleIds.length === 0) return;
+      const uris = await Promise.all(moduleIds.map((id) => resolveBundledAssetUri(id)));
+      if (uris.some((uri) => !uri)) unresolved.push(entry.label);
+    }),
+  );
+  return unresolved.sort();
+}
+
 function catalogEntryById(catalogId: string | undefined): BackgroundCatalogEntry | undefined {
   if (!catalogId) return undefined;
   return [...LOCATION_BACKGROUNDS, ...ALL_POSTER_BACKGROUNDS].find((e) => e.id === catalogId);
@@ -1786,9 +1840,11 @@ export function backgroundRequestForTake(
       return keying ? { keying } : {};
     })(),
     ...(framing && framing.backgroundFit === 'fit' ? { backgroundFit: 'fit' as const } : {}),
-    // Poster animation + beat-pulse timing: bpm/beatOffsetSeconds
-    // ride ONLY when beatPulse is on (native pulses only with a
-    // bpm — without this the toggle was inert). The offset here
+    // Poster animation + beat timing: bpm/beatOffsetSeconds
+    // ride ONLY when beatPulse or beatSync is on (native pulses
+    // only with a bpm — without this the toggle was inert; a
+    // beat-synced loop carries the grid its loopSpeed quantized
+    // against). The offset here
     // is composition-clock; withBeatPulseTiming (editor + export)
     // shifts it per clip to the plate clock.
     ...(bg.kind === 'poster'

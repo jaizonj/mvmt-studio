@@ -2704,3 +2704,135 @@ projects, thermal timeout, missing-plate notice).
   now probe yuv420p/tv/bt709. Swift uncompiled here — device verdict
   pending (ambient plate decode + motion smoothness, poster drift
   sharpness, preview/export parity).
+
+## Bundle optimizer round 2 — ambient + poster-hq HEVC (2026-12-24)
+- **Re-encoded all 30 catalogued H.264 videos** in ambient (20) +
+  animated-poster-hq (10, incl. ai/) to HEVC Main/hvc1/yuv420p/tv/bt709
+  (`scripts/optimize-bundle-round2.py`, x265 preset faster, scenecut off,
+  faststart; ambient crf 22 / VBV 3.2 Mbps, HQ crf 21 / VBV 4 Mbps,
+  720p HQ trio crf 23 — see below). Same filenames, `backgrounds.ts`
+  requires untouched. Dims/fps/frame count/duration preserved exactly
+  (ffprobe-verified all 30 in place vs archived originals), and the
+  existing GOP structure kept exactly: ambient 1s keyint (plate random
+  access), HQ 1080p 2s, HQ 720p single-GOP loop unit — loop seams
+  unchanged. Matrix converted properly (smpte170m -> bt709 on the four
+  720p HQ loops); `setparams` needed because the 1080p HQ sources carry
+  unknown primaries/transfer, which libx265 otherwise propagates into
+  the VUI despite `-color_*` options (verify caught it).
+- **Sizes.** Ambient video 123.78 -> **66.35 MB** (catalogued ambient
+  incl. posters 125.43 -> 68.01); animated-poster-hq 64.58 -> **28.16
+  MB** (before-figure at swap; cyan-cyber-grid was seamfix-rewritten
+  8.76 -> 7.11 MB by a parallel agent mid-round and encoded from the
+  settled version). Catalogued shipped total (unique backgrounds.ts
+  requires) 475.23 MB at round start -> **369.26 MB** after (animated
+  also fell 188.14 -> 177.67 MB from parallel work in the same window;
+  this round's own saving is 93.85 MB). Originals archived outside the
+  repo at `~/workspace/mvmt-archive-backgrounds/bundle-round2-2026-12-24/`
+  (30 files, 188.36 MB, subpaths preserved).
+- **720p HQ trio grew slightly.** acid/bokeh/bw were starved H.264
+  Constrained Baseline at ~1.8-2.0 Mbps; HEVC crf 21 grew all three, so
+  they were redone at crf 23: bokeh 2.52 -> 2.00, bw 2.23 -> 2.25, acid
+  2.30 -> 3.07 MB (trio net +0.27 MB) in exchange for correct bt709
+  tagging and visibly less starved quality. Revert acid alone if the
+  bundle decision prefers the 0.77 MB.
+- **Quality (SSIM All vs original, full file).** Ambient: cafe-latte-h
+  0.993, forest-sunlight-v 0.987, beach-waves-v 0.976, city-night-v
+  0.958 (cap-bound busy night scene at 3.2 Mbps VBV — the worst case;
+  preset medium tested 0.966 at equal size but +53% encode time on the
+  contended cell, faster kept for round-1 parity). HQ: pink-punk 0.990,
+  acid (crf 23) 0.982, grunge-ai 0.977. Static ambient scenes collapse
+  (cafe-latte 5.99 -> 0.95 MB); busy scenes sit at the VBV cap
+  (~4.6 MB/11s). Device verdict pending (HEVC plate decode/seek on
+  device, esp. 1s-GOP ambient random access).
+
+## Animated loop seam fix (2026-12-24)
+- **52 `animated/` loops regenerated** procedurally from catalog stills
+  (`-detailed` variants of the animated.json sources; every loop had a
+  still, so no crossfade salvage) via generalized
+  `scripts/animate-poster-backgrounds.py` (now orientation-aware
+  1080x1920/1920x1080, expanded themes, neutral palette for monochrome
+  art, `--hevc` mode) driven by new resumable
+  `scripts/seamfix-animated-loops.py`. Periodic integer-cycle motion
+  (Ken Burns cosine, 20-cycle beat pulse, glow/sweep wrap, theme
+  overlays, performer zone clear), HEVC Main hvc1 yuv420p tv bt709
+  crf21 VBV maxrate 3.6M bufsize 7.2M single GOP keyint=240,
+  24fps/240f/10s, same filenames/ids (preset faster first 10,
+  veryfast rest; seam margin 0.978+ at faster).
+- **Seam SSIM (frame239 vs 0, full-res native YUV): 0.714/0.927
+  min/median before -> 0.971/0.982/0.990 min/median/max after;**
+  mid-loop (119 vs 120) min 0.997. Every file ffprobe-verified
+  (codec/profile/tag/pix_fmt/range/matrix/dims/fps/frames/duration).
+  Size 188.1 -> 137.6 MB, max file 4.09 MB (target ~4 MB).
+- **3 `animated-poster-hq` loops** (acid-green, bokeh, bw-graffiti)
+  regenerated at batch spec (H.264 crf18 GOP48 1080x1920) from
+  poster-hq stills: seam 0.964-0.970 -> 0.981/0.984/0.991, mid min
+  0.996, 7.1 -> 22.2 MB (bundle-round2 HEVC pass may shrink later;
+  its 6 earlier HQ loops already swapped to HEVC in parallel work).
+- Originals archived `~/workspace/mvmt-archive-backgrounds/animated-seamfix-2026-12-24/`
+  (animated/ + animated-poster-hq/ + state/log). Manifests updated
+  (animated.json codec/bytes/seam; HQ manifest 3 entries + notes).
+  Full per-file table: `docs/audits/animated-loop-seamfix-2026-12-24.md`.
+- **Catalog:** reran `scripts/generate-poster-catalog.py` — ids and
+  video requires identical (135 ids, 82 mp4; 3 HQ loops were already
+  wired), so nothing new to wire; generator output would have
+  reverted overscan stills to plain (generator not overscan-aware),
+  so existing backgrounds.ts kept. All 286 requires exist; scoped
+  tsc backgrounds.ts clean. Device verdict pending (HEVC loop
+  playback/seam on device).
+- Beat pulse + bundled-artwork gate fixes (2026-12-24, follow-up to the
+  earlier beat-pulse/bundled-artwork entry — verified in tree first:
+  bpm stamping, prepare-on-mount and the export gate had landed; gaps
+  closed here): (1) `beatPulseTiming` now also emits bpm/beatOffsetSeconds
+  for beatSync-only loop plates (the grid loopSpeed quantized against;
+  native pulse still gates on beatPulse), and BackgroundPanel shows the
+  Beat pulse toggle on loop plates too (native pulses any poster plate).
+  No measured tempo exists in project/track analysis, so the assumed
+  120 BPM grid remains, panel-labelled assumed; a measured BeatGrid
+  passes through `beatPulseTiming`/`withBeatPulseTiming` unchanged.
+  (2) `prepareBundledBackgroundAssetsForTakes(takes)` pre-resolves every
+  catalog plate the project uses (all aspect/animate variants of those
+  entries only, never the whole catalog) on editor open / background
+  change and returns named unresolved labels, shown in a chip over the
+  preview — missing artwork is a named error, not a silent gradient;
+  export gate unchanged (stops with named error). (3) Catalog generator
+  is overscan/detailed-aware (`best_still`: overscan-1.25x > detailed >
+  plain for poster-hq/poster-art stills and loop animate-off stills),
+  orphan reasons updated, and `--check` now fails when the generated
+  block differs from backgrounds.ts (names stale entry ids). Evidence:
+  generator rerun diff vs backgrounds.ts EMPTY, `--check` exit 0
+  (110 poster entries, 0 unexplained orphans); new
+  `tests/background-beat-artwork.test.cjs` 8/8 (`npm run
+  test:background-beat-artwork`) covering assumed/measured timing,
+  still+loop payloads, run-local phase, uri aspect/animate chain,
+  named gate failures + retry; take-effects 10/10, loop-speed 9/9,
+  full `tsc --noEmit` clean, eslint touched files 0 errors (1
+  pre-existing import/first warning in backgrounds.ts). Device verdict
+  pending (pulse on loop plate + artwork chip on device).
+
+## Final small fixes (2026-12-24)
+- Mix & Master empty state invisible on web (iteration3-mix-master.png:
+  pure black under header, card in DOM): `panelEmpty` is `flex: 0`
+  (content-sized) but the non-profile `ScrollView` inside it was
+  `styles.tabScroll` (`flex: 1`) — with no bounded parent height it
+  collapses to 0px on web and clips its content. Fix in
+  `src/app/project/mix-master.tsx`: when `!track` the ScrollView uses
+  new `tabScrollEmpty` (`flexGrow: 0, flexShrink: 0, flexBasis: 'auto'`,
+  content-sized) instead of `tabScroll`; with a track the panel is
+  `flex: 1` and `tabScroll` is unchanged. No other layout touched.
+- `app.json` expo-splash-screen `backgroundColor` `#101114` (old
+  graphite) -> `#000000` (theme `colors.base`). Only splash entry;
+  no other `#101114` in app.json.
+- Lint: StudioContext exhaustive-deps fixed — `setResolution`/
+  `setFrameRate` (both stable `useCallback([])`) added to the big
+  value `useMemo` deps; identity never changes, no behavior change.
+  whisper.ts unused-var warning (`assertAvailable`) was stale ESLint
+  cache (`.expo/cache/eslint/`): no such symbol in the file (line 64
+  is `clamp01`); `touch` forced re-lint and the warning is gone, no
+  source change. Remaining 2 warnings left (out of scope / not
+  trivially safe): export.tsx unnecessary dep
+  `bundledBackgroundAssetsVersion` (version-bump invalidation),
+  backgrounds.ts import/first.
+- Evidence: `tsc --noEmit` clean; `expo lint` 0 errors, 2 warnings
+  (above); `npm run test:mixmaster` 46/46. Web/device paint of the
+  empty state not re-rendered here (no react-native-web in tree) —
+  verdict pending next screenshot round / device.

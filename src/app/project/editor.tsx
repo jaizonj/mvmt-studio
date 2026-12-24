@@ -66,6 +66,7 @@ import { effectiveRegion, estimateTakeEnergies } from '../../lib/analysis';
 import {
   backgroundRequestForTake,
   prepareBundledBackgroundAssets,
+  prepareBundledBackgroundAssetsForTakes,
   resolveTakeEffects,
   useBundledBackgroundAssetsVersion,
   usePosterAnimationMorph,
@@ -1529,13 +1530,35 @@ function EditorWorkspace() {
   // version bump rebuilds the preview request so a gradient-
   // fallback build swaps in the real still/loop when it lands.
   const bundledBackgroundAssetsVersion = useBundledBackgroundAssetsVersion();
-  // Pre-resolve the bundled catalog artwork on mount so first
-  // selection previews the artwork, not a gradient flash while
-  // expo-asset materialises it (cached/deduped in backgrounds.ts;
-  // the version bump above rebuilds the preview when it lands).
+  // Pre-resolve bundled artwork on editor open: ambient locations
+  // (first selection) plus every catalog plate this project's
+  // takes actually use, so the preview carries real artwork URIs
+  // instead of the gradient bridge (cached/deduped in
+  // backgrounds.ts; the version bump above rebuilds the preview
+  // when a URI lands). Re-runs when a take's catalog background
+  // changes. A plate that still fails to resolve is NAMED in a
+  // chip over the preview — never a silent gradient (export
+  // stops outright on the same failure).
+  const [unresolvedArtworkLabels, setUnresolvedArtworkLabels] = useState<string[]>([]);
+  const catalogBackgroundKey = takes
+    .map((t) => t.background?.posterId ?? t.background?.locationId ?? '')
+    .join('|');
   useEffect(() => {
     void prepareBundledBackgroundAssets();
-  }, []);
+    let alive = true;
+    void prepareBundledBackgroundAssetsForTakes(takes).then((labels) => {
+      if (!alive) return;
+      setUnresolvedArtworkLabels((prev) =>
+        prev.join('|') === labels.join('|') ? prev : labels,
+      );
+    });
+    return () => {
+      alive = false;
+    };
+    // catalogBackgroundKey is the takes' catalog-plate identity;
+    // takes itself only supplies the plate ids.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [catalogBackgroundKey]);
 
   // Non-throwing build (robustness audit): a segment referencing a
   // deleted/evicted take yields a null request + the missing ids,
@@ -2057,6 +2080,13 @@ function EditorWorkspace() {
                   accessibilityLabel="Try preparing the preview again">
                   <Text style={styles.retryButtonText}>Try again</Text>
                 </Pressable>
+              </View>
+            ) : null}
+            {unresolvedArtworkLabels.length > 0 ? (
+              <View style={styles.artworkErrorChip} pointerEvents="none">
+                <Text style={styles.maskPreparingText}>
+                  {`Background artwork couldn't load (${unresolvedArtworkLabels.join(', ')}) — preview shows a gradient; export will stop. Pick a different background.`}
+                </Text>
               </View>
             ) : null}
           </>
@@ -2986,6 +3016,17 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
   },
   maskPreparingText: { ...typeScale.footnote, color: WHITE },
+  artworkErrorChip: {
+    position: 'absolute',
+    bottom: spacing.sm,
+    left: spacing.sm,
+    right: spacing.sm,
+    alignItems: 'center',
+    backgroundColor: 'rgba(0,0,0,0.65)',
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
   // Scene compare: split divider + handle, mode label pill.
   compareDivider: {
     position: 'absolute',

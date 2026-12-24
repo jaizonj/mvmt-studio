@@ -843,7 +843,7 @@ export default function MixMasterScreen() {
           </>
         ) : (
           <ScrollView
-            style={styles.tabScroll}
+            style={!track ? styles.tabScrollEmpty : styles.tabScroll}
             contentContainerStyle={styles.tabContent}
             showsVerticalScrollIndicator={false}>
             {noteBlock}
@@ -1001,6 +1001,11 @@ const styles = StyleSheet.create({
   panelStatus: { ...typeScale.subhead, color: colors.labelSecondary },
   panelFooter: { gap: spacing.sm, paddingTop: spacing.sm },
   tabScroll: { flex: 1 },
+  // No track: the panel is flex:0 (content-sized), so a flex:1
+  // ScrollView inside it has no bounded height to fill — on web it
+  // collapses to 0px and clips the empty state entirely (in DOM,
+  // never painted). Size to content instead.
+  tabScrollEmpty: { flexGrow: 0, flexShrink: 0, flexBasis: 'auto' },
   tabContent: { paddingVertical: spacing.md, gap: spacing.lg },
 
   switchRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.md },

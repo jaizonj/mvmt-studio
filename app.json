@@ -35,7 +35,7 @@
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#101114",
+          "backgroundColor": "#000000",
           "image": "./assets/logo-lockup.png",
           "imageWidth": 230
         }

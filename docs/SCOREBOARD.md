@@ -353,6 +353,7 @@ rows citing new evidence.
 | 2026-12-24 (mid-swarm) | F01/F02/F03/F21/F22/F23 perf-stability ‡ | overall ‡ 9.0/8.6/8.6/9.0 | — | ≈8.8 ‡ | 0 P0 / 1 P1 | score-perf-stability.md, tests 315/0 | ITERATE (below bar) |
 | 2026-12-24 11:21 | Editor/Export/Record/Scene/Transitions/Bloat | — | 6.3/6.6/6.4/5.8/6.4/5.3 | see §7.10 | 0 P0 proven / 8 P1 | critic-pass.md code audit | ITERATE everywhere |
 | 2026-12-24 11:36 | ALL — board transcription | §3/§7 | §3/§7 | zero PASS | per-source, do not sum | 9 score-*.md + critic-pass.md; poll HEAD 7031129 dirty 161 | ITERATE / UNVERIFIED |
+| 2026-12-24 ~15:00 | F02/F21/F22/F23 perf-stability re-score ‡ | overall ‡ 9.2/8.9/8.7/9.1 (was 9.0/8.6/8.6/9.0) | — | ≈9.0 ‡ (Stab capped 8.9, §2) | 0 P0 / 2 P1 (337 MB bundle; no device/CI tier) | rescore-perf-2026-12-24.md; HEAD 1c09cda dirty; tests 432/0 (24 suites), tsc clean, lint 0 err/4 warn, expo export ios exit 0 | ITERATE / device UNVERIFIED — §9 |
 
 ---
 
@@ -576,3 +577,67 @@ diagnostics). Standing bans held at snapshot (no preroll, no
   **nothing can PASS until settled tree + green CI Swift build +
   Jaizon device pass + fresh populated renders, then independent
   QA + critic re-score (lower wins).**
+
+---
+
+## 8. Independent re-score 2026-12-24 ~14:58 UTC (screens + effects)
+
+Source: `docs/audits/rescore-2026-12-24.md`. HEAD `1c09cda`, tree dirty
+and moving during scoring (87→93 entries) — scores bound to snapshot,
+stale on next edit (§4.7). Evidence: code audit + `npm test` all 24
+suites pass + `tsc` clean + ffprobe/own SSIM samples + **CI run
+51595386145 SUCCESS 13:31 UTC** (Swift compiles at HEAD; dirty files
+not covered). No device/simulator/fresh render: caps Fid/Vis ≤7.9,
+Perf/Stab ≤8.9. **Zero PASS; all ITERATE / device-UNVERIFIED.**
+
+| Area | Prior | Re-score F/V/P/S | Overall | P0/P1 |
+|---|---|---|---|---|
+| Screens S01–S10 | 7.2 | 7.4/7.0/6.9/7.3 | 7.2 | 0 / bloat, preview-60 vs export-30 parity |
+| Masking F06–F09 | 6.3–6.9 | 7.6/6.8/6.2/7.3 | 7.0 | 0 / flowSign unverified, unbounded precompute, preview≠export matte |
+| Posters catalog/still | 6.0 | 7.9/7.2/7.0/7.5 | 7.4 | 0 / bundle size |
+| Animated posters F10/F14 | 4.6 | 7.6/7.0/6.8/7.4 | 7.2 | 0 / ambient seam 0.855, 10×7–11.5s not 16×≥60s |
+| Composite F26 | 5.8 | 7.4/6.8/6.4/7.2 | 7.0 | 0 / as masking+animated |
+| Transitions F16–F19 | 7.0/6.4 | 7.5/6.8/7.0/7.6 | 7.2 | 0 / per-kind device verification absent (§3c ☐), tempo unmeasured (disclosed) |
+| Aspect F15 | 7.8†/7.1 | 7.7/7.0/7.9/7.6 | 7.6 | 0 / device sweep missing |
+| Motion F20 | 8.0† | 7.8/7.2/7.9/7.6 | 7.6 | 0 / device feel missing |
+| AI isolation F27 | 6.2 | 7.4/6.7/6.0/7.0 | 6.8 | 0 / as masking |
+| Person effects F25 | 2.3–7.5 | 7.6/6.9/7.0/7.4 | 7.2 | 0 / device sweep of modes missing |
+
+Verified fixed since prior round: 119-poster catalog (recounted, all
+286 requires exist), loop seams (own SSIM 0.949–0.968), HEVC 1080
+loops/ambient, honest zoom labels, export size floor, 120 BPM
+disclosure, renderLayers native side, neon/ink/echo translator,
+30 fps plate bucket, 21:9 2520×1080, ReduceMotion, panel haptics,
+ExtraStyles Swift deleted, Takes face, Settings 14→12 controls,
+keyframes/chroma/edge-detail/HQ tiers wired, bridge-contract tests
+green. History rows for §6: 2026-12-24 14:58 UTC, items above,
+evidence rescore-2026-12-24.md, status ITERATE/UNVERIFIED, zero PASS.
+
+## 9. Independent re-score 2026-12-24 ~15:00 UTC (perf/stability + whole-tree)
+
+Source: `docs/audits/rescore-perf-2026-12-24.md`. HEAD `1c09cda`, dirty
+(87→95 porcelain during the run; beat/bundled agent editing
+`src/lib/backgrounds.ts`, `editor.tsx`, `BackgroundPanel.tsx` + asset
+mp4s). Report only, nothing fixed. F23 row in §3b is superseded by this
+section; §6 history row appended.
+
+Evidence (all this round): `npm test` 24 suites **432 pass / 0 fail**
+(was 14 suites 315/0, 2 transients); `npx tsc --noEmit` clean (was
+UNVERIFIED timeout); `npm run lint` exit 0, 0 errors / 4 warnings (was
+UNVERIFIED); `expo export --platform ios` exit 0 — 268 files, **337 MB**
+(332 MB assets, 5.3 MB JS). Greps: ExtraStyles native deletion confirmed
+(no `ExtraStyles*.swift`, no bridge symbols — **F02's P1 closed**; total
+Swift 21,381 lines); preroll + `AVVideoExpectedSourceFrameRateKey` bans
+held (comments only); cartoon/hyperreal zero in `src`; old palette only
+content colours + splash `#101114` (`app.json:38`, P2); no unmeasured fps
+claims in UI/docs (config/readout/target wording only).
+
+Score ‡ (Correctness/Code/Perf/Stability): **9.2/8.9/8.7/9.1 ≈ 9.0**
+(was ≈8.8); board-valid Perf 8.7, Stability capped 8.9 (§2, no
+device/CI tier verified). **Status: ITERATE / device UNVERIFIED — not a
+PASS** despite the headline: P1-1 bundle payload 337 MB (~6× the ~54 MB
+critic estimate; optimize-bundle work in flight, re-measure after);
+P1-2 no green-CI id for this tree + no device fps/thermals/memory.
+P0: none. P2: 4 lint warnings (`export.tsx:592`, `backgrounds.ts:60`
+— both in in-flight bundled files — `whisper.ts:64`,
+`StudioContext.tsx:1397`), splash shade, DEP0190 in test runner.

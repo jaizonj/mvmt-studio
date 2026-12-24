@@ -1644,6 +1644,14 @@ export function BackgroundPanel({
                       value={poster.grainLightSweep}
                       onChange={(grainLightSweep) => patchPoster({ grainLightSweep })}
                     />
+                  </>
+                ) : null}
+                {animateOn ? (
+                  <>
+                    {/* Beat pulse on still AND loop plates alike:
+                        native pulses any poster plate once the
+                        payload carries bpm/beatOffsetSeconds
+                        (backgrounds.ts beatPulseTiming). */}
                     <ToggleRow
                       label={`Beat pulse · assumed ${ASSUMED_BEAT_BPM} BPM`}
                       value={poster.beatPulse}

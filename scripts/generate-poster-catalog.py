@@ -2,10 +2,15 @@
 """Generate the poster catalog block in src/lib/backgrounds.ts.
 
 Wires EVERY named poster (creative-first, personal build):
-  poster-hq stills (32, shader-animated, V+H) · poster-art (18,
-  detailed V+H) · posters (16, detailed V) · animated/ loops
+  poster-hq stills (32, shader-animated, V+H, overscan-1.25x
+  variant when present — drift headroom, scripts/poster-overscan.py)
+  · poster-art (18, detailed V+H, overscan detailed when present)
+  · posters (16, detailed V) · animated/ loops
   (poster-art V+H + posters V, finished files only) ·
   animated-poster-hq loops (finished only) + the AI hero loop.
+Loop entries' stills use the same overscan/detailed variant as
+their still entries (animate-off frame). --check fails if the
+generated block differs from backgrounds.ts (staleness gate).
 Graphic (3) and gradient (6) posters stay hand-written above the
 generated block. Existing ids/labels/gradients are parsed back
 out of backgrounds.ts and preserved (stable ids — a rerun never
@@ -161,6 +166,28 @@ class Catalog:
         return e
 
 
+def best_still(*candidates):
+    """First existing variant, best first (overscan > detailed >
+    plain). A rerun must never revert an overscan/detailed still
+    wired in backgrounds.ts back to the plain file."""
+    for c in candidates:
+        if os.path.exists(os.path.join(ROOT, c)):
+            return c
+    return candidates[-1]
+
+
+def hq_still(fb, orient):
+    return best_still(
+        f"assets/backgrounds/poster-hq/overscan-1.25x/{fb}-{orient}-overscan125.jpg",
+        f"assets/backgrounds/poster-hq/{fb}-{orient}.jpg")
+
+
+def art_still(base, orient):
+    return best_still(
+        f"assets/backgrounds/poster-art/overscan-1.25x/{base}-{orient}-detailed-overscan125.jpg",
+        f"assets/backgrounds/poster-art/{base}-{orient}-detailed.jpg")
+
+
 def scan(cat):
     def bases(subdir, suffix):
         out = []
@@ -175,16 +202,14 @@ def scan(cat):
         base = HQ_BASE.get(fb, fb)
         hq.append(cat.entry(
             f"poster-hq-{base}", title(base),
-            f"assets/backgrounds/poster-hq/{fb}-vertical.jpg",
-            f"assets/backgrounds/poster-hq/{fb}-horizontal.jpg",
+            hq_still(fb, "vertical"), hq_still(fb, "horizontal"),
             halftone=0.5))
     # --- poster-art stills (detailed, shader) ---
     art = []
     for base in bases("poster-art", "-vertical-detailed.jpg"):
         art.append(cat.entry(
             f"poster-art-{base}", LABELS.get(f"poster-hq-{base}", title(base)) + " Art",
-            f"assets/backgrounds/poster-art/{base}-vertical-detailed.jpg",
-            f"assets/backgrounds/poster-art/{base}-horizontal-detailed.jpg",
+            art_still(base, "vertical"), art_still(base, "horizontal"),
             halftone=0.5))
     # --- posters stills (detailed, shader; no horizontal variant) ---
     photo = []
@@ -203,8 +228,7 @@ def scan(cat):
         if dv or dh:
             loops.append(cat.entry(
                 f"animated-art-{base}", LABELS.get(f"poster-hq-{base}", title(base)) + " Loop",
-                f"assets/backgrounds/poster-art/{base}-vertical-detailed.jpg",
-                f"assets/backgrounds/poster-art/{base}-horizontal-detailed.jpg",
+                art_still(base, "vertical"), art_still(base, "horizontal"),
                 video_v=vv if dv else None, video_h=vh if dh else None,
                 loop=10))
     for base in bases("posters", "-detailed.jpg"):
@@ -224,15 +248,14 @@ def scan(cat):
                 base, (f"animated-hq-{base}", LABELS.get(f"poster-hq-{base}", title(base)) + " Loop"))
             hq_loops.append(cat.entry(
                 eid, label,
-                f"assets/backgrounds/poster-hq/{fb}-vertical.jpg",
-                f"assets/backgrounds/poster-hq/{fb}-horizontal.jpg",
+                hq_still(fb, "vertical"), hq_still(fb, "horizontal"),
                 video=v, loop=10))
     ai = "assets/backgrounds/animated-poster-hq/ai/grunge-halftone-splatter-ai-loop.mp4"
     if os.path.exists(os.path.join(ROOT, ai)) and probe_loop(os.path.join(ROOT, ai)):
         hq_loops.append(cat.entry(
             "animated-grunge-ai", "Grunge AI Loop",
-            "assets/backgrounds/poster-hq/grunge-halftone-splatter-vertical.jpg",
-            "assets/backgrounds/poster-hq/grunge-halftone-splatter-horizontal.jpg",
+            hq_still("grunge-halftone-splatter", "vertical"),
+            hq_still("grunge-halftone-splatter", "horizontal"),
             video=ai, loop=10))
 
     cat.sections = [
@@ -314,14 +337,20 @@ def orphan_reason(path):
         return "encode in flight / unfinished — rerun generator when renamed"
     if name.endswith((".json", ".log", ".md")):
         return "manifest/log/readme metadata, not artwork"
-    if "/overscan" in path:
-        return "overscan drift-headroom variant experiment, not catalog artwork"
+    if "/overscan-1.25x/" in path:
+        return "overscan variant not wired (no matching catalog entry/orientation)"
     if name.startswith("media-generation-") and name.endswith(".webp"):
         return "unnamed raw generation source; named JPG derivative ships instead"
+    if path.startswith("assets/backgrounds/poster-hq/") and name.endswith(("-vertical.jpg", "-horizontal.jpg")):
+        return "plain still superseded by overscan-1.25x variant (drift headroom)"
+    if path.startswith("assets/backgrounds/poster-art/") and name.endswith("-detailed.jpg"):
+        return "detailed still superseded by overscan-1.25x detailed variant (drift headroom)"
     if path.startswith("assets/backgrounds/poster-art/") and not name.endswith("-detailed.jpg"):
         return "plain variant superseded by -detailed (same artwork, less detail)"
     if path.startswith("assets/backgrounds/posters/") and not name.endswith("-detailed.jpg"):
         return "plain variant superseded by -detailed (same artwork, less detail)"
+    if path.startswith("assets/backgrounds/posters-graphic/") and "hires-detailed" in name:
+        return "hires detailed graphic still not wired (hand-written GRAPHIC entries)"
     if path.startswith("assets/backgrounds/posters-graphic/") and not name.endswith("-detailed.jpg"):
         return "plain variant superseded by -detailed (same artwork, less detail)"
     return "UNEXPLAINED — investigate"
@@ -353,6 +382,27 @@ def main():
     ts = open(TS).read()
     cat = scan(Catalog(parse_existing(ts)))
     block = emit(cat)
+    stale = False
+    if "--check" in sys.argv:
+        # Staleness gate: generated block must match backgrounds.ts
+        # exactly, else a rerun would silently change the catalog
+        # (e.g. revert overscan stills to plain). Report the
+        # differing entry ids and fail.
+        m = re.search(re.escape(BEGIN) + r".*?" + re.escape(END), ts, flags=re.S)
+        if not m:
+            raise SystemExit("generated-block markers missing in backgrounds.ts")
+        if m.group(0) != block:
+            stale = True
+            cur = {ln.split("'")[1]: ln for ln in m.group(0).splitlines()
+                   if ln.startswith("  { id: '")}
+            new = {ln.split("'")[1]: ln for ln in block.splitlines()
+                   if ln.startswith("  { id: '")}
+            for eid in sorted(set(cur) | set(new)):
+                if cur.get(eid) != new.get(eid):
+                    print("  STALE", eid)
+            print("catalog block is STALE — rerun without --check to rewrite")
+        else:
+            print("catalog block up to date (generated == backgrounds.ts)")
     if "--check" not in sys.argv:
         if BEGIN in ts and END in ts:
             ts = re.sub(re.escape(BEGIN) + r".*?" + re.escape(END), block, ts, flags=re.S)
@@ -377,7 +427,7 @@ def main():
         print("  UNEXPLAINED", p)
     if "--qa" in sys.argv:
         write_qa(cat, rows, shipped, total, counts)
-    return 1 if unexplained else 0
+    return 1 if (unexplained or stale) else 0
 
 
 def write_qa(cat, rows, shipped, total, counts):
