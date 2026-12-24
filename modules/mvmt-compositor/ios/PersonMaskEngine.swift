@@ -870,7 +870,7 @@ enum PersonMaskEngine {
       var forwardValid = false
       var backwardValid = false
       if sampleCount > 0, let previousFlowBuffer, let flowBuffer {
-        if let flow = autoreleasepool({ computeFlow(
+        if let flow = autoreleasepool(invoking: { computeFlow(
           from: previousFlowBuffer, to: flowBuffer,
           flowWidth: flowWidth, flowHeight: flowHeight,
           displacementScaleX: Double(width) / Double(flowWidth),
@@ -879,7 +879,7 @@ enum PersonMaskEngine {
           forwardFlow = flow
           forwardValid = true
         }
-        if let flow = autoreleasepool({ computeFlow(
+        if let flow = autoreleasepool(invoking: { computeFlow(
           from: flowBuffer, to: previousFlowBuffer,
           flowWidth: flowWidth, flowHeight: flowHeight,
           displacementScaleX: Double(width) / Double(flowWidth),
@@ -1371,7 +1371,7 @@ enum PersonMaskEngine {
     request: VNGeneratePersonSegmentationRequest,
     ciContext: CIContext,
     width: Int,
-    height: height
+    height: Int
   ) -> [UInt8]? {
     let handler = VNImageRequestHandler(
       cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])

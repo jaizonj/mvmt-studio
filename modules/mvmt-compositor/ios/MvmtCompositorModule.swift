@@ -8788,7 +8788,7 @@ private final class CaptureCoordinator: NSObject,
           // session uncommitted. Guard it and take the error path.
           var addedInput = false
           if session.canAddInput(input) {
-            addedInput = avTry { session.addInput(input) } == nil
+            addedInput = avTry { self.session.addInput(input) } == nil
           }
           if addedInput {
             videoInput = input
@@ -8824,17 +8824,17 @@ private final class CaptureCoordinator: NSObject,
 
     if audioInput == nil, let audioDevice = AVCaptureDevice.default(for: .audio) {
       if let input = try? AVCaptureDeviceInput(device: audioDevice), session.canAddInput(input),
-        avTry({ session.addInput(input) }) == nil
+        avTry({ self.session.addInput(input) }) == nil
       {
         audioInput = input
       }
     }
 
     if session.outputs.first(where: { $0 === videoOutput }) == nil, session.canAddOutput(videoOutput) {
-      avTry { session.addOutput(videoOutput) }
+      avTry { self.session.addOutput(self.videoOutput) }
     }
     if session.outputs.first(where: { $0 === audioOutput }) == nil, session.canAddOutput(audioOutput) {
-      avTry { session.addOutput(audioOutput) }
+      avTry { self.session.addOutput(self.audioOutput) }
     }
     session.commitConfiguration()
     sessionConfigured = true
@@ -8853,9 +8853,9 @@ private final class CaptureCoordinator: NSObject,
     // is checked, and the guard keeps a surprise raise from
     // aborting the app mid-configuration.
     if session.canSetSessionPreset(.hd1920x1080) {
-      avTry { session.sessionPreset = .hd1920x1080 }
+      avTry { self.session.sessionPreset = .hd1920x1080 }
     } else if session.canSetSessionPreset(.high) {
-      avTry { session.sessionPreset = .high }
+      avTry { self.session.sessionPreset = .high }
     }
   }
 
@@ -8893,7 +8893,7 @@ private final class CaptureCoordinator: NSObject,
     // dimensional preset throws NSInvalidArgumentException (the
     // Round 3 launch crash) — the session must defer to the input
     // before the device format is touched.
-    if avTry({ session.sessionPreset = .inputPriority }) != nil {
+    if avTry({ self.session.sessionPreset = .inputPriority }) != nil {
       applyPresetSteeringLocked()
       return
     }
@@ -9778,9 +9778,9 @@ private final class CaptureCoordinator: NSObject,
     var writerStartedOk = false
     let writerStartException = avTry {
       writer.add(videoInput)
-      videoWriterInput = videoInput
-      if let audioFormat = pendingAudioFormat {
-        addAudioInputLocked(formatDescription: audioFormat)
+      self.videoWriterInput = videoInput
+      if let audioFormat = self.pendingAudioFormat {
+        self.addAudioInputLocked(formatDescription: audioFormat)
       }
       writerStartedOk = writer.startWriting()
       if writerStartedOk {
