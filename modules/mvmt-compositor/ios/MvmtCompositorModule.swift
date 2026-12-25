@@ -8517,7 +8517,7 @@ private final class PreviewStore {
       throw error
     }
     let durationSeconds = CMTimeGetSeconds(built.duration)
-    let previewId = await MainActor.run { () -> String in
+    _ = await MainActor.run { () -> String in
       let item = AVPlayerItem(asset: built.composition)
       // Guarded: -[AVPlayerItem setVideoComposition:] validates the
       // composition against the asset and can THROW an uncaught

@@ -1059,6 +1059,22 @@ final class MvmtTransitionRenderer {
   private let cacheLock = NSLock()
   private let backgroundImageCache = MvmtByteCache<CIImage>(budgetBytes: 48_000_000)
   private let videoFrameCache = MvmtByteCache<CIImage>(budgetBytes: 64_000_000)
+  /// Short-TTL negative cache for failed background plates: a
+  /// corrupt/missing plate otherwise re-opens the file every
+  /// frame. 5s TTL so a plate that lands (bundled URI resolves)
+  /// recovers quickly; capped so keys cannot grow unbounded.
+  private var plateMisses: [String: Date] = [:]
+  private func plateMissed(_ key: String) -> Bool {
+    cacheLock.lock(); defer { cacheLock.unlock() }
+    guard let at = plateMisses[key] else { return false }
+    if Date().timeIntervalSince(at) > 5 { plateMisses[key] = nil; return false }
+    return true
+  }
+  private func notePlateMiss(_ key: String) {
+    cacheLock.lock(); defer { cacheLock.unlock() }
+    if plateMisses.count > 512 { plateMisses.removeAll() }
+    plateMisses[key] = Date()
+  }
 
   // Weak registry so a memory warning can purge every live
   // renderer's retained graphs (AdaptivePreviewQuality observer).
