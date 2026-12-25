@@ -142,12 +142,16 @@ interface InteractionState {
 const TrimHandle = memo(function TrimHandle({
   clipId,
   edge,
+  width,
   emitTrimDrag,
   getScale,
   onGestureActiveChange,
 }: {
   clipId: string;
   edge: 'start' | 'end';
+  /** Grab width, capped by the caller at half the segment so the
+   *  two handles never overlap and swallow a short cut whole. */
+  width: number;
   emitTrimDrag: (event: TimelineTrimDragEvent) => void;
   getScale: () => number;
   onGestureActiveChange: (active: boolean) => void;
@@ -199,7 +203,11 @@ const TrimHandle = memo(function TrimHandle({
   return (
     <View
       {...responder.panHandlers}
-      style={[styles.trimHandle, edge === 'start' ? styles.trimHandleStart : styles.trimHandleEnd]}
+      style={[
+        styles.trimHandle,
+        { width },
+        edge === 'start' ? styles.trimHandleStart : styles.trimHandleEnd,
+      ]}
       accessible
       accessibilityRole="adjustable"
       accessibilityLabel={`Drag to trim the ${edge} of the selected cut`}>
@@ -628,6 +636,7 @@ const ClipSegment = memo(function ClipSegment({
           <TrimHandle
             clipId={clipId}
             edge="start"
+            width={Math.min(HANDLE_WIDTH, width / 2)}
             emitTrimDrag={emitTrimDrag}
             getScale={getScale}
             onGestureActiveChange={onGestureActiveChange}
@@ -635,6 +644,7 @@ const ClipSegment = memo(function ClipSegment({
           <TrimHandle
             clipId={clipId}
             edge="end"
+            width={Math.min(HANDLE_WIDTH, width / 2)}
             emitTrimDrag={emitTrimDrag}
             getScale={getScale}
             onGestureActiveChange={onGestureActiveChange}
@@ -792,7 +802,14 @@ export const TimelineStrip = memo(function TimelineStrip({
     () => clips.reduce((sum, c) => sum + Math.max(0, c.lengthSeconds), 0),
     [clips],
   );
-  const totalWidth = Math.max(1, total * pxPerSecond);
+  // Content width is the sum of the SEGMENTS' widths (18pt floor
+  // each), not total×scale: many sub-0.3s cuts (stutter/fast
+  // pieces) would otherwise overflow the declared width and the
+  // last cuts were clipped/unreachable in the horizontal scroll.
+  const totalWidth = Math.max(
+    1,
+    clips.reduce((sum, c) => sum + Math.max(18, c.lengthSeconds * pxPerSecond), 0),
+  );
   // Cut boundaries for scrub detents (map §3.4): crossing one while
   // scrubbing snaps; rebuilt per render alongside total (strip is small).
   const boundaries: number[] = [];

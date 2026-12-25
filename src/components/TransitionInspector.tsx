@@ -244,10 +244,12 @@ export const TransitionInspector = memo(function TransitionInspector({
   const maxFrames = entry?.maxDurationFrames ?? MAX_TRANSITION_DURATION_FRAMES;
   // Clamp to the RESOLVED kind's range: a legacy Auto boundary can
   // store a duration legal for its manual kind but not the pick.
-  const durationFrames = Math.min(
-    maxFrames,
-    Math.max(minFrames, t?.durationFrames ?? entry?.defaultDurationFrames ?? 12),
-  );
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  const storedDuration =
+    t?.durationFrames !== undefined && Number.isFinite(t.durationFrames)
+      ? t.durationFrames
+      : (entry?.defaultDurationFrames ?? 12);
+  const durationFrames = Math.min(maxFrames, Math.max(minFrames, storedDuration));
 
   const base: EdlSegmentTransition = t ?? { kind: 'none', durationFrames };
 
@@ -265,7 +267,20 @@ export const TransitionInspector = memo(function TransitionInspector({
     const params: Record<string, number | string | boolean> = {};
     for (const spec of def.params) {
       const v = base.params?.[spec.key];
-      if (v !== undefined) params[spec.key] = v;
+      if (v === undefined) continue;
+      // Carry only values valid for the NEW kind: a same-key param
+      // can mean something else there (travel direction 'left'
+      // into spin's clockwise/counter, a wider numeric range) and
+      // left the inspector showing an unselectable value.
+      if (spec.kind === 'enum') {
+        if (typeof v === 'string' && spec.options?.includes(v)) params[spec.key] = v;
+      } else if (spec.kind === 'number') {
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          params[spec.key] = Math.min(spec.max ?? v, Math.max(spec.min ?? v, v));
+        }
+      } else if (typeof v === 'boolean') {
+        params[spec.key] = v;
+      }
     }
     onChange(
       clean({
@@ -333,7 +348,7 @@ export const TransitionInspector = memo(function TransitionInspector({
   // One beat at 120 BPM is 0.5s = fps/2 frames, so these presets are
   // 1/2/4 beats — they were previously labelled ½/1/2, understating
   // every duration by 2×. Labels fixed, durations unchanged.
-  const beatFrames = Math.max(1, Math.round(fps / 2)); // 1 beat at assumed 120 BPM
+  const beatFrames = Math.max(1, Math.round(safeFps / 2)); // 1 beat at assumed 120 BPM
   const beatPresets = [
     { label: '1 beat', frames: beatFrames },
     { label: '2 beats', frames: beatFrames * 2 },
@@ -393,7 +408,7 @@ export const TransitionInspector = memo(function TransitionInspector({
               minimumValue={minFrames}
               maximumValue={maxFrames}
               step={1}
-              format={(v) => `${Math.round(v)}f · ${(v / fps).toFixed(2)}s`}
+              format={(v) => `${Math.round(v)}f · ${(v / safeFps).toFixed(2)}s`}
               onCommit={(v) => onChange(clean({ ...base, durationFrames: Math.round(v) }))}
             />
             {beatPresets.length > 0 ? (

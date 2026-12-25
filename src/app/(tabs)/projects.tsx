@@ -46,7 +46,9 @@ export default function ProjectsScreen() {
   };
 
   const startNewProject = () => {
-    studio.createProject();
+    const active = projects.find((p) => p.id === activeProjectId);
+    const untouched = active && active.takes.length === 0 && active.track === null;
+    if (!untouched) studio.createProject();
     router.push('/project/record');
   };
 
@@ -90,6 +92,9 @@ export default function ProjectsScreen() {
   return (
     <ScrollView
       style={styles.root}
+      keyboardShouldPersistTaps="handled"
+      keyboardDismissMode="on-drag"
+      automaticallyAdjustKeyboardInsets
       contentContainerStyle={{ paddingTop: insets.top + spacing.xl, paddingBottom: spacing.xxxl }}>
       <View style={styles.header}>
         <Text style={styles.largeTitle}>Projects</Text>

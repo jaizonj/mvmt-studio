@@ -228,6 +228,7 @@ export function useMixMasterProfile(
   const key = `${originalUri ?? ''}|${settingsKey}`;
   const [loaded, setLoaded] = useState<{
     key: string;
+    uri: string;
     profile: MixMasterProfile | null;
   } | null>(null);
 
@@ -237,7 +238,7 @@ export function useMixMasterProfile(
     void loadMixMasterProfile(originalUri, resolvedStages)
       .then((profile) => {
         if (!alive) return;
-        setLoaded({ key, profile });
+        setLoaded({ key, uri: originalUri, profile });
       })
       .catch(() => {});
     return () => {
@@ -250,9 +251,14 @@ export function useMixMasterProfile(
 
   if (!originalUri || !enabled) return { profile: null, loading: false };
   if (loaded && loaded.key === key) return { profile: loaded.profile, loading: false };
-  // Loading for this key — keep the previous profile (if any) on
-  // screen until the new one lands.
-  return { profile: loaded?.profile ?? null, loading: true };
+  // Loading for this key — keep the previous profile on screen
+  // until the new one lands, but ONLY for the same song: after a
+  // track change the previous song's findings/curves must not sit
+  // under the new track's name (wave D audit).
+  return {
+    profile: loaded && loaded.uri === originalUri ? loaded.profile : null,
+    loading: true,
+  };
 }
 
 /**

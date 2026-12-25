@@ -45,7 +45,11 @@ export function KeyframePanel({
   onChange: (tracks: KeyframeTracks | undefined) => void;
 }) {
   const positionSeconds = useTickValue(positionStore);
-  const songFrame = regionStartFrame + Math.round(positionSeconds * fps);
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  const safePosition =
+    Number.isFinite(positionSeconds) && positionSeconds > 0 ? positionSeconds : 0;
+  const safeRegion = Number.isFinite(regionStartFrame) ? regionStartFrame : 0;
+  const songFrame = safeRegion + Math.round(safePosition * safeFps);
   const [param, setParam] = useState<KeyframeParam>('effectIntensity');
   const [easing, setEasing] = useState<KeyframeEasing>('ease-in-out');
   const [draft, setDraft] = useState<{ param: KeyframeParam; value: number } | null>(null);
@@ -151,8 +155,8 @@ export function KeyframePanel({
 
       {keys.length > 0 ? (
         <View style={styles.keyList}>
-          {keys.map((key) => (
-            <View key={key.frame} style={styles.keyRow}>
+          {keys.map((key, keyIndex) => (
+            <View key={`${key.frame}-${keyIndex}`} style={styles.keyRow}>
               <Ionicons name="diamond-outline" size={13} color={colors.accent} />
               <Text style={styles.keyText}>
                 frame {key.frame} · {format(key.value)}

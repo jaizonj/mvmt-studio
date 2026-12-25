@@ -1,7 +1,7 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { Image } from 'expo-image';
-import { router } from 'expo-router';
-import { useEffect, useRef, useState } from 'react';
+import { router, usePathname } from 'expo-router';
+import { useEffect, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
@@ -44,21 +44,47 @@ function projectDuration(project: Project): number | null {
   return project.trackRegion.durationSeconds ?? project.track?.durationSeconds ?? null;
 }
 
+/**
+ * Cold-launch routing fires once per JS session (module scope, not
+ * a component ref): a remount of the Studio tab — navigation reset,
+ * Fast Refresh — must not bounce the user back into Record after
+ * they deliberately backed out to Studio.
+ */
+let coldLaunchRouted = false;
+
 export default function StudioHome() {
+  const pathname = usePathname();
   const insets = useSafeAreaInsets();
   const studio = useStudio();
   const { activeProject, projects, hydrated } = studio;
-  const heroThumb = useProjectThumbnail(activeProject);
+  // RECENT hero = most recent project WITH content (populated QA
+  // P1). Cold launch deliberately makes a fresh empty project the
+  // active one, so keying the hero off activeProject showed
+  // "Untitled project" with a placeholder while the real cut sat
+  // buried in Projects. The fresh project still opens in Record;
+  // it just never headlines Studio until it has a song or a take.
+  const heroProject =
+    projects
+      .filter((project) => project.takes.length > 0 || project.track !== null)
+      .reduce<Project | null>(
+        (latest, project) => (!latest || project.updatedAt >= latest.updatedAt ? project : latest),
+        null,
+      );
+  const heroThumb = useProjectThumbnail(heroProject);
 
   // Open straight into the camera (Jaizon, 2026-11-09: "the app
   // doesn't open with the camera running"). With an active project,
   // a cold launch lands in its Record screen — camera live,
   // Snapchat-style. Once per mount: backing out to Studio to look
   // at projects must not bounce straight back in.
-  const launchedRef = useRef(false);
   useEffect(() => {
-    if (!hydrated || !activeProject || launchedRef.current) return;
-    launchedRef.current = true;
+    if (!hydrated || !activeProject || coldLaunchRouted) return;
+    // A deep link that landed on a project screen (or another tab)
+    // is the user's destination — never hijack it into Record, and
+    // decide once: a later first visit to Studio must not bounce
+    // into the camera either.
+    coldLaunchRouted = true;
+    if (pathname !== '/') return;
     // Jaizon (2026-11-09): open to a FRESH project, not the most
     // recent. If the restored active project has content (takes or
     // a track), start a new one for this session — the old project
@@ -67,10 +93,14 @@ export default function StudioHome() {
     const hasContent = activeProject.takes.length > 0 || activeProject.track !== null;
     if (hasContent) studio.createProject();
     router.push('/project/record');
-  }, [hydrated, activeProject, studio]);
+  }, [hydrated, activeProject, studio, pathname]);
 
   const startNewProject = () => {
-    studio.createProject();
+    // Reuse an untouched active project instead of piling up
+    // identical empties on every New Video tap.
+    const untouched =
+      activeProject && activeProject.takes.length === 0 && activeProject.track === null;
+    if (!untouched) studio.createProject();
     router.push('/project/record');
   };
 
@@ -83,8 +113,10 @@ export default function StudioHome() {
     router.push(projectResumeRoute(project));
   };
 
-  const isEmpty = hydrated && projects.length === 0;
-  const heroDuration = activeProject ? projectDuration(activeProject) : null;
+  // No project with content yet (none at all, or only the fresh
+  // empty one) — the first-video empty state, not an Untitled hero.
+  const isEmpty = hydrated && heroProject === null;
+  const heroDuration = heroProject ? projectDuration(heroProject) : null;
 
   return (
     <ScrollView
@@ -107,11 +139,11 @@ export default function StudioHome() {
         </View>
       ) : (
         <>
-          {hydrated && activeProject ? (
+          {hydrated && heroProject ? (
             <Pressable
-              onPress={() => openProject(activeProject)}
+              onPress={() => openProject(heroProject)}
               accessibilityRole="button"
-              accessibilityLabel={`Continue ${activeProject.name}. ${projectStageLabel(activeProject)}`}
+              accessibilityLabel={`Continue ${heroProject.name}. ${projectStageLabel(heroProject)}`}
               style={({ pressed }) => [styles.hero, pressed && styles.heroPressed]}>
               {heroThumb ? (
                 <Image source={heroThumb} style={styles.heroImage} contentFit="cover" transition={150} />
@@ -125,7 +157,7 @@ export default function StudioHome() {
               </View>
               <View style={styles.heroMeta}>
                 <Text style={styles.heroName} numberOfLines={1}>
-                  {activeProject.name}
+                  {heroProject.name}
                   {heroDuration !== null ? ` · ${formatTime(heroDuration)}` : ''}
                 </Text>
               </View>

@@ -2,7 +2,7 @@ import Ionicons from '@expo/vector-icons/Ionicons';
 import { useAudioPlayer } from 'expo-audio';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
-import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler';
 import Animated, {
   Easing,
   useAnimatedStyle,
@@ -30,8 +30,6 @@ import { useStudio } from '../store/StudioContext';
 import { colors, radius, spacing } from '../theme';
 
 const BAR_COUNT = 48;
-/** Denser bars in the zoomed view, resampled from the same peaks slice. */
-const ZOOM_BAR_COUNT = 64;
 /** Peaks resolution loadTrackPeaks returns (PEAK_BUCKETS in waveform.ts). */
 const PEAK_COUNT = 120;
 /**
@@ -51,16 +49,16 @@ const HANDLE_GRAB_POINTS = 22;
  * start and end (Jaizon, 2026-11-10 — the 15s/30s/1min/3min/Full
  * duration presets are gone, here and from the camera screen).
  *
- * Precision is 0.1s everywhere (2026-12-24): every stored value is
- * quantized to the 0.1 grid in storeRegion (the single choke point
- * for drag, tap-to-centre and steppers), readouts show tenths
- * (m:ss.d), steppers move ±0.1s per tap and ±1s on long-press, and
- * a Full|Region zoom toggle re-frames the waveform on the region
- * plus ~25% padding each side so 0.1s is several points of drag
- * instead of a fraction of one. Haptics (src/lib/haptics.ts): a tick
- * per 0.1 boundary crossed while dragging or stepping, a stronger
- * snap on whole seconds / edges / the min-region stop, selection on
- * zoom switches.
+ * Precision is 0.1s everywhere: every stored value is quantized to
+ * the 0.1 grid in storeRegion (the single choke point for drag,
+ * tap-to-centre and steppers), readouts show tenths (m:ss.d), and
+ * steppers move ±0.1s per tap and ±1s on long-press for fine
+ * placement. There is deliberately NO Full/Region toggle or zoom
+ * mode (removed 2026-12-25): the waveform always shows the whole
+ * song and the start/end handles are simply dragged on it.
+ * Haptics (src/lib/haptics.ts): a tick per 0.1 boundary crossed
+ * while dragging or stepping, a stronger snap on whole seconds /
+ * edges / the min-region stop.
  *
  * The highlighted window on the waveform carries a handle at each
  * edge: drag the left handle to set the start, the right handle to
@@ -93,7 +91,7 @@ const HANDLE_GRAB_POINTS = 22;
  * geometry, labels and preview are fully real either way.
  */
 export function AudioRegionPicker() {
-  const { track, trackRegion, setTrackRegion } = useStudio();
+  const { track, trackRegion, setTrackRegion, setTrackDuration } = useStudio();
   const duration = track?.durationSeconds ?? 0;
   const region = effectiveRegion(trackRegion, duration);
   const [barWidth, setBarWidth] = useState(0);
@@ -102,16 +100,6 @@ export function AudioRegionPicker() {
     [],
   );
   const [previewing, setPreviewing] = useState(false);
-  // Zoom: Full song (default) or Region + ~25% padding. The window is
-  // captured state, NOT derived from the live region — deriving it
-  // would rescale the waveform under the finger mid-drag. It
-  // re-frames after a drag/nudge only if the region reaches its edge.
-  // Tagged with the track uri: a track switch unzooms by construction
-  // (no reset effect — the old window means nothing on a new track).
-  const [zoomState, setZoomState] = useState<{
-    uri: string | undefined;
-    window: { start: number; end: number };
-  } | null>(null);
   // Motion-3: waveform draw-in progress (0→1, staggered per bar in
   // WaveBar) and the magnetic-snap pulse on the active handle.
   const reducedMotion = useReducedMotion();
@@ -138,16 +126,47 @@ export function AudioRegionPicker() {
 
   const trackUri = track?.uri;
   const trackName = track?.name;
-  const zoomed = zoomState !== null && zoomState.uri === trackUri;
-  const zoomWindow = zoomed ? zoomState.window : null;
 
-  const player = useAudioPlayer(track?.uri ?? null);
+  // keepAudioSessionActive is load-bearing (see record.tsx): without
+  // it, pausing/finishing this preview player deactivates the shared
+  // AVAudioSession ~100ms later, which can silence the song / disrupt
+  // the mic under the next take's native capture.
+  const player = useAudioPlayer(track?.uri ?? null, { keepAudioSessionActive: true });
+
+  // A freshly picked track arrives with NO duration (pickAudioTrack
+  // returns uri+name only). The record screen's player usually learns
+  // it, but this picker must not dead-end on "come back later" if it
+  // hasn't yet: report our own player's duration to the store so the
+  // handles appear as soon as the file loads, right here.
+  useEffect(() => {
+    // URI-tagged (pass-3 P1): capture the song this player was
+    // created for. useAudioPlayer recreates the player per source,
+    // but a status event already in flight from the previous song
+    // can still land after a switch — tagged with the old uri, the
+    // store drops it instead of stamping the old length on the
+    // new song.
+    const measuredUri = trackUri;
+    if (!measuredUri) return;
+    const apply = (seconds: number) => {
+      if (seconds > 0) setTrackDuration(seconds, measuredUri);
+    };
+    apply(player.currentStatus.duration);
+    const sub = player.addListener('playbackStatusUpdate', (status) => apply(status.duration));
+    return () => sub.remove();
+  }, [player, setTrackDuration, trackUri]);
+
+  // A track switch invalidates any preview in flight (render-phase
+  // reset, same pattern as Sheet — no setState-in-effect cascade).
+  const [prevTrackUri, setPrevTrackUri] = useState(trackUri);
+  if (trackUri !== prevTrackUri) {
+    setPrevTrackUri(trackUri);
+    setPreviewing(false);
+  }
 
   // Peaks are the real decoded buckets once they land (stored tagged
   // with their uri); until then — and on any track switch — they are
   // the stand-in, so first paint is exactly what it always was. The
-  // RAW buckets are kept (not pre-sampled bars) so the zoomed view
-  // can resample just its slice, denser.
+  // RAW buckets are kept and resampled to the bar count below.
   const [loadedPeaks, setLoadedPeaks] = useState<{ uri: string; peaks: number[] } | null>(null);
   useEffect(() => {
     if (!trackUri || !trackName) return;
@@ -162,20 +181,12 @@ export function AudioRegionPicker() {
   const standin = useMemo(() => standinPeaks(trackName ?? 'track', PEAK_COUNT), [trackName]);
   const peaks = loadedPeaks && loadedPeaks.uri === trackUri ? loadedPeaks.peaks : standin;
 
-  // Visible range: the zoom window when zoomed, else the full song.
-  const visStart = zoomed && zoomWindow ? zoomWindow.start : 0;
-  const visEnd = zoomed && zoomWindow ? zoomWindow.end : duration;
-  const visLength = Math.max(0.1, visEnd - visStart);
-  const barCount = zoomed ? ZOOM_BAR_COUNT : BAR_COUNT;
-  // Bars for the visible slice. Memoized on the window, so during a
-  // drag (window frozen) heights are stable and WaveBar memoization
-  // still bails out except where inRegion flips.
-  const bars = useMemo(() => {
-    if (duration <= 0) return samplePeaks(peaks, barCount);
-    const from = Math.max(0, Math.floor((visStart / duration) * peaks.length));
-    const to = Math.min(peaks.length, Math.max(from + 1, Math.ceil((visEnd / duration) * peaks.length)));
-    return samplePeaks(peaks.slice(from, to), barCount);
-  }, [peaks, barCount, duration, visStart, visEnd]);
+  // The waveform always shows the whole song (no zoom window):
+  // visible range is [0, duration] and the handles drag on it.
+  const visStart = 0;
+  const visEnd = duration;
+  const visLength = Math.max(0.1, duration);
+  const bars = useMemo(() => samplePeaks(peaks, BAR_COUNT), [peaks]);
 
   // Motion-3 draw-in: bars grow left→right when the picker opens on a
   // track (and again on a track switch). Real peaks landing later do
@@ -243,8 +254,7 @@ export function AudioRegionPicker() {
   if (!region) {
     return (
       <Text style={styles.empty}>
-        Track added. Its length is measured the first time it plays — record a take or tap preview in the editor, then
-        come back to choose a part.
+        Loading the song length… the start and end handles appear here as soon as it loads.
       </Text>
     );
   }
@@ -277,44 +287,6 @@ export function AudioRegionPicker() {
     return { start, end };
   };
 
-  /** Zoom window for a region: the region plus ~25% padding each side. */
-  const frameWindow = (start: number, end: number): { start: number; end: number } => {
-    const length = Math.max(MIN_REGION_SECONDS, end - start);
-    const target = Math.min(duration, length * 1.5);
-    let winStart = start - length * 0.25;
-    let winEnd = winStart + target;
-    if (winStart < 0) {
-      winEnd -= winStart;
-      winStart = 0;
-    }
-    if (winEnd > duration) {
-      winStart -= winEnd - duration;
-      winEnd = duration;
-    }
-    winStart = Math.max(0, quantizeRegionSeconds(winStart));
-    winEnd = Math.min(duration, Math.max(winStart + MIN_REGION_SECONDS, quantizeRegionSeconds(winEnd)));
-    return { start: winStart, end: winEnd };
-  };
-
-  /** After a discrete change, re-frame only if the region nears the window edge. */
-  const maybeReframe = (start: number, end: number) => {
-    if (!zoomed || !zoomWindow) return;
-    const margin = (zoomWindow.end - zoomWindow.start) * 0.05;
-    if (start < zoomWindow.start + margin || end > zoomWindow.end - margin) {
-      setZoomState({ uri: trackUri, window: frameWindow(start, end) });
-    }
-  };
-
-  const setZoom = (next: boolean) => {
-    if (next === zoomed) return;
-    hapticSelection();
-    if (next) {
-      setZoomState({ uri: trackUri, window: frameWindow(region.startSeconds, region.endSeconds) });
-    } else {
-      setZoomState(null);
-    }
-  };
-
   /**
    * Stepper nudge: ±0.1s per tap, ±1s on long-press. A tick for the
    * 0.1 step, the stronger snap for the 1s jump — and nothing when
@@ -334,7 +306,6 @@ export function AudioRegionPicker() {
       if (Math.abs(deltaSeconds) >= 1) hapticSnap();
       else hapticTick();
     }
-    maybeReframe(stored.start, stored.end);
   };
 
   const stepperProps = (endpoint: 'start' | 'end', direction: -1 | 1) => ({
@@ -407,8 +378,12 @@ export function AudioRegionPicker() {
   /* eslint-disable react-hooks/refs */
   const pan = Gesture.Pan()
     .runOnJS(true)
+    // Activate on touch-down: with the default minDistance a tap
+    // never activates the pan, so onEnd (tap-to-centre) never fired,
+    // and handle drags felt dead until the finger had travelled.
+    .minDistance(0)
     .onBegin((event) => {
-      // Hit-test the touch against the VISIBLE range: near an edge =
+      // Hit-test the touch against the waveform: near an edge =
       // that handle (nearest wins when the grab zones overlap on a
       // short region), inside = move, outside = move too (a tap there
       // centres the window — handled onEnd when it never travelled).
@@ -436,8 +411,8 @@ export function AudioRegionPicker() {
       const drag = dragRef.current;
       if (!drag || barWidth <= 0) return;
       if (Math.abs(event.translationX) > 3) dragMovedRef.current = true;
-      // Drag math maps points through the visible range captured at
-      // drag start, so a zoom re-frame can never move the goalposts.
+      // Drag math maps points through the song length captured at
+      // drag start, so nothing can move the goalposts mid-drag.
       const dxSeconds = (event.translationX / barWidth) * (drag.visEnd - drag.visStart);
       if (drag.mode === 'start') {
         // The start handle stops at the end handle (min region).
@@ -474,9 +449,6 @@ export function AudioRegionPicker() {
         // Change-only: a tap already centred on the window (or
         // clamped back to it at a song edge) stays silent.
         if (stored.start !== drag.start || stored.end !== drag.end) hapticSelection();
-        maybeReframe(stored.start, stored.end);
-      } else if (drag && dragMovedRef.current && lastRegionRef.current) {
-        maybeReframe(lastRegionRef.current.start, lastRegionRef.current.end);
       }
       dragRef.current = null;
       snappedRef.current = null;
@@ -499,9 +471,13 @@ export function AudioRegionPicker() {
       setPreviewing(false);
       return;
     }
-    await player.seekTo(region.startSeconds);
-    player.play();
-    setPreviewing(true);
+    try {
+      await player.seekTo(region.startSeconds);
+      player.play();
+      setPreviewing(true);
+    } catch {
+      setPreviewing(false);
+    }
   };
 
   // Value bubble over the active handle while dragging, so the finger
@@ -553,6 +529,11 @@ export function AudioRegionPicker() {
       {/* Waveform (real decoded peaks) with start/end handles. The
           track view is the single measured geometry: no inner
           padding, so gesture x, bars, window and bubble all agree. */}
+      {/* This picker lives inside Sheet's RN Modal, which renders in
+          a separate native hierarchy the app-root GestureHandlerRootView
+          does NOT cover — RNGH gestures inside a Modal need their own
+          root view or they never fire (the dead-drag P0). */}
+      <GestureHandlerRootView>
       <GestureDetector gesture={pan}>
         <View style={styles.track} onLayout={handleBarLayout}>
           <View style={styles.bars}>
@@ -608,34 +589,8 @@ export function AudioRegionPicker() {
           ) : null}
         </View>
       </GestureDetector>
+      </GestureHandlerRootView>
 
-      {/* Where the zoom window sits in the full song. */}
-      {zoomed ? (
-        <View
-          style={styles.miniTrack}
-          accessible
-          accessibilityRole="image"
-          accessibilityLabel={`Zoomed to ${formatRegionTime(visStart)} through ${formatRegionTime(visEnd)} of ${formatRegionTime(duration)}`}>
-          <View
-            style={[
-              styles.miniWindow,
-              {
-                left: `${(visStart / duration) * 100}%`,
-                width: `${Math.max(2, (visLength / duration) * 100)}%`,
-              },
-            ]}
-          />
-          <View
-            style={[
-              styles.miniRegion,
-              {
-                left: `${(region.startSeconds / duration) * 100}%`,
-                width: `${Math.max(1, (region.lengthSeconds / duration) * 100)}%`,
-              },
-            ]}
-          />
-        </View>
-      ) : null}
 
       {/* Start / end readouts (tenths) with ±0.1s steppers, hold for ±1s */}
       <View style={styles.readoutRow}>
@@ -645,33 +600,7 @@ export function AudioRegionPicker() {
       </View>
 
       <View style={styles.footerRow}>
-        <Text style={styles.note}>Drag edges · hold ± = 1s</Text>
-        {/* The one extra control: waveform zoom, Full song or Region. */}
-        <View style={styles.zoomSegment} accessibilityLabel="Waveform zoom">
-          <Pressable
-            style={[styles.zoomOption, !zoomed && styles.zoomOptionSelected]}
-            hitSlop={6}
-            onPress={() => setZoom(false)}
-            accessibilityRole="button"
-            accessibilityLabel="Zoom to full song"
-            accessibilityState={{ selected: !zoomed }}>
-            <Text style={[styles.zoomOptionText, !zoomed && styles.zoomOptionTextSelected]}>Full</Text>
-          </Pressable>
-          <Pressable
-            style={[styles.zoomOption, zoomed && styles.zoomOptionSelected]}
-            hitSlop={6}
-            onPress={() => setZoom(true)}
-            accessibilityRole="button"
-            accessibilityLabel="Zoom to selected region"
-            accessibilityState={{ selected: zoomed }}>
-            <Ionicons
-              name="search"
-              size={11}
-              color={zoomed ? colors.onAccent : colors.labelSecondary}
-            />
-            <Text style={[styles.zoomOptionText, zoomed && styles.zoomOptionTextSelected]}>Region</Text>
-          </Pressable>
-        </View>
+        <Text style={styles.note}>Drag the start and end handles · hold ± = 1s</Text>
         <Pressable style={styles.previewButton} onPress={togglePreview} accessibilityRole="button" accessibilityLabel={previewing ? 'Stop previewing the selected part' : 'Preview the selected part'}>
           <Ionicons name={previewing ? 'pause' : 'play'} size={14} color={colors.onAccent} />
           <Text style={styles.previewButtonText}>{previewing ? 'Stop' : 'Preview'}</Text>
@@ -765,27 +694,6 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     fontVariant: ['tabular-nums'],
   },
-  miniTrack: {
-    height: 4,
-    borderRadius: 2,
-    backgroundColor: 'rgba(255,255,255,0.15)',
-    marginHorizontal: 8,
-    marginTop: 6,
-  },
-  miniWindow: {
-    position: 'absolute',
-    top: 0,
-    bottom: 0,
-    borderRadius: 2,
-    backgroundColor: colors.accent,
-  },
-  miniRegion: {
-    position: 'absolute',
-    top: 0,
-    bottom: 0,
-    borderRadius: 2,
-    backgroundColor: '#FFFFFF',
-  },
   readoutRow: {
     flexDirection: 'row',
     alignItems: 'flex-end',
@@ -834,23 +742,6 @@ const styles = StyleSheet.create({
     marginTop: spacing.md,
   },
   note: { color: colors.labelTertiary, fontSize: 12, flex: 1 },
-  zoomSegment: {
-    flexDirection: 'row',
-    backgroundColor: '#2C2C2E',
-    borderRadius: radius.pill,
-    padding: 2,
-  },
-  zoomOption: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-    borderRadius: radius.pill,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-  },
-  zoomOptionSelected: { backgroundColor: colors.accent },
-  zoomOptionText: { color: colors.labelSecondary, fontSize: 12, fontWeight: '600' },
-  zoomOptionTextSelected: { color: colors.onAccent },
   previewButton: {
     flexDirection: 'row',
     alignItems: 'center',

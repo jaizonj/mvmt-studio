@@ -206,8 +206,11 @@ function EffectPreview({
         </View>
       );
     case 'posterize': {
-      const palette = Array.from({ length: config.levels }, (_, band) =>
-        paletteColorForBand(config.posterizePalette, band, config.levels),
+      const levels = Number.isFinite(config.levels)
+        ? Math.min(8, Math.max(2, Math.round(config.levels)))
+        : 4;
+      const palette = Array.from({ length: levels }, (_, band) =>
+        paletteColorForBand(config.posterizePalette ?? [], band, levels),
       );
       return (
         <View style={styles.fill}>
@@ -449,7 +452,7 @@ function ModeControls({
               dots: p.posterizePalette,
               selected:
                 render.levels === p.posterizePalette.length &&
-                render.posterizePalette.join() === p.posterizePalette.join(),
+                (render.posterizePalette ?? []).join() === p.posterizePalette.join(),
               patch: {
                 posterizePalette: [...p.posterizePalette],
                 levels: p.posterizePalette.length,

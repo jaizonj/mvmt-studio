@@ -217,6 +217,33 @@ function calibrationPreviewFor(take: Take, songUri: string): { request: Composit
   return { request, requestKey };
 }
 
+/**
+ * What a record-button tap means, by arm window (pass-3 P1). The
+ * pre-recording window — audio mode, seek, native arm — runs with
+ * startingRef true but the `recording` STATE still false (it flips
+ * only once the session setup is live), and the old handler
+ * returned early there: a stop tap in that window was swallowed
+ * and the take recorded on. Now every arm window queues the stop
+ * (stopRecording sets pendingStopRef while starting, and
+ * beginRecording honours it the moment capture is running), the
+ * countdown/count-in windows cancel, and only a truly idle tap
+ * starts. Pure on purpose: the pass-3 tests extract and run this
+ * exact function over every window.
+ */
+export function recordPressAction(state: {
+  starting: boolean;
+  recording: boolean;
+  countingDown: boolean;
+  countIn: boolean;
+  hasTrack: boolean;
+}): 'queue-stop' | 'stop' | 'cancel-countdown' | 'pick-track' | 'start' {
+  if (state.starting) return 'queue-stop';
+  if (state.recording) return 'stop';
+  if (state.countingDown || state.countIn) return 'cancel-countdown';
+  if (!state.hasTrack) return 'pick-track';
+  return 'start';
+}
+
 /** The rail tile's thumbnail moment: 40% into the take. */
 function railSampleSeconds(take: Take): number {
   return take.durationSeconds ? Math.max(0.1, take.durationSeconds * 0.4) : 0.5;
@@ -662,15 +689,31 @@ export default function CameraScreen() {
   // while the song plays, though nothing here reads position.
   // A listener that publishes only duration changes keeps the
   // exact same values with none of the tick renders.
-  const [playerDuration, setPlayerDuration] = useState(0);
+  // URI-TAGGED duration (pass-3 P1): the bare number used to
+  // outlive a track switch, so the previous song's length could be
+  // written to — and read for — the new song. The tag is the song
+  // this player was created for (useAudioPlayer recreates the
+  // player per source; an in-flight status event from the old
+  // player keeps its old tag and is ignored below).
+  const [playerDurationTag, setPlayerDurationTag] = useState<{ uri: string; seconds: number } | null>(null);
+  const playerDuration =
+    playerDurationTag && playerDurationTag.uri === track?.uri ? playerDurationTag.seconds : 0;
   useEffect(() => {
+    const measuredUri = track?.uri;
+    if (!measuredUri) return;
     const apply = (duration: number) => {
-      if (duration > 0) setPlayerDuration((current) => (current === duration ? current : duration));
+      if (duration > 0) {
+        setPlayerDurationTag((current) =>
+          current && current.uri === measuredUri && current.seconds === duration
+            ? current
+            : { uri: measuredUri, seconds: duration },
+        );
+      }
     };
     apply(player.currentStatus.duration);
     const sub = player.addListener('playbackStatusUpdate', (status) => apply(status.duration));
     return () => sub.remove();
-  }, [player]);
+  }, [player, track?.uri]);
 
   // Timer/count-in sounds (Jaizon asked for audible cues): a short beep
   // for each camera-timer second, a click for each count-in beat, and a
@@ -694,6 +737,14 @@ export default function CameraScreen() {
   }, [beepPlayer, clickPlayer, goPlayer]);
   const timerWasUsedRef = useRef(false);
   const stopRequestedRef = useRef(false);
+  // Capture-start in flight (audio mode / seek / native arm): a second
+  // record tap in this window used to start a SECOND session racing
+  // the first, and a stop tap called stopCapture before startCapture
+  // had resolved, orphaning the running capture. startingRef makes
+  // beginRecording single-flight; pendingStopRef queues a manual stop
+  // until capture is actually running.
+  const startingRef = useRef(false);
+  const pendingStopRef = useRef(false);
   /**
    * Landing context for the CURRENT recording session: the region
    * start / length are locals of beginRecording, but the take lands
@@ -923,11 +974,15 @@ export default function CameraScreen() {
     return () => sub.remove();
   }, []);
 
-  // Learn the track duration once the player loads it.
+  // Learn the track duration once the player loads it — tagged
+  // with the song it was measured from, so a late write after a
+  // switch is dropped by the store, never stamped on the new song.
   useEffect(() => {
-    if (playerDuration > 0) studio.setTrackDuration(playerDuration);
+    if (playerDurationTag && playerDurationTag.seconds > 0) {
+      studio.setTrackDuration(playerDurationTag.seconds, playerDurationTag.uri);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [playerDuration]);
+  }, [playerDurationTag]);
 
   // Sample the track's real energy (RMS) while it plays during a take, so
   // the section table the shuffle engine uses is cached, not recomputed.
@@ -1021,20 +1076,37 @@ export default function CameraScreen() {
     [edlTakeIds],
   );
 
-  const handlePickTrack = useCallback(async () => {
-    // pickAudioTrack never rejects: cancelled stays silent, a real
-    // picker failure gets the explanation.
-    const picked = await pickAudioTrack();
-    if (picked.status === 'picked') {
-      hapticSuccess();
-      studio.setTrack(picked.track);
-      flashNotice(`Track added — ${picked.track.name}`);
-    } else if (picked.status === 'error') {
-      hapticError();
-      Alert.alert('Could not add that file', 'Try an MP3, M4A or WAV from Files.');
-    }
+  const handlePickTrack = useCallback(
+    async (fromSheet = false) => {
+      // The document picker is a native presentation; presenting it
+      // over the track sheet's Modal can fail/behind-stack on iOS, so
+      // close the sheet first, let its exit finish, then pick — and
+      // reopen the sheet afterwards so the drag-cut step is next.
+      if (fromSheet) {
+        setTrackOpen(false);
+        await new Promise((resolve) => setTimeout(resolve, 320));
+      }
+      // pickAudioTrack never rejects: cancelled stays silent, a real
+      // picker failure gets the explanation.
+      const picked = await pickAudioTrack();
+      if (picked.status === 'picked') {
+        hapticSuccess();
+        studio.setTrack(picked.track);
+        // Always land on the part picker after choosing a song —
+        // picking from the record button used to skip the drag-cut
+        // step entirely and record the whole song by default.
+        setTrackOpen(true);
+      } else if (picked.status === 'error') {
+        hapticError();
+        if (fromSheet) setTrackOpen(true);
+        Alert.alert('Could not add that file', 'Try an MP3, M4A or WAV from Files.');
+      } else if (fromSheet) {
+        setTrackOpen(true);
+      }
+    },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [flashNotice]);
+    [],
+  );
 
   // ---- Import a video as a take -----------------------------------
   // "Add whatever video you want and sync it to the audio" (Jaizon,
@@ -1151,9 +1223,14 @@ export default function CameraScreen() {
       if (mine) { setRecordingActive(false); hapticRecordStop(); }
       if (mine && elapsedTimerRef.current) clearInterval(elapsedTimerRef.current);
       if (mine) setRecording(false);
-      player.pause();
+      // Only the CURRENT session may pause the player: a late-landing
+      // take pausing it would silence the song under the NEXT take.
+      if (mine) player.pause();
       if (recordContextRef.current?.session === session) recordContextRef.current = null;
-      if (!args.rawUri) return;
+      if (!args.rawUri) {
+        if (mine) { hapticError(); flashNotice('That take could not be saved — try recording again'); }
+        return;
+      }
       // Duration = stop time minus start time (both frozen above),
       // never the promise-resolution time. Then prefer the FILE's own
       // MEASURED duration when it can be read — stopCapture's value
@@ -1164,10 +1241,23 @@ export default function CameraScreen() {
       const stopAt = stopAtRef.current ?? Date.now();
       let durationSeconds = Math.max(0.1, (stopAt - recordStartRef.current) / 1000);
       if (args.lengthSeconds !== null) durationSeconds = Math.min(durationSeconds, args.lengthSeconds);
-      const saved = await persistTake(args.rawUri);
+      // Persisting can throw (storage full, cache file gone): that
+      // used to be an unhandled rejection and the take vanished
+      // silently. Surface it; never lose a take without a word.
+      let saved: Awaited<ReturnType<typeof persistTake>>;
+      try {
+        saved = await persistTake(args.rawUri);
+      } catch {
+        if (mine) { hapticError(); flashNotice('That take could not be saved — check storage and try again'); }
+        return;
+      }
       let measuredDurationSeconds = args.nativeMeasuredDurationSeconds;
       if (measuredDurationSeconds === null) {
-        measuredDurationSeconds = await measureTakeDurationSeconds(saved.uri);
+        try {
+          measuredDurationSeconds = await measureTakeDurationSeconds(saved.uri);
+        } catch {
+          measuredDurationSeconds = null;
+        }
       }
       if (measuredDurationSeconds !== null) {
         durationSeconds =
@@ -1273,11 +1363,19 @@ export default function CameraScreen() {
       });
       // Cache the sampled section energies for the shuffle engine.
       // (Native-path takes contribute none — the JS player never
-      // played — so previously cached sections simply stay.)
-      if (energyAccRef.current && energyAccRef.current.sampledSectionCount > 0) {
+      // played — so previously cached sections simply stay.) Only the
+      // current session's accumulator: a late take must not finish
+      // (and cache) the NEXT take's partial sampling.
+      if (mine && energyAccRef.current && energyAccRef.current.sampledSectionCount > 0) {
         studio.setTrackSections(energyAccRef.current.finish());
       }
-      flashNotice('Take saved — find it in Takes');
+      if (mine) {
+        // Show the take landed: open the rail on it (same as import).
+        // The old notice pointed at a "Takes" screen that no longer
+        // exists while the rail stayed collapsed.
+        setRailOpen(true);
+        flashNotice('Take saved');
+      }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [audioOffsetMs, facing, flashNotice, player, refineTakeSyncFromFile],
@@ -1329,16 +1427,28 @@ export default function CameraScreen() {
     [landRecordedTake],
   );
 
-  const beginRecording = useCallback(async () => {
-    if (!useNativeCapture && !cameraRef.current) return;
-    if (recordSessionRef.current > 0 && recording) return;
-    const session = recordSessionRef.current + 1;
-    recordSessionRef.current = session;
+  // The arm sequence itself, run by beginRecording below under its
+  // try/finally. Handled failures (audio mode, seek, native start,
+  // camera gone) notice + return; anything ELSE that throws in
+  // here — region math, player.play(), recordAsync throwing
+  // synchronously — propagates to beginRecording's catch, which
+  // unwinds the session. Before pass-3 such a throw left
+  // startingRef stuck true and every later record tap dead until
+  // remount. onCaptureStarted marks the point capture is actually
+  // running, so the finally knows a queued stop was honoured
+  // rather than abandoned.
+  const beginRecordingArmed = useCallback(async (session: number, onCaptureStarted: () => void) => {
     // Start thud BEFORE capture begins (never during a take — mic
     // bleed / camera shake); the gate below then suppresses all
     // haptics until the take lands.
     hapticRecordStart();
-    await setAudioModeAsync({ playsInSilentMode: true, allowsRecording: true });
+    try {
+      await setAudioModeAsync({ playsInSilentMode: true, allowsRecording: true });
+    } catch {
+      hapticError();
+      flashNotice('Audio problem: could not start recording — tap record to try again');
+      return;
+    }
 
     // The selected region is the single source of truth for what plays.
     const regionEff = effectiveRegion(studio.trackRegion, playerDuration || track?.durationSeconds);
@@ -1370,7 +1480,13 @@ export default function CameraScreen() {
       // session setup, so the deadline and UI state are already live
       // if it fails.
     } else if (track) {
-      await player.seekTo(Math.max(0, (regionEff?.startSeconds ?? 0) + audioOffsetMs / 1000));
+      try {
+        await player.seekTo(Math.max(0, (regionEff?.startSeconds ?? 0) + audioOffsetMs / 1000));
+      } catch {
+        hapticError();
+        flashNotice('Song problem: could not start playback — tap record to try again');
+        return;
+      }
       player.play();
     }
     if (timerWasUsedRef.current) {
@@ -1402,10 +1518,18 @@ export default function CameraScreen() {
     recordContextRef.current = { session, regionStartSeconds, lengthSeconds, native: useNativeCapture };
     recordStartRef.current = Date.now();
     stopAtRef.current = null;
+    // A stop queued during the audio/seek window set
+    // stopRequestedRef — resetting it here is safe ONLY because
+    // pendingStopRef carries that intent to the capture-started
+    // honour points below. Do not clear pendingStopRef here.
     stopRequestedRef.current = false;
     setElapsed(0);
     elapsedTimerRef.current = setInterval(() => {
       if (recordSessionRef.current !== session) return;
+      // Capture still arming: the length clock starts at the first
+      // real frame (recordStartRef resets then), so the deadline
+      // must not fire — or stopCapture race startCapture — yet.
+      if (startingRef.current) return;
       const elapsedNow = (Date.now() - recordStartRef.current) / 1000;
       setElapsed(lengthSeconds !== null ? Math.min(elapsedNow, lengthSeconds) : elapsedNow);
       if (stopRequestedRef.current) return;
@@ -1456,15 +1580,26 @@ export default function CameraScreen() {
         if (recordSessionRef.current === session) {
           recordStartRef.current = Date.now();
         }
+        onCaptureStarted();
+        startingRef.current = false;
+        // A stop tapped while the camera was arming lands now that
+        // capture is actually running.
+        if (pendingStopRef.current && recordSessionRef.current === session) {
+          pendingStopRef.current = false;
+          stopAtRef.current = Date.now();
+          stopNativeTake(session);
+        }
       } catch {
+        // startingRef/pendingStopRef reset in beginRecording's
+        // finally (capture never started).
         if (recordSessionRef.current === session) {
           setRecordingActive(false);
           hapticError();
           if (elapsedTimerRef.current) clearInterval(elapsedTimerRef.current);
           setRecording(false);
+          flashNotice('Camera problem: could not start recording — tap record to try again');
         }
         if (recordContextRef.current?.session === session) recordContextRef.current = null;
-        flashNotice('Camera problem: could not start recording — tap record to try again');
       }
       return;
     }
@@ -1490,11 +1625,25 @@ export default function CameraScreen() {
     const songStartSeconds = track ? player.currentTime : null;
 
     const camera = cameraRef.current;
-    if (!camera) return;
+    if (!camera) {
+      // Never leave the screen stuck in "recording" with no capture.
+      // (startingRef/pendingStopRef reset in beginRecording's finally.)
+      setRecordingActive(false);
+      if (elapsedTimerRef.current) clearInterval(elapsedTimerRef.current);
+      if (recordContextRef.current?.session === session) recordContextRef.current = null;
+      setRecording(false);
+      flashNotice('Camera problem: could not start recording — tap record to try again');
+      return;
+    }
+    startingRef.current = false;
+    // A synchronous throw here propagates to beginRecording's
+    // catch/finally — recording state, interval and startingRef
+    // all unwind instead of sticking.
     recordPromiseRef.current = camera.recordAsync({
       // Safety net only: our own deadline stops the take first.
       maxDuration: lengthSeconds !== null ? Math.max(1, lengthSeconds + 1) : undefined,
     });
+    onCaptureStarted();
     recordPromiseRef.current
       .then(async (result) => {
         // MEASURED SYNC — songEnd sample, taken FIRST, before anything
@@ -1524,8 +1673,65 @@ export default function CameraScreen() {
         if (recordContextRef.current?.session === session) recordContextRef.current = null;
         setRecording(false);
       });
+    if (pendingStopRef.current && recordSessionRef.current === session) {
+      pendingStopRef.current = false;
+      stopAtRef.current = Date.now();
+      player.pause();
+      camera.stopRecording();
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [audioOffsetMs, facing, flashNotice, landRecordedTake, player, playerDuration, playCue, recording, stopNativeTake, track, useNativeCapture]);
+
+  /**
+   * Single-flight entry to the arm sequence, with the reset
+   * guarantee (pass-3 P1): startingRef is set here and cleared in
+   * the finally on EVERY exit — handled failure, unexpected throw,
+   * or capture running — so it can never stick true and deaden the
+   * record button. A stop queued during any arm window
+   * (pendingStopRef) is honoured inside beginRecordingArmed the
+   * moment capture runs; if capture never started, the finally
+   * drops the queued stop so it cannot instantly kill the NEXT
+   * take. Session-guarded: a superseded session never clears a
+   * newer session's flags.
+   */
+  const beginRecording = useCallback(async () => {
+    if (startingRef.current || recording) return;
+    if (!useNativeCapture && !cameraRef.current) {
+      flashNotice('Camera is still starting — tap record again in a moment');
+      return;
+    }
+    startingRef.current = true;
+    pendingStopRef.current = false;
+    const session = recordSessionRef.current + 1;
+    recordSessionRef.current = session;
+    let captureStarted = false;
+    try {
+      await beginRecordingArmed(session, () => {
+        captureStarted = true;
+      });
+    } catch {
+      // Unexpected throw anywhere in the arm window: unwind the
+      // half-started session exactly like a handled failure.
+      if (recordSessionRef.current === session) {
+        setRecordingActive(false);
+        hapticError();
+        if (elapsedTimerRef.current) clearInterval(elapsedTimerRef.current);
+        if (recordContextRef.current?.session === session) recordContextRef.current = null;
+        setRecording(false);
+        try {
+          player.pause();
+        } catch {
+          /* player already released */
+        }
+        flashNotice('Camera problem: could not start recording — tap record to try again');
+      }
+    } finally {
+      if (recordSessionRef.current === session) {
+        startingRef.current = false;
+        if (!captureStarted) pendingStopRef.current = false;
+      }
+    }
+  }, [beginRecordingArmed, flashNotice, player, recording, useNativeCapture]);
 
   // Count-in (Settings → Audio): musical beats clicked/flashed at
   // 120 BPM before the take starts — a SEPARATE, optional feature from
@@ -1599,6 +1805,13 @@ export default function CameraScreen() {
       stopRequestedRef.current = true;
       stopAtRef.current = Date.now();
     }
+    if (startingRef.current) {
+      // Capture hasn't started yet — stopping now would race
+      // startCapture/recordAsync. Queue it; beginRecording honours
+      // it the moment capture is running.
+      pendingStopRef.current = true;
+      return;
+    }
     const ctx = recordContextRef.current;
     if (ctx?.native) {
       // Native path: stopCapture() resolves with the take and lands
@@ -1612,9 +1825,19 @@ export default function CameraScreen() {
   }, [player, stopNativeTake]);
 
   const handleRecordPress = useCallback(() => {
-    if (recording) return stopRecording();
-    if (countingDown !== null || countIn !== null) return cancelCountdown();
-    if (!track) {
+    // Every arm window queues a stop (recordPressAction): the old
+    // `startingRef && !recording` early return swallowed taps
+    // during audio-mode/seek, before the recording state flips.
+    const action = recordPressAction({
+      starting: startingRef.current,
+      recording,
+      countingDown: countingDown !== null,
+      countIn: countIn !== null,
+      hasTrack: !!track,
+    });
+    if (action === 'queue-stop' || action === 'stop') return stopRecording();
+    if (action === 'cancel-countdown') return cancelCountdown();
+    if (action === 'pick-track') {
       // No track = nothing to sync to. Send them straight to the picker.
       hapticWarning();
       void handlePickTrack();
@@ -1676,7 +1899,7 @@ export default function CameraScreen() {
     [railPreviewTake],
   );
   const pickTrackFromSheet = useCallback(() => {
-    void handlePickTrack();
+    void handlePickTrack(true);
   }, [handlePickTrack]);
 
   // ---- Permissions gate (still camera-first: this IS the first screen) ----
@@ -1731,7 +1954,10 @@ export default function CameraScreen() {
 
   // Bottom-left exit shows the LAST take's thumbnail (QA-B4) — same
   // cached frame the rail tiles use; the rail effect above loads it.
-  const lastTake = takes.length > 0 ? takes[takes.length - 1] : null;
+  // addTake PREPENDS (newest first), so the last-recorded take is
+  // takes[0] — takes[length-1] is the OLDEST and showed the first
+  // take's thumbnail forever after the second take landed.
+  const lastTake = takes.length > 0 ? takes[0] : null;
   const lastTakeThumb = lastTake ? getCachedThumbnail(lastTake.uri, railSampleSeconds(lastTake)) : null;
 
   return (

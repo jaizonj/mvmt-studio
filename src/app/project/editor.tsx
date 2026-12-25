@@ -1,7 +1,6 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { Image } from 'expo-image';
-import { LinearGradient } from 'expo-linear-gradient';
-import { router } from 'expo-router';
+import { router, useFocusEffect } from 'expo-router';
 import {
   useCallback,
   useEffect,
@@ -13,6 +12,7 @@ import {
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -55,7 +55,6 @@ import {
 } from '../../components/TimelineStrip';
 import {
   AnimatedPressable,
-  SHEET_SPRING,
   TAB_SPRING,
   usePressFeedback,
 } from '../../components/ui/motion';
@@ -437,17 +436,48 @@ function RhythmModePicker({
         label: mode.name,
         description: mode.description,
         disabled: (mode.needsTwoTakes && takesLength < 2) || (mode.needsTarget && !hasModeTarget),
+        disabledReason:
+          mode.needsTwoTakes && takesLength < 2
+            ? 'Needs two takes to alternate between.'
+            : mode.needsTarget && !hasModeTarget
+              ? 'Tap a cut first — this loops the cut you pick.'
+              : undefined,
       })),
     [takesLength, hasModeTarget],
   );
+  // Patterns are shown directly (populated QA P1): four tappable
+  // rows, name + what it does, no dropdown hiding them in an
+  // otherwise-empty panel. A disabled row says why in place of
+  // its description. One tap applies — same onApply as before.
   return (
-    <DropdownPicker<RhythmModeId>
-      value={null}
-      placeholder="Choose a pattern…"
-      options={options}
-      onChange={onApply}
-      accessibilityLabel="Edit mode pattern"
-    />
+    <View style={styles.modeRows} accessibilityLabel="Edit mode pattern">
+      {options.map((option) => (
+        <Pressable
+          key={option.value}
+          disabled={option.disabled}
+          onPress={() => onApply(option.value)}
+          accessibilityRole="button"
+          accessibilityState={{ disabled: option.disabled }}
+          accessibilityLabel={
+            option.disabled && option.disabledReason
+              ? `${option.label}. ${option.disabledReason}`
+              : `${option.label}. ${option.description}`
+          }
+          style={({ pressed }) => [
+            styles.modeRow,
+            option.disabled && styles.modeRowDisabled,
+            pressed && styles.modeRowPressed,
+          ]}>
+          <View style={styles.modeRowText}>
+            <Text style={styles.modeRowName}>{option.label}</Text>
+            <Text style={styles.modeRowDesc} numberOfLines={1}>
+              {option.disabled && option.disabledReason ? option.disabledReason : option.description}
+            </Text>
+          </View>
+          <Ionicons name="chevron-forward" size={16} color={GRAY} />
+        </Pressable>
+      ))}
+    </View>
   );
 }
 
@@ -513,15 +543,40 @@ function EditorWorkspace() {
   /** Transition inspector sheet (tap a boundary marker). The sheet
    *  edits the boundary into `selectedTransitionId`'s segment. */
   const [transitionInspectorOpen, setTransitionInspectorOpen] = useState(false);
+  const isPlayingRef = useRef(false);
   const [paused, setPaused] = useState(true);
   const [isPlaying, setIsPlaying] = useState(false);
+  // Audio stops leaving the Editor (wave D flag): pushing Export
+  // keeps this screen mounted under the stack, and the preview
+  // kept playing its song underneath the export preview. Pause on
+  // blur and on backgrounding; never auto-resume — the transport
+  // tap is the user's. Same pattern as Export.
+  useFocusEffect(
+    useCallback(
+      () => () => {
+        setPaused(true);
+        isPlayingRef.current = false;
+        setIsPlaying(false);
+      },
+      [],
+    ),
+  );
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (next) => {
+      if (next !== 'active') {
+        setPaused(true);
+        isPlayingRef.current = false;
+        setIsPlaying(false);
+      }
+    });
+    return () => sub.remove();
+  }, []);
   // Playhead position: a tick store, NOT state (see TransportBar).
   // setPositionSeconds keeps its name so every existing call site
   // (shuffle reset, select, scrub, lyrics seek) is unchanged — it
   // now notifies only the subscribing leaves.
   const [positionStore] = useState(() => new TickStore(0));
   const setPositionSeconds = positionStore.set;
-  const isPlayingRef = useRef(false);
   const [previewStatus, setPreviewStatus] = useState<PreviewStatus | null>(null);
   const [previewNonce, setPreviewNonce] = useState(0);
   const [justShuffled, setJustShuffled] = useState(false);
@@ -537,10 +592,19 @@ function EditorWorkspace() {
   const [openSection, setOpenSection] = useState<'modes' | 'shuffle' | 'look' | 'lyrics' | 'frame' | 'background' | null>(
     null,
   );
+  const pageScrollRef = useRef<ScrollViewInstance>(null);
   const toggleSection = useCallback(
     (section: 'modes' | 'shuffle' | 'look' | 'lyrics' | 'frame' | 'background') => {
       hapticSelection();
-      setOpenSection((current) => (current === section ? null : section));
+      setOpenSection((current) => {
+        const next = current === section ? null : section;
+        // Opening a tab shrinks the preview to fit above the panel;
+        // park the page at the top so the full frame + timeline are
+        // what the user sees, not wherever they had scrolled to
+        // (selected-cut panel) when they tapped the tab.
+        if (next !== null) pageScrollRef.current?.scrollTo({ y: 0, animated: false });
+        return next;
+      });
     },
     [],
   );
@@ -563,8 +627,6 @@ function EditorWorkspace() {
   const reducedMotion = useReducedMotion();
   /** New-cut pulse: scale bump when sweepKey lands a fresh cut. */
   const previewPulse = useSharedValue(1);
-  /** Panel-open shrink factor (1 = full size, 0.84 = panel open). */
-  const previewShrink = useSharedValue(1);
   /** Look-preset crossfade dip. */
   const lookFade = useSharedValue(1);
   useEffect(() => {
@@ -574,10 +636,6 @@ function EditorWorkspace() {
       withSpring(1, TAB_SPRING),
     );
   }, [sweepKey, reducedMotion, previewPulse]);
-  useEffect(() => {
-    const target = 1; // fixed bottom panel: scroll makes room, preview stays full size
-    previewShrink.value = reducedMotion ? target : withSpring(target, SHEET_SPRING);
-  }, [mode, openSection, reducedMotion, previewShrink]);
   const prevLookPresetRef = useRef(studio.look.presetId);
   useEffect(() => {
     const presetId = studio.look.presetId;
@@ -592,17 +650,12 @@ function EditorWorkspace() {
 
   // Sliding tab underline: one bar, springs between tabs, fades out
   // when every tab is closed. Snaps into place on the first open so
-  // it never slides in from the row's left edge. The row scrolls
-  // horizontally (spec 17pt labels don't fit six-across, QA P1-4),
-  // so the bar tracks each tab's MEASURED layout in scroll-content
-  // coordinates and the row scrolls the open tab into view.
-  const tabScrollRef = useRef<ScrollViewInstance>(null);
-  const tabScrollXRef = useRef(0);
-  const tabViewWidthRef = useRef(0);
+  // it never slides in from the row's left edge. The bar tracks
+  // each tab's MEASURED layout in row coordinates (all six tabs
+  // are flex segments, always fully on-screen).
   const takeStripRef = useRef<ScrollViewInstance>(null);
   const takeStripScrolledRef = useRef(false);
   const [tabLayouts, setTabLayouts] = useState<Record<string, { x: number; width: number }>>({});
-  const [tabScroll, setTabScroll] = useState({ x: 0, contentWidth: 0, viewWidth: 0 });
   const tabUnderlineX = useSharedValue(0);
   const tabUnderlineOpacity = useSharedValue(0);
   const prevActiveTabRef = useRef(-1);
@@ -620,20 +673,6 @@ function EditorWorkspace() {
           ? target
           : withSpring(target, TAB_SPRING);
       tabUnderlineOpacity.value = reducedMotion ? 1 : withTiming(1, { duration: 160 });
-      // Scroll only when the open tab is (partly) out of view —
-      // tapping a visible tab must not yank the row sideways.
-      const viewLeft = tabScrollXRef.current;
-      const viewRight = viewLeft + tabViewWidthRef.current;
-      if (
-        tabViewWidthRef.current > 0 &&
-        (activeTabLayout.x < viewLeft + spacing.sm ||
-          activeTabLayout.x + activeTabLayout.width > viewRight - spacing.sm)
-      ) {
-        tabScrollRef.current?.scrollTo({
-          x: Math.max(0, activeTabLayout.x - spacing.lg),
-          animated: !reducedMotion,
-        });
-      }
     } else {
       tabUnderlineOpacity.value = reducedMotion ? 0 : withTiming(0, { duration: 160 });
     }
@@ -905,7 +944,10 @@ function EditorWorkspace() {
     }
     hapticShuffle();
     commitEdl(built);
-    setMode('shuffle'); // dealing from Takes lands on the cut
+    // Dealing from Takes lands on the cut; reshuffling from the
+    // Edit Shuffle tab stays in Edit so the timeline/panel the
+    // user is looking at update in place instead of ejecting them.
+    if (mode === 'takes') setMode('shuffle');
     setSelectedSegmentId(null);
     setJustShuffled(true);
     announce(`New cut ready. ${built.segments.length} cuts.`);
@@ -940,7 +982,7 @@ function EditorWorkspace() {
       return;
     }
     commitEdl(built);
-    setMode('shuffle'); // passthrough from Takes lands on the cut
+    if (mode === 'takes') setMode('shuffle'); // passthrough from Takes lands on the cut
     setSelectedSegmentId(null);
     setShuffleNote(null);
     setPositionSeconds(0);
@@ -972,8 +1014,14 @@ function EditorWorkspace() {
         setPositionSeconds(start);
         previewRef.current?.seek(start);
       }
+      // The selected-cut panel sits below the timeline in the page
+      // scroll — bring it into view on an explicit tap (Edit only,
+      // no tab panel open) instead of leaving it below the fold.
+      if (mode === 'edit' && openSection === null) {
+        setTimeout(() => pageScrollRef.current?.scrollToEnd({ animated: true }), 60);
+      }
     },
-    [edl, setPositionSeconds],
+    [edl, setPositionSeconds, mode, openSection],
   );
 
   const handleSwitchTake = (segment: EdlSegment, take: Take) => {
@@ -1504,6 +1552,18 @@ function EditorWorkspace() {
       return { request: null, missingTakeIds: [] as string[] };
     const baseEdl = edlWithTakeCanvas(previewEdl, takes);
     const built = tryEdlToCompositeRequest(baseEdl, takeUriById, {
+      // Transition parity (Jaizon, 2026-12-25: transitions render
+      // in export, not preview): transition instructions are NOT
+      // a caller option — the shared builder derives every clip's
+      // transitionIn* fields from segment.transitionIn for both
+      // screens. The one request field Export set that this build
+      // omitted was frameRate (60 for High/TikTok); NativePreview
+      // floors preview at 60 anyway, but pass it explicitly so
+      // the editor request itself matches the export request and
+      // no downstream floor is load-bearing. Remaining deltas are
+      // deliberate: watermark/lyrics ride overlays here (burned
+      // in on Export), canvas is capped inside NativePreview.
+      frameRate: 60,
       look: resolvedLook,
       normalizeVolume: studio.autoVolume,
       audioUri: songUri,
@@ -1713,33 +1773,86 @@ function EditorWorkspace() {
   // shorter than before so the timeline strip + Reshuffle pill
   // below it stay in view (QA-B2/B7); Edit is unchanged.
   // Width follows the 9:16 height, capped by the screen width.
-  const previewMaxHeight = Math.round(
-    mode !== 'edit'
-      ? Math.min(520, Math.max(400, winH * 0.55))
-      : Math.min(520, Math.max(400, winH * 0.54)),
-  );
+  // Tab body height, shared by the panel below and the preview
+  // reserve here so the two can never disagree.
+  const tabPanelHeight = Math.round(winH * 0.34);
+  const tabOpenInEdit = mode === 'edit' && openSection !== null;
+  const previewMaxHeight = tabOpenInEdit
+    ? // A tab is open: the preview must fit WHOLE above the panel
+      // with transport + timeline still visible. Keeping the
+      // closed-tab 520pt frame here left only a cropped horizontal
+      // strip of it in the shrunken page-scroll viewport (device
+      // screenshot, 2026-12-24). Reserve header, transport,
+      // timeline, tab body and tab row; floor keeps it legible on
+      // short screens (timeline hint scrolls, frame never crops).
+      Math.round(
+        Math.min(
+          520,
+          Math.max(
+            200,
+            winH -
+              insets.top -
+              52 -
+              52 -
+              132 -
+              tabPanelHeight -
+              48 -
+              Math.max(insets.bottom, spacing.md),
+          ),
+        ),
+      )
+    : mode === 'shuffle'
+      ? // Shuffle landing (populated QA P1): Reshuffle + Edit/Export
+        // are pinned below the scroll, and the preview takes only
+        // the height left after reserving the whole populated
+        // stack — header 53, face switch 52, preview margin 4,
+        // transport 52, timeline section 12 + strip block 164
+        // (title row, ruler + 58pt strip, hint), pinned actions
+        // 124 + bottom inset (12 pad + 56 pill + 12 gap + 44 row).
+        // At 874pt that leaves a ~320pt preview (device insets)
+        // with timeline and both primary actions above the fold;
+        // the old 55%-of-window frame pushed Reshuffle to a sliver
+        // at the bottom edge. Floor 240 keeps it legible on short
+        // screens — the timeline scrolls, the actions stay pinned.
+        // A single take also reserves its caption line (34).
+        Math.round(
+          Math.min(
+            520,
+            Math.max(
+              240,
+              winH -
+                insets.top -
+                53 -
+                52 -
+                4 -
+                52 -
+                12 -
+                164 -
+                (124 + Math.max(insets.bottom, spacing.md)) -
+                (canShuffle ? 0 : 34),
+            ),
+          ),
+        )
+      : Math.round(
+          mode !== 'edit'
+            ? Math.min(520, Math.max(400, winH * 0.55))
+            : Math.min(520, Math.max(400, winH * 0.54)),
+        );
   // Frame follows the project aspect (Frame tab), fit in the box.
   const { width: previewWidth, height: previewHeight } = previewSizeForAspect(
     studio.framing.aspect,
     winW - spacing.lg * 2,
     previewMaxHeight,
   );
-  // Motion-2: the frame carries pulse + shrink + look-fade; the area
-  // height follows the shrink so transport/timeline rise with it.
-  // translateY pins the frame's top edge while it scales down.
+  // Motion-2: the frame carries pulse + look-fade. Its size is the
+  // explicit previewWidth/Height above (tab-open reserve included)
+  // — no animated shrink factor on top of it.
   const previewFrameStyle = useAnimatedStyle(
     () => ({
       opacity: lookFade.value,
-      transform: [
-        { translateY: ((previewShrink.value - 1) * previewHeight) / 2 },
-        { scale: previewShrink.value * previewPulse.value },
-      ],
+      transform: [{ scale: previewPulse.value }],
     }),
-    [previewHeight],
-  );
-  const previewAreaStyle = useAnimatedStyle(
-    () => ({ height: previewHeight * previewShrink.value }),
-    [previewHeight],
+    [],
   );
 
   const frequencyCaption =
@@ -1940,7 +2053,7 @@ function EditorWorkspace() {
   const previewAndTransport = (
     <>
     {/* Preview — the native composition, exactly as it exports. */}
-    <Animated.View style={[styles.previewArea, previewAreaStyle]}>
+    <View style={[styles.previewArea, { height: previewHeight }]}>
       <GestureDetector gesture={previewGesture}>
       <Animated.View
         style={[styles.previewFrame, { width: previewWidth, height: previewHeight }, previewFrameStyle]}>
@@ -2036,7 +2149,7 @@ function EditorWorkspace() {
         )}
       </Animated.View>
       </GestureDetector>
-    </Animated.View>
+    </View>
 
     {/* Transport — display only; the engine owns playback. */}
     <TransportBar
@@ -2289,12 +2402,10 @@ function EditorWorkspace() {
             </Pressable>
           </View>
         ) : (
+          <>
           <ScrollView
             style={styles.scroll}
-            contentContainerStyle={[
-              styles.scrollContent,
-              { paddingBottom: Math.max(insets.bottom, spacing.md) + spacing.xl },
-            ]}
+            contentContainerStyle={[styles.scrollContent, { paddingBottom: spacing.xl }]}
             showsVerticalScrollIndicator={false}>
             {previewAndTransport}
 
@@ -2328,16 +2439,35 @@ function EditorWorkspace() {
                     </Text>
                     {takeChipRow}
                   </>
-                ) : takes.length > 1 ? (
-                  <Text style={[styles.captionCenter, styles.landingCaption]}>Tap a cut to switch its take</Text>
                 ) : null}
               </View>
             ) : null}
 
-            {/* Actions on black — no #1C1C1E panel on the landing
-                (QA-B7): centred Reshuffle pill, Edit / Export row
-                below it, then the cut-pace segmented control. */}
-            <View style={styles.shuffleActions}>
+            {/* Cut pace — same control/state as Edit's Shuffle tab,
+                reachable here so the next Reshuffle can be paced
+                without leaving the landing. It scrolls with the
+                timeline; the primary actions below are pinned. */}
+            <View style={styles.cutPace}>
+              <Text style={styles.cutPaceLabel}>Cut pace</Text>
+              <SegmentedControl<ShuffleFrequency>
+                options={SHUFFLE_FREQUENCY_OPTIONS}
+                value={studio.shuffleFrequency}
+                onChange={studio.setShuffleFrequency}
+                accessibilityLabel="Cut pace — how often the cut changes"
+              />
+              <Text style={styles.captionCenter}>{frequencyCaption} Applies to the next shuffle.</Text>
+            </View>
+          </ScrollView>
+
+          {/* Primary actions pinned below the scroll (populated QA
+              P1): Reshuffle and Edit / Export are always above the
+              fold, even with a cut selected and its take chips up.
+              On black — no #1C1C1E panel on the landing (QA-B7). */}
+          <View
+            style={[
+              styles.shuffleActions,
+              { paddingBottom: Math.max(insets.bottom, spacing.md) },
+            ]}>
               <Pressable
                 style={[styles.reshuffleButton, !canShuffle && styles.reshuffleButtonDisabled]}
                 onPress={handleShuffle}
@@ -2376,21 +2506,8 @@ function EditorWorkspace() {
                   <Text style={[styles.bottomActionText, !hasCut && styles.bottomActionTextDisabled]}>Export</Text>
                 </Pressable>
               </View>
-              {/* Cut pace — same control/state as Edit's Shuffle
-                  tab, reachable here so the next Reshuffle can be
-                  paced without leaving the landing. */}
-              <View style={styles.cutPace}>
-                <Text style={styles.cutPaceLabel}>Cut pace</Text>
-                <SegmentedControl<ShuffleFrequency>
-                  options={SHUFFLE_FREQUENCY_OPTIONS}
-                  value={studio.shuffleFrequency}
-                  onChange={studio.setShuffleFrequency}
-                  accessibilityLabel="Cut pace — how often the cut changes"
-                />
-                <Text style={styles.captionCenter}>{frequencyCaption} Applies to the next shuffle.</Text>
-              </View>
-            </View>
-          </ScrollView>
+          </View>
+          </>
         )}
       </View>
     );
@@ -2475,6 +2592,7 @@ function EditorWorkspace() {
       ) : (
         <>
         <ScrollView
+          ref={pageScrollRef}
           style={styles.scroll}
           contentContainerStyle={[
             styles.scrollContent,
@@ -2557,6 +2675,26 @@ function EditorWorkspace() {
                       ? 'Slow motion — this cut stretches on the timeline, the song plays on.'
                       : 'Fast — this cut compresses on the timeline, the song plays on.'}
                 </Text>
+                {/* Per-take effects entry points: this cut's take is
+                    already selected, so Look/Scene open scoped to it
+                    (pin look / background+mask for this take, or
+                    apply to all, inside those tabs). */}
+                <View style={styles.lookScopeRow}>
+                  <Pressable
+                    style={styles.lookScopeButton}
+                    onPress={() => toggleSection('look')}
+                    accessibilityRole="button"
+                    accessibilityLabel="Open Look for this cut's take">
+                    <Text style={styles.lookScopeText}>Look for this take</Text>
+                  </Pressable>
+                  <Pressable
+                    style={styles.lookScopeButton}
+                    onPress={() => toggleSection('background')}
+                    accessibilityRole="button"
+                    accessibilityLabel="Open Scene for this cut's take">
+                    <Text style={styles.lookScopeText}>Scene for this take</Text>
+                  </Pressable>
+                </View>
                 {/* Transition into this cut — opens the inspector
                     (catalog, duration, intensity, direction,
                     background, Auto, apply to all). The first cut
@@ -2602,10 +2740,13 @@ function EditorWorkspace() {
             {openSection !== null ? (
               <ScrollView
                 key={openSection}
-                style={[styles.tabPanelBody, { height: Math.round(winH * 0.42) }]}
+                style={[styles.tabPanelBody, { height: tabPanelHeight }]}
                 contentContainerStyle={styles.tabPanelContent}
                 showsVerticalScrollIndicator={false}
-                nestedScrollEnabled>
+                nestedScrollEnabled
+                automaticallyAdjustKeyboardInsets
+                keyboardShouldPersistTaps="handled"
+                keyboardDismissMode="interactive">
             {openSection === 'shuffle' ? (
               <View style={styles.tabContent}>
               <Pressable
@@ -2642,6 +2783,10 @@ function EditorWorkspace() {
               <View style={styles.tabContent}>
                 {hasCut ? (
                   <>
+                <Text style={styles.caption}>
+                  One tap re-cuts the timeline — undo takes it straight back.
+                </Text>
+                {shuffleNote ? <Text style={styles.caption}>{shuffleNote}</Text> : null}
                 <RhythmModePicker
                   positionStore={positionStore}
                   edl={edl}
@@ -2649,9 +2794,6 @@ function EditorWorkspace() {
                   takesLength={takes.length}
                   onApply={handleApplyMode}
                 />
-                <Text style={styles.caption}>
-                  One tap re-cuts the timeline — undo takes it straight back. The song never changes.
-                </Text>
   
                   </>
                 ) : (
@@ -2801,72 +2943,36 @@ function EditorWorkspace() {
               </ScrollView>
             ) : null}
 
-            <View
-              style={styles.tabRowWrap}
-              onLayout={(e) => {
-                tabViewWidthRef.current = e.nativeEvent.layout.width;
-                setTabScroll((cur) => ({ ...cur, viewWidth: e.nativeEvent.layout.width }));
-              }}>
-              <ScrollView
-                ref={tabScrollRef}
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                scrollEventThrottle={16}
-                onScroll={(e) => {
-                  tabScrollXRef.current = e.nativeEvent.contentOffset.x;
-                  setTabScroll((cur) => ({ ...cur, x: e.nativeEvent.contentOffset.x }));
-                }}
-                onContentSizeChange={(w) =>
-                  setTabScroll((cur) => ({ ...cur, contentWidth: w }))
-                }
-                contentContainerStyle={styles.tabRow}>
-                {EDITOR_TABS.map((tab) => (
-                  <EditorTab
-                    key={tab.id}
-                    label={tab.label}
-                    active={openSection === tab.id}
-                    onPress={() => toggleSection(tab.id)}
-                    onLayout={(x, width) =>
-                      setTabLayouts((cur) =>
-                        cur[tab.id]?.x === x && cur[tab.id]?.width === width
-                          ? cur
-                          : { ...cur, [tab.id]: { x, width } },
-                      )
-                    }
-                  />
-                ))}
-                {activeTabLayout ?? lastTabLayout ? (
-                  <Animated.View
-                    pointerEvents="none"
-                    style={[
-                      styles.tabUnderline,
-                      { width: (activeTabLayout ?? lastTabLayout)!.width * 0.8 },
-                      tabUnderlineStyle,
-                    ]}
-                  />
-                ) : null}
-              </ScrollView>
-              {tabScroll.x > 4 ? (
-                <LinearGradient
-                  colors={[PANEL, 'rgba(28,28,30,0)']}
-                  start={{ x: 0, y: 0 }}
-                  end={{ x: 1, y: 0 }}
-                  style={styles.tabFadeLeft}
-                  pointerEvents="none"
+            {/* All six tabs always fully visible: flex segments, no
+                horizontal scroll (Scene used to sit half off-screen
+                behind a fade at 17pt labels). */}
+            <View style={[styles.tabRowWrap, styles.tabRow]}>
+              {EDITOR_TABS.map((tab) => (
+                <EditorTab
+                  key={tab.id}
+                  label={tab.label}
+                  active={openSection === tab.id}
+                  onPress={() => toggleSection(tab.id)}
+                  onLayout={(x, width) =>
+                    setTabLayouts((cur) =>
+                      cur[tab.id]?.x === x && cur[tab.id]?.width === width
+                        ? cur
+                        : { ...cur, [tab.id]: { x, width } },
+                    )
+                  }
                 />
-              ) : null}
-              {tabScroll.contentWidth > tabScroll.viewWidth &&
-              tabScroll.x < tabScroll.contentWidth - tabScroll.viewWidth - 4 ? (
-                <LinearGradient
-                  colors={['rgba(28,28,30,0)', PANEL]}
-                  start={{ x: 0, y: 0 }}
-                  end={{ x: 1, y: 0 }}
-                  style={styles.tabFadeRight}
+              ))}
+              {activeTabLayout ?? lastTabLayout ? (
+                <Animated.View
                   pointerEvents="none"
+                  style={[
+                    styles.tabUnderline,
+                    { width: (activeTabLayout ?? lastTabLayout)!.width * 0.8 },
+                    tabUnderlineStyle,
+                  ]}
                 />
               ) : null}
             </View>
-
 
           </View>
         </>
@@ -3049,7 +3155,7 @@ const styles = StyleSheet.create({
   },
   // Shuffle-landing actions on black: centred Reshuffle pill,
   // Edit / Export row, cut pace — screen-padding insets.
-  shuffleActions: { paddingHorizontal: spacing.xl, marginTop: spacing.xl, gap: spacing.lg },
+  shuffleActions: { paddingHorizontal: spacing.xl, paddingTop: spacing.md, gap: spacing.md },
   reshuffleButton: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -3066,13 +3172,32 @@ const styles = StyleSheet.create({
   reshuffleButtonText: { color: colors.onAccent, fontSize: 17, fontWeight: '600' },
   reshuffleButtonTextDisabled: { color: GRAY },
   bottomRow: { flexDirection: 'row', justifyContent: 'space-between', paddingHorizontal: spacing.lg },
-  cutPace: { gap: spacing.xs },
+  cutPace: { gap: spacing.xs, paddingHorizontal: spacing.xl, marginTop: spacing.xl },
   landingCaption: { marginTop: spacing.sm },
   cutPaceLabel: { ...typeScale.footnote, color: GRAY, fontWeight: '600', textAlign: 'center' },
   bottomAction: { alignItems: 'center', justifyContent: 'center', gap: 4, minWidth: 64, minHeight: 44 },
   bottomActionDisabled: { opacity: 0.45 },
   bottomActionText: { color: WHITE, fontSize: 13, fontWeight: '500' },
   bottomActionTextDisabled: { color: GRAY },
+  // Modes tab: the four patterns as direct rows (no dropdown).
+  // Compact enough that all four + the caption fit the 34% panel
+  // at 874pt without scrolling.
+  modeRows: { gap: spacing.sm },
+  modeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    minHeight: 52,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: 9,
+    backgroundColor: PANEL_RAISED,
+    borderRadius: radius.md,
+  },
+  modeRowPressed: { opacity: 0.85 },
+  modeRowDisabled: { opacity: 0.45 },
+  modeRowText: { flex: 1, gap: 2 },
+  modeRowName: { color: WHITE, fontSize: 15, fontWeight: '600' },
+  modeRowDesc: { color: GRAY, fontSize: 13 },
   // Takes | Shuffle | Edit segmented row on the landings.
   modeSegmentedWrap: { paddingHorizontal: spacing.xl, marginBottom: spacing.sm },
   // Tab row: horizontally scrollable at spec 17pt (QA P1-4), gray
@@ -3082,16 +3207,14 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: HAIRLINE,
   },
-  // Open tab body: explicit height set inline (42% of window) so it
+  // Open tab body: explicit height set inline (34% of window) so it
   // is visible the frame it mounts; content scrolls inside it.
   tabPanelBody: { flexGrow: 0, flexShrink: 0 },
   tabPanelContent: { paddingBottom: spacing.lg },
-  tabRow: { flexDirection: 'row', paddingHorizontal: spacing.md },
-  tab: { alignItems: 'center', paddingHorizontal: 14, paddingTop: spacing.md, paddingBottom: 12 },
+  tabRow: { flexDirection: 'row', paddingHorizontal: spacing.xs },
+  tab: { flex: 1, alignItems: 'center', paddingHorizontal: 2, paddingTop: spacing.md, paddingBottom: 12 },
   tabText: { fontSize: 17, fontWeight: '400', color: GRAY },
   tabTextActive: { color: WHITE, fontWeight: '600' },
-  tabFadeLeft: { position: 'absolute', left: 0, top: 0, bottom: 0, width: 28 },
-  tabFadeRight: { position: 'absolute', right: 0, top: 0, bottom: 0, width: 28 },
   // Single sliding underline (Motion-2): absolute in the tab row,
   // width/translateX driven by the row's measured tab width.
   tabUnderline: {

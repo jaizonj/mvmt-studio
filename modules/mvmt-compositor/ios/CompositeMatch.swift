@@ -116,6 +116,9 @@ final class ProCompositor {
   /// the two transition sides staging the same plate share
   /// one sample. Bounded: cleared wholesale past 128 entries.
   private static var statsCache: [String: PlateStats] = [:]
+  /// Negative entries: a black/failed plate otherwise paid a
+  /// synchronous 16x16 plate render on EVERY frame.
+  private static var statsMisses: [String: Date] = [:]
   private static let statsLock = NSLock()
 
   private func filter(purpose: String, name: String) -> CIFilter? {
@@ -133,8 +136,10 @@ final class ProCompositor {
   func plateStats(plate: CIImage, cacheKey: String, extent: CGRect) -> PlateStats? {
     Self.statsLock.lock()
     let cached = Self.statsCache[cacheKey]
+    let missedAt = Self.statsMisses[cacheKey]
     Self.statsLock.unlock()
     if let cached { return cached }
+    if let missedAt, Date().timeIntervalSince(missedAt) < 5 { return nil }
 
     guard extent.width.isFinite, extent.height.isFinite,
       extent.width > 0, extent.height > 0,
@@ -183,7 +188,13 @@ final class ProCompositor {
     let avgR = sumR / count, avgG = sumG / count, avgB = sumB / count
     // A failed render reads as all-zero; a genuinely black
     // plate is indistinguishable and equally unmatchable.
-    guard avgR + avgG + avgB > 0.001 else { return nil }
+    guard avgR + avgG + avgB > 0.001 else {
+      Self.statsLock.lock()
+      if Self.statsMisses.count >= 128 { Self.statsMisses.removeAll() }
+      Self.statsMisses[cacheKey] = Date()
+      Self.statsLock.unlock()
+      return nil
+    }
     let centroidX = weightSum > 0.0001
       ? max(-1, min(1, (weightedX / weightSum - 0.5) * 2)) : 0
     let centroidY = weightSum > 0.0001

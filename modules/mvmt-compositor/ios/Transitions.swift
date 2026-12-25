@@ -976,7 +976,10 @@ final class MvmtByteCache<Value> {
     costs[key] = max(1, estimatedBytes)
     order.append(key)
     totalBytes += max(1, estimatedBytes)
-    while totalBytes > budgetBytes, order.count > 1 {
+    // Entry cap too: tiny-cost negative entries (live-mask
+    // misses at 1 KB) could otherwise accumulate ~24k entries
+    // against the byte budget, making every get/set O(n).
+    while (totalBytes > budgetBytes || order.count > 512), order.count > 1 {
       let oldest = order.removeFirst()
       entries.removeValue(forKey: oldest)
       totalBytes -= costs.removeValue(forKey: oldest) ?? 0
@@ -1169,16 +1172,31 @@ final class MvmtTransitionRenderer {
         morph = instruction.mvmtPosterMorph?.current() ?? MvmtPosterMorphSnapshot()
       }
     }
+    if !paramsInstalled,
+      let base =
+        request.videoCompositionInstruction as? AVVideoCompositionInstruction,
+      let span = MvmtPreviewSpanStore.lookup(
+        instruction: base, renderSize: extent.size)
+    {
+      // Player-item copy stripped the subclass fields (device
+      // 2026-12-25: transitions rendered in export, hard cuts in
+      // preview). Recover THIS span's descriptor from the preview
+      // registry — keyed by exact time range + tracks + transforms
+      // + render size, installed only by preview builds — instead
+      // of degrading to the plain layer composite. Export
+      // instructions carry paramsInstalled and never reach here.
+      transition = span.transition
+      single = span.singleClip
+      forExport = false
+      paramsInstalled = true
+      compare = span.compare?.current() ?? .off
+      morph = span.posterMorph?.current() ?? MvmtPosterMorphSnapshot()
+    }
     // Adaptive preview tier (AdaptivePreviewQuality.swift): only a
-    // provable preview adapts. Export, transcode, and copied
-    // instructions (paramsInstalled false) render .full — the
-    // delivered file always gets the full refiner.
+    // provable preview adapts. Export and transcode render .full —
+    // the delivered file always gets the full refiner.
     let tier = AdaptivePreviewQuality.shared.tier(
       isPreview: paramsInstalled && !forExport)
-    // No global-slot fallback (architecture §4.1): an instruction
-    // copied without our fields degrades to the caller's legacy
-    // layer composite for that span, never to another
-    // composition's transition.
 
     if let transition {
       return renderTransition(
@@ -1413,7 +1431,8 @@ final class MvmtTransitionRenderer {
       ? proCompositor.plateStats(
         plate: plate,
         cacheKey: background.continuityIdentity
-          + "|\(clock.isFinite ? Int(floor(clock * 2)) : 0)"
+          + "|\(clock.isFinite ? Int(floor(min(86_400, max(0, clock)) * 2)) : 0)"
+          + "|\(Int(extent.width))x\(Int(extent.height))"
           + "|\(background.transparentPreview ?? false)|\(forExport)",
         extent: extent)
       : nil
@@ -2430,6 +2449,7 @@ final class MvmtTransitionRenderer {
   private func stillBackgroundImage(uri: String, extent: CGRect, fit: Bool) -> CIImage? {
     let key = "still|\(uri)|\(Int(extent.width))x\(Int(extent.height))|\(fit ? "fit" : "fill")"
     if let cached = backgroundImageCache.get(key) { return cached }
+    if plateMissed(key) { return nil }
     let url = Self.resolveURL(uri)
     guard
       let image = CIImage(
@@ -2439,7 +2459,10 @@ final class MvmtTransitionRenderer {
       // A pathological plate (100MP+ / corrupt header) must not
       // materialise in the render graph; gradient fallback.
       image.extent.width <= 8192, image.extent.height <= 8192
-    else { return nil }
+    else {
+      notePlateMiss(key)
+      return nil
+    }
     let prescaled = lanczosPrescaledStill(
       image, extent: extent, fit: fit, slotKey: key)
     let filled = placedPlate(prescaled, extent: extent, fit: fit)
@@ -2505,6 +2528,9 @@ final class MvmtTransitionRenderer {
     let bucket = loopBuckets > 0 ? rawBucket % loopBuckets : rawBucket
     let key = "video|\(uri)|\(bucket)|\(Int(extent.width))x\(Int(extent.height))|\(fit ? "fit" : "fill")"
     if let cached = videoFrameCache.get(key) { return cached }
+    // Negative entry is per-URI (not per bucket): a corrupt file
+    // fails every bucket, and bucket keys would re-miss at 30fps.
+    if plateMissed("video|\(uri)") { return nil }
     let asset = AVURLAsset(url: Self.resolveURL(uri))
     // Synchronous asset property access can raise on a corrupt
     // plate file; a raise reads as a failed plate (gradient).
@@ -2516,7 +2542,10 @@ final class MvmtTransitionRenderer {
         loadedTrackSize = track.naturalSize.applying(track.preferredTransform)
       }
     }
-    guard loadException == nil else { return nil }
+    guard loadException == nil else {
+      notePlateMiss("video|\(uri)")
+      return nil
+    }
     let duration = loadedDuration
     var sample = Double(bucket) / 30
     if loopBuckets > 0 {

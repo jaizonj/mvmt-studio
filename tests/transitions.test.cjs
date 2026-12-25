@@ -1261,3 +1261,72 @@ test('native preview: instruction copy carries every mvmt field (transition visi
     );
   }
 });
+
+test('preview parity: every catalog kind reaches the preview request + native route', () => {
+  // Device 2026-12-25: transitions rendered in EXPORT, hard cuts
+  // in preview. The JS request is shared (preview = export
+  // builder), so per kind: (1) the request clip carries the style
+  // kind, a positive half window and params JSON; (2) native has
+  // a route for the kind (enum raw value; legacy dip/dissolve may
+  // stay on opacity ramps); (3) the preview carrier survives
+  // AVFoundation copying — copy AND mutableCopy overrides plus
+  // the preview span registry fallback the compositor consults
+  // when a player-item copy stripped the subclass fields.
+  const moduleSwift = fs.readFileSync(
+    path.join(__dirname, '..', 'modules', 'mvmt-compositor', 'ios', 'MvmtCompositorModule.swift'),
+    'utf8',
+  );
+  const transitionsSwift = fs.readFileSync(
+    path.join(__dirname, '..', 'modules', 'mvmt-compositor', 'ios', 'Transitions.swift'),
+    'utf8',
+  );
+  const creativeSwift = fs.readFileSync(
+    path.join(__dirname, '..', 'modules', 'mvmt-compositor', 'ios', 'TransitionCreative.swift'),
+    'utf8',
+  );
+  assert.match(moduleSwift, /override func mutableCopy\(with zone: NSZone\? = nil\) -> Any/,
+    'mutableCopy override missing — player-item mutable copies lose the transition');
+  assert.match(moduleSwift, /MvmtPreviewSpanStore\.install\(/,
+    'preview span registry must be installed by preview builds');
+  assert.match(transitionsSwift, /MvmtPreviewSpanStore\.lookup\(/,
+    'compositor must consult the preview span registry on stripped instructions');
+  assert.match(moduleSwift, /avTry \{ videoComposition\.instructions = instructions \}/,
+    'instructions reassigned after final field mutation (copy-on-set)');
+
+  assert.equal(TRANSITION_CATALOG.length, 32);
+  for (const entry of TRANSITION_CATALOG) {
+    const edl = makeEdl([
+      { id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 180 },
+      {
+        id: 'b', takeId: 'wild', sourceStartFrame: 180, durationFrames: 180,
+        transitionIn: { kind: entry.id, durationFrames: entry.defaultDurationFrames },
+      },
+    ]);
+    const request = edlToCompositeRequest(edl, () => 'file:///take.mp4');
+    const clip = request.clips[1];
+    assert.equal(clip.transitionInStyleKind, entry.id, `${entry.id} style kind in request`);
+    assert.ok(clip.transitionInHalfSeconds > 0, `${entry.id} positive half window`);
+    assert.equal(typeof clip.transitionInParamsJson, 'string', `${entry.id} params JSON`);
+    assert.doesNotThrow(() => JSON.parse(clip.transitionInParamsJson), `${entry.id} params parse`);
+    // Native route: enum raw value in Transitions.swift (implicit
+    // raw values are the case name for single-word kinds), and
+    // creative kinds also present in TransitionCreative.swift.
+    const routed =
+      transitionsSwift.includes(`"${entry.id}"`) ||
+      new RegExp(`case ${entry.id}\\b`).test(transitionsSwift);
+    assert.ok(routed, `${entry.id} has a native kind route`);
+    if (entry.kernelStatus === 'shipped' && creativeSwift.includes(`"${entry.id}"`)) {
+      assert.ok(creativeSwift.includes(`"${entry.id}"`), `${entry.id} creative kernel`);
+    }
+    // Progress simulation: endpoints identity, mid-window active.
+    const half = Math.max(1, Math.floor(entry.defaultDurationFrames / 2));
+    assert.equal(transitionProgressAtFrame(180 - half, 180, half), 0, `${entry.id} p=0`);
+    // Half-open window: the frame at boundary+half is pure
+    // incoming footage (null = no transition), never a bleed.
+    assert.equal(transitionProgressAtFrame(180 + half, 180, half), null, `${entry.id} window end`);
+    const last = transitionProgressAtFrame(180 + half - 1, 180, half);
+    assert.ok(last > 0.5 && last < 1, `${entry.id} last window frame ${last}`);
+    const mid = transitionProgressAtFrame(180, 180, half);
+    assert.ok(mid > 0 && mid < 1, `${entry.id} mid-window progress ${mid}`);
+  }
+});

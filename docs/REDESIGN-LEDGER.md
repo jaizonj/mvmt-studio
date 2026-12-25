@@ -2836,3 +2836,13 @@ projects, thermal timeout, missing-plate notice).
   (above); `npm run test:mixmaster` 46/46. Web/device paint of the
   empty state not re-rendered here (no react-native-web in tree) —
   verdict pending next screenshot round / device.
+
+## 2026-12-25 — P0 core-flow rescue, big loop (device: tabs still dead on 51648595798)
+
+Root cause tabs: measured-height PanelAccordion deadlocked at 0 — ScrollView (flexShrink 1, maxHeight only) inside height-0 clipped ancestor measures 0 forever. Fix 7474087: accordion deleted, tab body explicit height above pinned tab row; wave B refined to 34% window + preview reserve sizing + flex tab segments.
+Waves: A core flow (Full/Region toggle removed, drag handles only 0.1s; in-Modal GestureHandlerRootView; record races), B editor populated, C scene/native (transition preview mutableCopy strip + span registry, mask crash hardening), D export/shell (completion key, blur pause, haptics dedupe, persistence), E populated QA (all 6 tabs verified painted, 38 screenshots, ~6.8/10).
+Pass 2: shuffle landing pinned actions, Studio hero recent-with-content, Modes direct rows, Mix off-state.
+Adversarial critic ~6/10: export completion artwork-path P0, duration race, record arm swallow, registry clobber.
+Pass 3: all critic P0/P1 fixed (exportCompletionKey, URI-tagged duration, record try/finally+queued stop, per-preview span generations, mask unlock/cache).
+Gates: 31 test suites pass, tsc clean, lint 0 errors. Swift/device unverified until CI + Jaizon phone.
+Audits: docs/audits/{core-flow,editor-populated,scene-native,export-shell,populated-qa,pass2,pass3,pass3-native}-2026-12-25.md

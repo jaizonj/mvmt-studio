@@ -2,6 +2,7 @@ import Ionicons from '@expo/vector-icons/Ionicons';
 import { Tabs } from 'expo-router';
 import { useEffect, useState } from 'react';
 import { AccessibilityInfo, StyleSheet } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Animated, {
   useAnimatedStyle,
   useSharedValue,
@@ -92,6 +93,7 @@ function TabIcon({
  */
 export default function TabsLayout() {
   const reducedMotion = useReduceMotion();
+  const insets = useSafeAreaInsets();
   return (
     <Tabs
       // Haptics map §3.1: tap on tab switch only — a re-tap of the
@@ -113,9 +115,11 @@ export default function TabsLayout() {
           backgroundColor: colors.base,
           borderTopColor: colors.separator,
           borderTopWidth: StyleSheet.hairlineWidth,
-          height: 84,
+          // Safe-area aware: fixed 84/24 wasted space on devices
+          // without a home indicator and crowded it on those with.
+          height: 56 + insets.bottom,
           paddingTop: 8,
-          paddingBottom: 24,
+          paddingBottom: Math.max(insets.bottom, 8),
         },
         tabBarActiveTintColor: colors.accent,
         tabBarInactiveTintColor: colors.labelSecondary,

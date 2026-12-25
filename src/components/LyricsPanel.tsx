@@ -1596,7 +1596,7 @@ const styles = StyleSheet.create({
     borderColor: 'transparent',
   },
   lineRowSelected: { borderColor: colors.accent, backgroundColor: colors.elevated },
-  lineHead: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, minHeight: 18 },
+  lineHead: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, minHeight: 32 },
   lineTime: { ...typeScale.caption, color: colors.labelSecondary, fontVariant: ['tabular-nums'], flex: 1 },
   lineTimeCurrent: { color: colors.accent },
   nowDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: colors.accent },

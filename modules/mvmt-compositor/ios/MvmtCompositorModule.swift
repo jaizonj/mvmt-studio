@@ -415,9 +415,27 @@ final class MvmtVideoCompositionInstruction: AVMutableVideoCompositionInstructio
   /// purpose: JS flips them live on the preview, and the copied
   /// instructions must read the same object.
   override func copy(with zone: NSZone? = nil) -> Any {
+    carriedCopy(super.copy(with: zone))
+  }
+
+  /// AVFoundation's player-item path may MUTABLE-copy the
+  /// composition/instructions instead of copying them (the export
+  /// session retains the builder's originals, which is why export
+  /// transitions worked while preview showed hard cuts on device
+  /// 2026-12-25 even with copy(with:) above). NSCopying and
+  /// NSMutableCopying are distinct dispatches: without this
+  /// override a mutable copy comes back as the BASE
+  /// AVMutableVideoCompositionInstruction and every mvmt* field —
+  /// transition descriptor included — is gone before the preview
+  /// compositor ever sees the span.
+  override func mutableCopy(with zone: NSZone? = nil) -> Any {
+    carriedCopy(super.mutableCopy(with: zone))
+  }
+
+  private func carriedCopy(_ superCopy: Any) -> MvmtVideoCompositionInstruction {
     let copied: MvmtVideoCompositionInstruction
-    if let superCopy = super.copy(with: zone) as? MvmtVideoCompositionInstruction {
-      copied = superCopy
+    if let typed = superCopy as? MvmtVideoCompositionInstruction {
+      copied = typed
     } else {
       // Superclass copy came back as the base class: rebuild by
       // hand. The builder only ever sets timeRange +
@@ -438,6 +456,216 @@ final class MvmtVideoCompositionInstruction: AVMutableVideoCompositionInstructio
     copied.mvmtPosterMorph = mvmtPosterMorph
     copied.mvmtLanczosDownscale = mvmtLanczosDownscale
     return copied
+  }
+}
+
+/// Preview span fallback (2026-12-25, transitions export-only):
+/// if AVFoundation hands the preview compositor an instruction
+/// whose mvmt* fields did not survive its copy machinery (base-
+/// class instruction, or paramsInstalled false), the span's
+/// descriptor is recovered from this registry instead of degrading
+/// to the plain layer composite (hard cut). Installed ONLY by
+/// preview builds and keyed by the span's exact time range +
+/// layer track IDs + layer transforms + render size — a
+/// different composition's span does not match. Export
+/// instructions carry mvmtParamsInstalled and never consult it;
+/// compare/morph state objects are shared by reference exactly
+/// as on the instructions themselves.
+///
+/// Pass-3 (2026-12-25, Editor vs Export clobber): installs used
+/// to REPLACE the whole registry, so whichever screen built a
+/// preview last (Editor or Export) wiped the other screen's
+/// still-live preview spans — its next stripped instruction
+/// missed and hard-cut. Installs now MERGE as one generation
+/// per preview identity (PreviewStore's previewId, threaded
+/// through buildComposition): a rebuild replaces only its own
+/// generation, releasePreview drops only its own, and lookup
+/// searches newest-first. A stripped instruction carries no
+/// preview identity (that is the failure being recovered from),
+/// so two live previews whose spans key identically (same
+/// timing/tracks/transforms/size, different descriptor) remain
+/// inherently ambiguous — newest wins, which is the preview
+/// most recently built and therefore the one on screen; the
+/// shadowedHits counter below makes that case visible instead
+/// of silent. Generations are bounded (oldest evicted whole)
+/// so unreleased rebuilds cannot grow the registry forever.
+struct MvmtPreviewSpanFallback {
+  var transition: MvmtTransitionDescriptor?
+  var singleClip: MvmtClipLayerDescriptor?
+  var look: LookParamsRecord?
+  var compare: MvmtPreviewCompareState?
+  var posterMorph: MvmtPosterMorphState?
+}
+
+enum MvmtPreviewSpanStore {
+  private struct Generation {
+    let identity: String
+    let spans: [SpanKey: MvmtPreviewSpanFallback]
+  }
+
+  /// Quantized span identity as a flat int vector — hashing
+  /// [Int] per lookup replaces building/interpolating a String
+  /// key (plus its allocations) on every compositor frame that
+  /// consults the registry (twice per such frame: the look
+  /// compositor's routing check and the transition renderer).
+  private typealias SpanKey = [Int]
+
+  private static let lock = NSLock()
+  /// Oldest first; lookup searches in reverse.
+  private static var generations: [Generation] = []
+  private static var anonymousSequence = 0
+  /// Editor + Export + rebuild overlap, with headroom; each
+  /// generation is one preview's core/mask spans only.
+  private static let maxGenerations = 6
+  private static let maxSpans = 1024
+  // Diagnostics (surfaced via getPreviewQualityDiagnostics):
+  // hits > 0 proves the stripped-copy path is being taken and
+  // recovered; misses with live generations mean a span keyed
+  // differently than it was installed (or was evicted/released).
+  private static var fallbackHits = 0
+  private static var fallbackMisses = 0
+  private static var shadowedHits = 0
+  private static var installs = 0
+  private static var evictedGenerations = 0
+
+  private static func key(
+    timeRange: CMTimeRange,
+    layers: [AVVideoCompositionLayerInstruction],
+    renderSize: CGSize
+  ) -> SpanKey {
+    func q(_ value: Double, _ scale: Double) -> Int {
+      value.isFinite ? Int(min(1e9, max(-1e9, (value * scale).rounded()))) : 0
+    }
+    var parts: SpanKey = [
+      q(timeRange.start.seconds, 600),
+      q(timeRange.duration.seconds, 600),
+      q(Double(renderSize.width), 1),
+      q(Double(renderSize.height), 1),
+    ]
+    parts.reserveCapacity(4 + layers.count * 7)
+    for layer in layers {
+      var start = CGAffineTransform.identity
+      var end = CGAffineTransform.identity
+      var range = CMTimeRange(start: .zero, duration: .zero)
+      _ = layer.getTransformRamp(
+        for: timeRange.start, start: &start, end: &end, timeRange: &range)
+      parts.append(Int(layer.trackID))
+      parts.append(q(Double(start.a), 1000))
+      parts.append(q(Double(start.b), 1000))
+      parts.append(q(Double(start.c), 1000))
+      parts.append(q(Double(start.d), 1000))
+      parts.append(q(Double(start.tx), 10))
+      parts.append(q(Double(start.ty), 10))
+    }
+    return parts
+  }
+
+  /// Merge this preview's spans in as its generation, replacing
+  /// only a previous generation of the SAME identity. An empty
+  /// span set still installs (it clears that preview's stale
+  /// spans when a rebuild removes its last transition/mask).
+  /// `identity` nil (a preview build with no PreviewStore id)
+  /// gets a fresh anonymous identity — merged, never replacing
+  /// another preview's spans, and evicted by the bounds below.
+  static func install(
+    instructions: [MvmtVideoCompositionInstruction], renderSize: CGSize,
+    identity: String?
+  ) {
+    var spans: [SpanKey: MvmtPreviewSpanFallback] = [:]
+    for instruction in instructions
+    where instruction.mvmtCoreTransition != nil
+      || instruction.mvmtSingleClip != nil
+    {
+      spans[key(
+        timeRange: instruction.timeRange,
+        layers: instruction.layerInstructions,
+        renderSize: renderSize)] = MvmtPreviewSpanFallback(
+          transition: instruction.mvmtCoreTransition,
+          singleClip: instruction.mvmtSingleClip,
+          look: instruction.mvmtLook,
+          compare: instruction.mvmtCompare,
+          posterMorph: instruction.mvmtPosterMorph)
+    }
+    lock.lock()
+    let resolvedIdentity: String
+    if let identity, !identity.isEmpty {
+      resolvedIdentity = identity
+    } else {
+      anonymousSequence += 1
+      resolvedIdentity = "anonymous-\(anonymousSequence)"
+    }
+    generations.removeAll { $0.identity == resolvedIdentity }
+    generations.append(Generation(identity: resolvedIdentity, spans: spans))
+    installs += 1
+    // Bound memory: evict oldest generations whole (never the
+    // one just installed) past either cap.
+    while generations.count > 1,
+      generations.count > maxGenerations
+        || generations.reduce(0, { $0 + $1.spans.count }) > maxSpans
+    {
+      generations.removeFirst()
+      evictedGenerations += 1
+    }
+    lock.unlock()
+  }
+
+  /// Drop one preview's generation (releasePreview, or a create
+  /// that failed after its build installed). Other previews'
+  /// spans are untouched.
+  static func remove(identity: String) {
+    lock.lock()
+    generations.removeAll { $0.identity == identity }
+    lock.unlock()
+  }
+
+  static func lookup(
+    instruction: AVVideoCompositionInstruction, renderSize: CGSize
+  ) -> MvmtPreviewSpanFallback? {
+    // Key first, outside the lock (getTransformRamp per layer),
+    // then ONE lock acquisition for search + counters. The
+    // empty-registry fast path is the same lock: a separate
+    // pre-check only saved the key build when no preview had
+    // ever installed, at the cost of a second lock round-trip
+    // on every real lookup.
+    let k = key(
+      timeRange: instruction.timeRange,
+      layers: instruction.layerInstructions,
+      renderSize: renderSize)
+    lock.lock()
+    defer { lock.unlock() }
+    var hit: MvmtPreviewSpanFallback?
+    var matches = 0
+    for generation in generations.reversed() {
+      if let found = generation.spans[k] {
+        matches += 1
+        if hit == nil { hit = found }
+      }
+    }
+    guard let hit else {
+      // Only count a miss when a registry existed to miss in:
+      // lookups before any preview install are not failures.
+      if !generations.isEmpty { fallbackMisses += 1 }
+      return nil
+    }
+    fallbackHits += 1
+    if matches > 1 { shadowedHits += 1 }
+    return hit
+  }
+
+  /// Thread-safe counter snapshot for diagnostics; the counters
+  /// themselves stay private so no reader can race the lock.
+  static func diagnostics() -> [String: Any] {
+    lock.lock()
+    defer { lock.unlock() }
+    return [
+      "spanFallbackHits": fallbackHits,
+      "spanFallbackMisses": fallbackMisses,
+      "spanFallbackShadowedHits": shadowedHits,
+      "spanRegistryInstalls": installs,
+      "spanRegistryGenerations": generations.count,
+      "spanRegistrySpans": generations.reduce(0) { $0 + $1.spans.count },
+      "spanRegistryEvictedGenerations": evictedGenerations,
+    ]
   }
 }
 
@@ -786,9 +1014,24 @@ final class LookVideoCompositor: NSObject, AVVideoCompositing {
       // composite below — unmasked foreground, NEVER the black
       // base (masking QA P0-5; previously the loop was skipped on
       // coreHandlesFrame alone and a nil core finished black).
+      let mvmtInstruction =
+        request.videoCompositionInstruction as? MvmtVideoCompositionInstruction
+      // Preview span registry: a player-item copy that stripped
+      // the subclass fields still routes to the core renderer,
+      // which recovers the descriptor from the registry.
+      let spanFallback =
+        (mvmtInstruction?.mvmtParamsInstalled == true)
+        ? nil
+        : (request.videoCompositionInstruction as? AVVideoCompositionInstruction)
+          .flatMap {
+            MvmtPreviewSpanStore.lookup(
+              instruction: $0, renderSize: renderSize)
+          }
       let coreHandlesFrame =
-        (request.videoCompositionInstruction as? MvmtVideoCompositionInstruction)
-        .map { $0.mvmtCoreTransition != nil || $0.mvmtSingleClip != nil } ?? false
+        (mvmtInstruction
+          .map { $0.mvmtCoreTransition != nil || $0.mvmtSingleClip != nil }
+          ?? false)
+        || spanFallback != nil
       let coreImage = coreHandlesFrame
         ? coreTransitionRenderer.render(request: request, extent: renderExtent)
         : nil
@@ -911,11 +1154,12 @@ final class LookVideoCompositor: NSObject, AVVideoCompositing {
       // its input's extent, so hand it exactly the render frame.
       var output = composed.cropped(to: renderExtent)
       var look = LookCompositorStore.current
-      if let mvmtInstruction =
-        request.videoCompositionInstruction as? MvmtVideoCompositionInstruction,
-        mvmtInstruction.mvmtParamsInstalled
-      {
+      if let mvmtInstruction, mvmtInstruction.mvmtParamsInstalled {
         look = mvmtInstruction.mvmtLook
+      } else if let spanFallback {
+        // Per-span grade from the registry (nil = that span's
+        // explicit Original), never the global slot.
+        look = spanFallback.look
       }
       if let look {
         output = MvmtCompositorEngine.gradedImage(output, look: look, cache: gradeFilters)
@@ -1617,7 +1861,12 @@ private enum MvmtCompositorEngine {
     forExport: Bool,
     includeAnimationTool: Bool = true,
     includeAudioMix: Bool = true,
-    deferOverlays: Bool = false
+    deferOverlays: Bool = false,
+    // Preview builds only: the PreviewStore id this build will
+    // be registered under, so its span-registry generation is
+    // keyed to that preview (pass-3 Editor/Export clobber fix).
+    // Export builds pass nil and never install spans.
+    previewIdentity: String? = nil
   ) async throws -> BuiltComposition {
     let clips = request.clips
     guard !clips.isEmpty else {
@@ -1758,8 +2007,17 @@ private enum MvmtCompositorEngine {
     /// legacy ramp / hard cut. Plain dip/crossfade stays nil
     /// unless a background/continuity/jump-cut forces the GPU
     /// path for stage order (Transitions.swift header).
+    // Sanitised transition halves (finite, 0...5s): every
+    // consumer below — core routing, head insert, tail
+    // freeze-extension, instruction spans — reads these, never
+    // the raw bridge value (a huge half inflated the whole
+    // composition via the freeze extension).
+    let transitionHalves: [Double] = clips.map {
+      let half = $0.transitionInHalfSeconds ?? 0
+      return half.isFinite ? min(5, max(0, half)) : 0
+    }
     let coreKinds: [MvmtTransitionKind?] = clips.indices.map { index in
-      guard index > 0, (clips[index].transitionInHalfSeconds ?? 0) > 0 else {
+      guard index > 0, transitionHalves[index] > 0 else {
         return nil
       }
       return MvmtTransitionKind.gpuKind(
@@ -1860,8 +2118,9 @@ private enum MvmtCompositorEngine {
       // never fails the build).
       if index > 0,
         clip.transitionInKind == "crossfade" || coreKinds[index] != nil,
-        let halfSeconds = clip.transitionInHalfSeconds, halfSeconds > 0
+        transitionHalves[index] > 0
       {
+        let halfSeconds = transitionHalves[index]
         let headSourceStart = clampedStart - halfSeconds * speed
         let headSourceEnd = min(clampedStart + halfSeconds * speed, sourceLimitSeconds)
         let headStart = max(0, headSourceStart)
@@ -1915,8 +2174,9 @@ private enum MvmtCompositorEngine {
       // degrading kind). Any failure degrades to no extension —
       // never a build failure, same discipline as the head.
       if index + 1 < clips.count, coreKinds[index + 1] != nil,
-        let halfSeconds = clips[index + 1].transitionInHalfSeconds, halfSeconds > 0
+        transitionHalves[index + 1] > 0
       {
+        let halfSeconds = transitionHalves[index + 1]
         let sourceEnd = clampedStart + clampedDuration
         let neededSource = halfSeconds * speed
         let availableSource = sourceLimitSeconds - sourceEnd
@@ -2133,7 +2393,7 @@ private enum MvmtCompositorEngine {
     // 30fps grid) — the verified composition shape. (Round 3 sampled
     // at max(frameRate, 60); reverted with the Edit-screen crash fix.)
     videoComposition.frameDuration = CMTime(seconds: 1.0 / frameRate, preferredTimescale: timescale)
-    var effectiveHalf = clips.map { max(0, $0.transitionInHalfSeconds ?? 0) }
+    var effectiveHalf = transitionHalves
     for i in 1..<clips.count where effectiveHalf[i] > 0 {
       let prevDur = segmentRanges[i - 1].duration.seconds
       let nextDur = segmentRanges[i].duration.seconds
@@ -2283,10 +2543,15 @@ private enum MvmtCompositorEngine {
         kind: kind,
         startSeconds: boundarySeconds - half,
         endSeconds: boundarySeconds + half,
-        intensity: clips[i].transitionInIntensity ?? 0.5,
+        intensity: {
+          let value = clips[i].transitionInIntensity ?? 0.5
+          return value.isFinite ? min(1, max(0, value)) : 0.5
+        }(),
         direction: clips[i].transitionInDirection ?? "left",
-        seed: clips[i].transitionInSeed.map { Int($0) }
-          ?? (Int((boundarySeconds * frameRate).rounded()) ^ kind.seedHash),
+        // Clamp in Double first: Int() of a huge/NaN seed traps.
+        seed: clips[i].transitionInSeed.flatMap {
+          $0.isFinite ? Int(min(2_147_483_647, max(-2_147_483_648, $0))) : nil
+        } ?? (Int((boundarySeconds * frameRate).rounded()) ^ kind.seedHash),
         backgroundContinuity: stable,
         locationJumpCutSeconds: jumpSeconds,
         outgoing: clipLayer(i - 1, track: outgoingTrack, stable: stable),
@@ -2588,6 +2853,18 @@ private enum MvmtCompositorEngine {
         instruction.mvmtPosterMorph = previewPosterMorph
       }
       LookCompositorStore.setPreview(hasGrade ? previewLook : nil)
+      // Field installation above happens AFTER the first
+      // `videoComposition.instructions =` assignment; if that
+      // setter copied the instructions, the copies inside the
+      // composition still read mvmtParamsInstalled=false and the
+      // renderer ignores their descriptors. Reassign so any
+      // copy-on-set captures the final fields, and install the
+      // span registry the compositor falls back to if the player
+      // item's own copy machinery strips the subclass anyway.
+      avTry { videoComposition.instructions = instructions }
+      MvmtPreviewSpanStore.install(
+        instructions: instructions, renderSize: canvasSize,
+        identity: previewIdentity)
     } else {
       // Export first pass NEVER grades (the RULE above): clear
       // the per-span grades makeInstruction stamped — they travel
@@ -2604,6 +2881,10 @@ private enum MvmtCompositorEngine {
           instruction.mvmtPosterMorph = nil
         }
       }
+      // Same copy-on-set discipline as preview: the grade clear /
+      // params-installed stamps above must reach any copies the
+      // instructions setter made.
+      avTry { videoComposition.instructions = instructions }
     }
 
     return BuiltComposition(
@@ -8221,7 +8502,20 @@ private final class PreviewStore {
   // MARK: Lifecycle
 
   func create(request: CompositeRequestRecord) async throws -> String {
-    let built = try await MvmtCompositorEngine.buildComposition(request, forExport: false)
+    // The id exists BEFORE the build so the build's span-
+    // registry generation is keyed to this preview: an Editor
+    // preview and an Export preview then hold separate
+    // generations instead of clobbering one global registry
+    // (pass-3). A failed build drops its generation again.
+    let previewId = UUID().uuidString
+    let built: BuiltComposition
+    do {
+      built = try await MvmtCompositorEngine.buildComposition(
+        request, forExport: false, previewIdentity: previewId)
+    } catch {
+      MvmtPreviewSpanStore.remove(identity: previewId)
+      throw error
+    }
     let durationSeconds = CMTimeGetSeconds(built.duration)
     let previewId = await MainActor.run { () -> String in
       let item = AVPlayerItem(asset: built.composition)
@@ -8237,7 +8531,7 @@ private final class PreviewStore {
       avTry { item.videoComposition = built.videoComposition }
       avTry { item.audioMix = built.audioMix }
       let player = AVPlayer(playerItem: item)
-      let id = UUID().uuidString
+      let id = previewId
       let entry = PreviewEntry(
         id: id,
         player: player,
@@ -8318,6 +8612,10 @@ private final class PreviewStore {
     let entry = entries[previewId]
     entries[previewId] = nil
     lock.unlock()
+    // This preview's span generation goes with it (idempotent,
+    // and done even if the entry was already gone); any other
+    // live preview (Editor vs Export) keeps its own.
+    MvmtPreviewSpanStore.remove(identity: previewId)
     guard let entry else { return }
     entry.player.pause()
     if let timeObserver = entry.timeObserver {
@@ -10556,7 +10854,25 @@ public class MvmtCompositorModule: Module {
     }
 
     AsyncFunction("getPreviewQualityDiagnostics") { () -> String in
-      AdaptivePreviewQuality.shared.diagnosticsJSON()
+      // Preview-quality counters plus the preview span-registry
+      // counters (fallback hits/misses/shadowed, generations):
+      // hits prove stripped instruction copies are occurring
+      // and being recovered; misses/shadowed size the residual
+      // hard-cut / wrong-descriptor risk (pass-3).
+      let base = AdaptivePreviewQuality.shared.diagnosticsJSON()
+      guard
+        let data = base.data(using: .utf8),
+        var payload = (try? JSONSerialization.jsonObject(with: data))
+          as? [String: Any]
+      else { return base }
+      for (key, value) in MvmtPreviewSpanStore.diagnostics() {
+        payload[key] = value
+      }
+      guard
+        let merged = try? JSONSerialization.data(withJSONObject: payload),
+        let json = String(data: merged, encoding: .utf8)
+      else { return base }
+      return json
     }
 
     AsyncFunction("setPreviewPaused") { (previewId: String, paused: Bool) in

@@ -114,11 +114,36 @@ function isUsable(attempt: LoadAttempt): attempt is Extract<LoadAttempt, { kind:
  * Preserve an unusable file under a timestamped name before anything
  * overwrites it, so the data stays recoverable by hand. Best-effort.
  */
+const QUARANTINE_KEEP = 3;
+
 async function quarantine(file: File, label: string): Promise<void> {
   try {
     if (!file.exists) return;
+    const dir = projectsDir();
     const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    await file.copy(new File(projectsDir(), `${label}.corrupt-${stamp}.json`));
+    await file.copy(new File(dir, `${label}.corrupt-${stamp}.json`));
+    // Prune old quarantines (wave D audit): if saves keep failing
+    // (disk full is the usual cause), every launch quarantined
+    // another copy of both files, filling the disk further and
+    // making the failure permanent. Keep the newest few per label
+    // — names sort by their timestamp stamp.
+    try {
+      const prefix = `${label}.corrupt-`;
+      const stale = dir
+        .list()
+        .filter((entry) => entry.name.startsWith(prefix))
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .slice(0, -QUARANTINE_KEEP);
+      for (const entry of stale) {
+        try {
+          entry.delete();
+        } catch {
+          /* best effort */
+        }
+      }
+    } catch {
+      /* listing failed — the copy above still landed */
+    }
   } catch {
     /* best-effort; starting fresh still beats crashing */
   }
@@ -160,7 +185,21 @@ export async function loadProjects(): Promise<PersistedProjects | null> {
 let saveChain: Promise<unknown> = Promise.resolve();
 
 export function saveProjects(state: PersistedProjects): Promise<boolean> {
-  const run = saveChain.then(() => saveProjectsNow(state));
+  // Serialise NOW, at call time: the queued save may run after the
+  // caller has moved on, and it must write the snapshot it was
+  // handed — never a later mutation of the same object graph. A
+  // stringify failure (cycle/BigInt snuck into state) resolves
+  // false like any other save failure, never a sync throw into
+  // the store's debounce.
+  let json: string;
+  try {
+    json = JSON.stringify(state);
+  } catch (error) {
+    console.error('[persistence] save failed to serialise', error);
+    return Promise.resolve(false);
+  }
+  const projectCount = state.projects.length;
+  const run = saveChain.then(() => saveProjectsNow(json, projectCount));
   // The chain itself never rejects, whatever one save does.
   saveChain = run.catch(() => {});
   return run;
@@ -175,17 +214,17 @@ export function saveProjects(state: PersistedProjects): Promise<boolean> {
  * truncate the sole file mid-write, and didn't even await the
  * write, so failures were invisible and unhandled.)
  */
-async function saveProjectsNow(state: PersistedProjects): Promise<boolean> {
+async function saveProjectsNow(json: string, projectCount: number): Promise<boolean> {
   let tmp: File | null = null;
   try {
     const dir = projectsDir();
     const main = new File(dir, FILE_NAME);
     tmp = new File(dir, TMP_NAME);
-    await tmp.write(JSON.stringify(state));
+    await tmp.write(json);
     // Verify before replacing anything: what landed on disk must
     // parse and sanitise, or the old main stays untouched.
     const verify = await tryLoadFile(tmp);
-    if (!isUsable(verify) && state.projects.length > 0) {
+    if (!isUsable(verify) && projectCount > 0) {
       throw new Error('Written projects file failed verification');
     }
     if (verify.kind !== 'ok') throw new Error('Written projects file failed verification');
@@ -308,15 +347,27 @@ function sanitizeEdl(raw: unknown): Edl | null {
   if (!isNum(raw.fps) || raw.fps <= 0) return null;
   if (!isObj(raw.canvas) || !isNum(raw.canvas.width) || !isNum(raw.canvas.height)) return null;
   if (raw.canvas.width <= 0 || raw.canvas.height <= 0) return null;
-  if (!Array.isArray(raw.segments) || !isNum(raw.totalFrames)) return null;
-  if (!isObj(raw.audio) || !isNum(raw.audio.regionStartFrame) || !isNum(raw.audio.volume)) {
+  if (!Array.isArray(raw.segments) || !isNum(raw.totalFrames) || raw.totalFrames < 0) return null;
+  if (
+    !isObj(raw.audio) ||
+    !isNum(raw.audio.regionStartFrame) ||
+    raw.audio.regionStartFrame < 0 ||
+    !isNum(raw.audio.volume)
+  ) {
     return null;
   }
   if (raw.audio.uri !== null && !isStr(raw.audio.uri)) return null;
   const segments: Obj[] = [];
+  const seenSegmentIds = new Set<string>();
   for (const [index, seg] of raw.segments.entries()) {
     if (!isObj(seg) || !isStr(seg.id) || !isStr(seg.takeId)) return null;
-    if (!isNum(seg.timelineStartFrame) || !isNum(seg.sourceStartFrame)) return null;
+    // Duplicate segment ids break timeline keys/selection — a
+    // structurally ambiguous EDL is dropped whole, like any other
+    // bad EDL (takes/track survive, re-shuffle rebuilds).
+    if (seenSegmentIds.has(seg.id)) return null;
+    seenSegmentIds.add(seg.id);
+    if (!isNum(seg.timelineStartFrame) || seg.timelineStartFrame < 0) return null;
+    if (!isNum(seg.sourceStartFrame) || seg.sourceStartFrame < 0) return null;
     if (!isNum(seg.durationFrames) || seg.durationFrames <= 0) return null;
     // speed is sanitised at read time by edl.ts (segmentSpeed).
     // transitionIn is sanitised HERE, at hydration: legacy
@@ -427,8 +478,17 @@ function sanitizeProject(raw: unknown): Project | null {
               : null,
         }
       : { startSeconds: 0, durationSeconds: null };
+  // Duplicate take ids break list keys and take lookup — keep the
+  // first, drop later copies (same rule as project ids below).
+  const seenTakeIds = new Set<string>();
   project.takes = Array.isArray(raw.takes)
-    ? raw.takes.map(sanitizeTake).filter((t): t is Take => t !== null)
+    ? raw.takes
+        .map(sanitizeTake)
+        .filter((t): t is Take => {
+          if (!t || seenTakeIds.has(t.id)) return false;
+          seenTakeIds.add(t.id);
+          return true;
+        })
     : [];
   // A structurally bad EDL is dropped, not repaired: guessing at
   // frames would produce a wrong cut, while null just means
@@ -550,7 +610,14 @@ export function sanitizePersistedProjects(raw: unknown): PersistedProjects | nul
   return {
     version: 1,
     projects,
-    activeProjectId: isStr(raw.activeProjectId) ? raw.activeProjectId : null,
+    // A dangling active id (project deleted by an older build, file
+    // hand-edited) must not hydrate: screens keyed on the active
+    // project would sit empty while projects exist. Null lets the
+    // store fall back to the first project.
+    activeProjectId:
+      isStr(raw.activeProjectId) && seen.has(raw.activeProjectId)
+        ? raw.activeProjectId
+        : null,
     ...(songLibrary ? { songLibrary } : {}),
     ...(prefs ? { prefs } : {}),
   };

@@ -907,7 +907,7 @@ export function transitionSeedForBoundary(inSegmentId: string, boundaryFrame: nu
 // ---------------------------------------------------------------------------
 
 export function applyEasing(easing: TransitionEasing, p: number): number {
-  const t = clamp(p, 0, 1);
+  const t = Number.isFinite(p) ? clamp(p, 0, 1) : 0;
   switch (easing) {
     case 'linear':
       return t;
@@ -936,7 +936,9 @@ export function transitionProgressAtFrame(
   boundaryFrame: number,
   halfFrames: number,
 ): number | null {
-  if (halfFrames < 1) return null;
+  if (!Number.isFinite(frame) || !Number.isFinite(boundaryFrame) || !(halfFrames >= 1)) {
+    return null;
+  }
   const start = boundaryFrame - halfFrames;
   const end = boundaryFrame + halfFrames;
   if (frame < start || frame >= end) return null;
@@ -946,7 +948,7 @@ export function transitionProgressAtFrame(
 /** Peak-at-boundary envelope: exactly 0 at both ends (identity
  *  endpoints, spec §5.2 — sin(π) is 1.2e-16, not 0), 1 on the boundary. */
 export function transitionEnvelope(p: number): number {
-  if (p <= 0 || p >= 1) return 0;
+  if (!Number.isFinite(p) || p <= 0 || p >= 1) return 0;
   return Math.sin(p * Math.PI);
 }
 
@@ -978,16 +980,31 @@ export function effectiveTransitionHalfFrames(
   def: TransitionCatalogEntry,
   budget: TransitionHandleBudget,
 ): number {
+  if (
+    !Number.isFinite(budget.durationFrames) ||
+    !Number.isFinite(budget.prevSegmentFrames) ||
+    !Number.isFinite(budget.nextSegmentFrames)
+  ) {
+    return 0;
+  }
   let half = Math.min(
     Math.floor(budget.durationFrames / 2),
     budget.prevSegmentFrames,
     budget.nextSegmentFrames,
   );
   if (def.handleNeed === 'both' || def.handleNeed === 'out') {
-    if (budget.outHandleFrames !== undefined) half = Math.min(half, Math.floor(budget.outHandleFrames));
+    if (budget.outHandleFrames !== undefined) {
+      half = Number.isFinite(budget.outHandleFrames)
+        ? Math.min(half, Math.floor(budget.outHandleFrames))
+        : 0;
+    }
   }
   if (def.handleNeed === 'both' || def.handleNeed === 'in') {
-    if (budget.inHandleFrames !== undefined) half = Math.min(half, Math.floor(budget.inHandleFrames));
+    if (budget.inHandleFrames !== undefined) {
+      half = Number.isFinite(budget.inHandleFrames)
+        ? Math.min(half, Math.floor(budget.inHandleFrames))
+        : 0;
+    }
   }
   return half >= 1 ? half : 0;
 }

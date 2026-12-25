@@ -192,7 +192,10 @@ function ensureProgressSubscription(): void {
     } else {
       setState(event.takeId, {
         status: 'preparing',
-        progress: Math.min(1, Math.max(0, event.progress || 0)),
+        progress:
+          typeof event.progress === 'number' && Number.isFinite(event.progress)
+            ? Math.min(1, Math.max(0, event.progress))
+            : 0,
         stage: event.stage,
         manifest: previous.manifest,
       });
@@ -233,6 +236,13 @@ export function ensurePersonMasks(
     if (options.priority === 'high') {
       const queuedJob = pendingJobs.find((job) => job.key === inflightKey);
       if (queuedJob) queuedJob.priority = 'high';
+    }
+    // A verifyReady caller (export gate) must not dedupe onto an
+    // unverified job: chain a verified pass after it settles.
+    // The inflight entry clears in a finally registered before
+    // this then(), so the re-ensure starts a fresh verified job.
+    if (verifyReady) {
+      return existing.then(() => ensurePersonMasks(take, options));
     }
     return existing;
   }
@@ -311,7 +321,23 @@ export function onBackgroundEnabledForMasks(takes: readonly Take[]): void {
 }
 
 /** Trigger: a take was removed — cancel work, delete its cache. */
+/** Drop still-queued (not yet running) jobs for a take and
+ *  resolve their waiters null. Native cancel only reaches a job
+ *  the native side has registered; without this, a queued JS job
+ *  started after cancel/removal and recreated the cache (and
+ *  mask state) for a take the user already removed. The running
+ *  job is untouched here — native cancel owns it. */
+function dropQueuedJobs(takeId: string): void {
+  for (let i = pendingJobs.length - 1; i >= 0; i -= 1) {
+    if (pendingJobs[i].takeId !== takeId) continue;
+    const [job] = pendingJobs.splice(i, 1);
+    if (inflight.get(job.key) !== undefined) inflight.delete(job.key);
+    job.resolve(null);
+  }
+}
+
 export function onTakeRemovedForMasks(takeId: string): void {
+  dropQueuedJobs(takeId);
   void cancelPersonMaskPrepareNative(takeId);
   void invalidatePersonMaskCacheNative(takeId);
   states.delete(takeId);
@@ -319,7 +345,12 @@ export function onTakeRemovedForMasks(takeId: string): void {
 }
 
 export function cancelPersonMasks(takeId: string): void {
+  dropQueuedJobs(takeId);
   void cancelPersonMaskPrepareNative(takeId);
+  const current = getPersonMaskState(takeId);
+  if (current.status === 'preparing') {
+    setState(takeId, { status: 'cancelled', progress: 0, stage: 'cancelled', manifest: null });
+  }
 }
 
 /**
@@ -331,11 +362,22 @@ export function cancelPersonMasks(takeId: string): void {
  * caller must stop the export rather than render unmasked.
  * Always pair with unpinPersonMasksForExport in a finally.
  */
+function mergedPrepareOptions(
+  options: PersonMaskPrepareOptions,
+): Required<Omit<PersonMaskPrepareOptions, 'qualityMode'>> {
+  const { qualityMode, ...rest } = options;
+  return {
+    ...PERSON_MASK_DEFAULTS,
+    ...rest,
+    quality: rest.quality ?? resolvePersonMaskQuality(qualityMode),
+  };
+}
+
 export async function pinPersonMasksForExport(
   takes: readonly Pick<Take, 'id' | 'uri'>[],
   options: PersonMaskPrepareOptions = {},
 ): Promise<string[]> {
-  const merged = { ...PERSON_MASK_DEFAULTS, ...options };
+  const merged = mergedPrepareOptions(options);
   const failed: string[] = [];
   for (const take of takes) {
     const pinned = await pinPersonMaskCacheNative(take.id, take.uri, merged);
@@ -349,7 +391,7 @@ export async function unpinPersonMasksForExport(
   takes: readonly Pick<Take, 'id' | 'uri'>[],
   options: PersonMaskPrepareOptions = {},
 ): Promise<void> {
-  const merged = { ...PERSON_MASK_DEFAULTS, ...options };
+  const merged = mergedPrepareOptions(options);
   for (const take of takes) {
     await unpinPersonMaskCacheNative(take.id, take.uri, merged);
   }
@@ -427,7 +469,7 @@ export function usePersonMaskStates(takeIds: readonly string[]): PersonMaskState
         .filter(Boolean)
         .map((id) => {
           const s = getPersonMaskState(id);
-          return `${id}:${s.status}:${Math.round(s.progress * 100)}`;
+          return `${id}:${s.status}:${s.stage ?? ''}:${Math.round(s.progress * 100)}`;
         })
         .join('|'),
     [idsKey],

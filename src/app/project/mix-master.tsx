@@ -1,7 +1,7 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { router } from 'expo-router';
+import { router, useFocusEffect } from 'expo-router';
 import { useAudioPlayer } from 'expo-audio';
-import { memo, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -183,6 +183,8 @@ const StageSection = memo(function StageSection({
   // Intensity haptic detents (map §4): the slider already steps 5%,
   // so each step is a detent — snap at the 0/100 stops, tick between.
   const lastDetentRef = useRef<number | null>(null);
+  /** A detent tick/snap already fired during this slide. */
+  const detentFiredRef = useRef(false);
   const noteDetent = (v: number) => {
     const bucket = Math.round(v / 5);
     const last = lastDetentRef.current;
@@ -192,6 +194,7 @@ const StageSection = memo(function StageSection({
     }
     if (bucket === last) return;
     lastDetentRef.current = bucket;
+    detentFiredRef.current = true;
     if (v <= 0 || v >= 100) hapticSnap();
     else hapticTick();
   };
@@ -226,10 +229,15 @@ const StageSection = memo(function StageSection({
           }}
           onSlidingStart={() => {
             lastDetentRef.current = null;
+            detentFiredRef.current = false;
           }}
           onSlidingComplete={(v) => {
             lastDetentRef.current = null;
-            if (Math.round(v) !== intensity) hapticSelection();
+            // Commit tap only when no detent already spoke for this
+            // slide (a tap-jump) — otherwise the release selection
+            // double-fires on top of the last tick (wave D audit).
+            if (Math.round(v) !== intensity && !detentFiredRef.current) hapticSelection();
+            detentFiredRef.current = false;
             onIntensityCommit(Math.round(v));
           }}
           style={styles.slider}
@@ -385,7 +393,8 @@ export default function MixMasterScreen() {
   const playerUriRef = useRef<string | null>(trackUri);
   const playheadDuration = playerDuration > 0 ? playerDuration : duration;
 
-  // Never leave audio playing after the screen unmounts.
+  // Never leave audio playing after the screen unmounts — or
+  // after it loses focus under another pushed screen.
   useEffect(() => {
     return () => {
       try {
@@ -396,6 +405,21 @@ export default function MixMasterScreen() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  useFocusEffect(
+    useCallback(
+      () => () => {
+        try {
+          player.pause();
+        } catch {
+          /* player already released */
+        }
+      },
+      [player],
+    ),
+  );
+  /** Bumped by pause intent so an in-flight A/B swap cannot
+   * resurrect playback after the user paused during its seek. */
+  const playIntentRef = useRef(0);
 
   // The track changed under us: the hook swaps the source, so the
   // ref follows (the A/B mode derives back to 'original' above).
@@ -406,12 +430,13 @@ export default function MixMasterScreen() {
   /** Swap the player's source at the same playhead, keeping play state. */
   const swapPlayerSource = async (uri: string) => {
     const wasPlaying = player.currentStatus.playing;
+    const intent = playIntentRef.current;
     const pos = player.currentTime;
     try {
       player.replace(uri);
       playerUriRef.current = uri;
       await player.seekTo(Math.min(pos, Math.max(0, playheadDuration - 0.1)));
-      if (wasPlaying) player.play();
+      if (wasPlaying && playIntentRef.current === intent) player.play();
     } catch {
       /* seek/play failed — the new source is loaded, paused */
     }
@@ -425,6 +450,18 @@ export default function MixMasterScreen() {
     setAbState({ forUri: trackUri, mode });
     void swapPlayerSource(uri);
   };
+
+  // Turning Mix & Master OFF while A/B sits on the processed file:
+  // the player must return to the original — otherwise the screen
+  // says Off while the processed song keeps playing (wave D).
+  useEffect(() => {
+    if (mixMasterEnabled || !trackUri) return;
+    if (playerUriRef.current && playerUriRef.current !== trackUri) {
+      setAbState({ forUri: trackUri, mode: 'original' });
+      void swapPlayerSource(trackUri);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mixMasterEnabled, trackUri]);
 
   // A settings change re-renders the processed file: if A/B is
   // sitting on the processed side, follow the new render at the
@@ -440,7 +477,9 @@ export default function MixMasterScreen() {
   }, [processedUri]);
 
   const togglePlay = async () => {
+    hapticSelection();
     if (player.currentStatus.playing) {
+      playIntentRef.current += 1;
       player.pause();
       return;
     }
@@ -492,6 +531,20 @@ export default function MixMasterScreen() {
   // "processed" file IS the original, so there is nothing to save).
   const canExport =
     mixMasterEnabled && !!profile && !loading && !identicalAb && !!processedUri && !!trackUri;
+  // Why "Use in Project" is unavailable, said out loud under the
+  // button (populated QA P1: it rendered enabled-teal while off,
+  // with nothing analyzed). Null when the button is live.
+  const useInProjectHint = canExport
+    ? null
+    : !mixMasterEnabled
+      ? 'Turn Mix & Master on above — the processed song can go in your project once it is analyzed.'
+      : loading
+        ? 'Analyzing your song…'
+        : !profile
+          ? 'Nothing to use yet — this song could not be analyzed.'
+          : identicalAb
+            ? 'Nothing to change — the processed song is identical to the original.'
+            : 'Preparing the processed song…';
 
   const runExport = async (format: MixMasterExportFormat) => {
     if (!trackUri || !trackName || !canExport || exporting) return;
@@ -526,7 +579,7 @@ export default function MixMasterScreen() {
    * cache), and the store records the original for Restore.
    */
   const useInProject = () => {
-    if (!trackUri || !trackName || !canExport) return;
+    if (!trackUri || !trackName || !canExport || exporting) return;
     Alert.alert(
       'Use processed song in this project?',
       `Your track becomes the Mix & Master version of “${trackName}”. The region, takes, edit and lyrics carry over — it is the same song at the same length. Your original is kept, and you can switch back from this screen.`,
@@ -535,7 +588,12 @@ export default function MixMasterScreen() {
         {
           text: 'Use processed song',
           onPress: () => {
+            // In-flight guard: without it the button stayed live
+            // during the export and repeat taps stacked exports +
+            // applies (wave D audit).
+            setExporting('wav');
             void (async () => {
+              try {
               const result = await exportMixMasterSongFile(
                 trackUri,
                 trackName,
@@ -553,6 +611,9 @@ export default function MixMasterScreen() {
               setExportNote(
                 `Now performing to “${result.fileName}”. The original is kept — tap “Restore original song” to switch back.`,
               );
+              } finally {
+                setExporting(null);
+              }
             })();
           },
         },
@@ -810,6 +871,7 @@ export default function MixMasterScreen() {
                       disabled={!canExport || exporting !== null}
                       onPress={() => void runExport('wav')}
                       accessibilityRole="button"
+                      accessibilityState={{ disabled: !canExport || exporting !== null }}
                       accessibilityLabel="Export WAV">
                       {exporting === 'wav' ? (
                         <ActivityIndicator size="small" color={colors.label} />
@@ -822,6 +884,7 @@ export default function MixMasterScreen() {
                       disabled={!canExport || exporting !== null}
                       onPress={() => void runExport('aac')}
                       accessibilityRole="button"
+                      accessibilityState={{ disabled: !canExport || exporting !== null }}
                       accessibilityLabel="Export AAC">
                       {exporting === 'aac' ? (
                         <ActivityIndicator size="small" color={colors.label} />
@@ -865,10 +928,29 @@ export default function MixMasterScreen() {
                 </Pressable>
               </View>
             ) : !mixMasterEnabled ? (
-              <Text style={styles.cardHint}>
-                Replaces Auto EQ while on. Nothing is analyzed or changed until you turn it
-                on — the original file is never touched.
-              </Text>
+              <View style={styles.offBlock}>
+                <Text style={styles.cardHint}>
+                  Off — your song plays untouched, and nothing is analyzed until you turn
+                  Mix &amp; Master on. It replaces Auto EQ while on.
+                </Text>
+                <View style={styles.offRow}>
+                  <Text style={styles.cardTitle}>Corrective EQ</Text>
+                  <Text style={styles.cardHint}>
+                    Pulls down harsh and muddy moments, moment by moment — cuts only.
+                  </Text>
+                </View>
+                <View style={styles.offRow}>
+                  <Text style={styles.cardTitle}>Master EQ</Text>
+                  <Text style={styles.cardHint}>
+                    Balances the whole song toward a gentle target, ±3 dB.
+                  </Text>
+                </View>
+                <Text style={styles.footnote}>
+                  Turn it on above to analyze the song, compare Original vs Processed, and
+                  use the processed version in your project. The original file is never
+                  changed.
+                </Text>
+              </View>
             ) : loading && !profile ? (
               <View style={styles.messageBlock}>
                 <View style={styles.progressRow}>
@@ -898,13 +980,27 @@ export default function MixMasterScreen() {
               { paddingBottom: Math.max(insets.bottom, spacing.md) },
             ]}>
             {showProfile ? noteBlock : null}
+            {useInProjectHint ? (
+              <Text style={styles.useHint}>{useInProjectHint}</Text>
+            ) : null}
             <Pressable
-              style={[styles.useButton, (!canExport || exporting) && styles.buttonDisabled]}
+              style={[
+                styles.useButton,
+                (!canExport || exporting !== null) && styles.useButtonDisabled,
+              ]}
               disabled={!canExport || exporting !== null}
               onPress={useInProject}
               accessibilityRole="button"
-              accessibilityLabel="Use processed song in this project">
-              <Text style={styles.useButtonText}>Use in Project</Text>
+              accessibilityState={{ disabled: !canExport || exporting !== null }}
+              accessibilityLabel="Use processed song in this project"
+              accessibilityHint={useInProjectHint ?? undefined}>
+              <Text
+                style={[
+                  styles.useButtonText,
+                  (!canExport || exporting !== null) && styles.useButtonTextDisabled,
+                ]}>
+                Use in Project
+              </Text>
             </Pressable>
           </View>
         ) : null}
@@ -1109,6 +1205,25 @@ const styles = StyleSheet.create({
     backgroundColor: colors.accent,
   },
   useButtonText: { ...typeScale.headline, color: colors.onAccent },
+  // Disabled must not read as enabled teal at low opacity
+  // (populated QA P1): flat elevated fill, secondary label.
+  useButtonDisabled: { backgroundColor: colors.elevated },
+  useButtonTextDisabled: { color: colors.labelSecondary },
+  useHint: {
+    ...typeScale.footnote,
+    color: colors.labelSecondary,
+    lineHeight: 18,
+    textAlign: 'center',
+  },
+  // Off state: what the two stages do, so the panel explains
+  // itself instead of sitting blank (populated QA P1).
+  offBlock: { gap: spacing.lg },
+  offRow: {
+    gap: spacing.xs,
+    paddingTop: spacing.lg,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.separator,
+  },
   buttonDisabled: { opacity: 0.45 },
   restoreButton: {
     alignItems: 'center',

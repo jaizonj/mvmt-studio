@@ -86,6 +86,18 @@ let enabled = true;
 let recordingActive = false;
 let lastTickAt = 0;
 let lastSnapAt = 0;
+/** Last fire time per intent kind — the double-fire guard below. */
+const lastFiredAt = new Map<string, number>();
+/**
+ * Double-fire guard (wave D audit): component + screen both wiring
+ * the same tap (the recurring haptics-map defect) fires two
+ * identical haptics in the same event-loop turn, which feels like
+ * one stronger/double tap. Suppress a repeat of the SAME intent
+ * within 40ms — faster than any deliberate second tap on a control,
+ * slower than nested handlers for one tap. Different intents
+ * (selection then success, tick then snap) are never suppressed.
+ */
+const DOUBLE_FIRE_WINDOW_MS = 40;
 
 /** Sync the Settings toggle into the module flag (StudioContext). */
 export function setHapticsEnabled(value: boolean): void {
@@ -106,9 +118,18 @@ export function setRecordingActive(active: boolean): void {
   recordingActive = active;
 }
 
-function fire(call: () => Promise<void>, bypassRecordingGate = false): void {
-  if (!enabled || Platform.OS !== 'ios') return;
-  if (recordingActive && !bypassRecordingGate) return;
+function canFire(bypassRecordingGate = false): boolean {
+  if (!enabled || Platform.OS !== 'ios') return false;
+  if (recordingActive && !bypassRecordingGate) return false;
+  return true;
+}
+
+function fire(kind: string, call: () => Promise<void>, bypassRecordingGate = false): void {
+  if (!canFire(bypassRecordingGate)) return;
+  const now = Date.now();
+  const last = lastFiredAt.get(kind) ?? 0;
+  if (now - last < DOUBLE_FIRE_WINDOW_MS) return;
+  lastFiredAt.set(kind, now);
   try {
     const result = call();
     if (result && typeof result.catch === 'function') {
@@ -124,33 +145,39 @@ const impact = (style: Haptics.ImpactFeedbackStyle) => () => Haptics.impactAsync
 
 /** tap — a discrete choice changed (tab, chip, segment, toggle). */
 export function hapticSelection(): void {
-  fire(() => Haptics.selectionAsync());
+  fire('selection', () => Haptics.selectionAsync());
 }
 
 /** tick — a detent passed during a drag. Throttled to ≥60ms so
  * drags don't buzz continuously; callers fire on detent crossings
  * only, never per move event. */
 export function hapticTick(): void {
+  // Stamp the throttle only when the tick will actually fire —
+  // stamping while disabled/recording swallowed the first real
+  // tick after the gate lifted.
+  if (!canFire()) return;
   const now = Date.now();
   if (now - lastTickAt < TICK_THROTTLE_MS) return;
   lastTickAt = now;
-  fire(impact(Haptics.ImpactFeedbackStyle.Light));
+  fire('tick', impact(Haptics.ImpactFeedbackStyle.Light));
 }
 
 /** tick — a magnetic snap point engaged. Same Light intensity as
  * hapticTick (map §2), on its own throttle clock so the snap still
  * lands if a detent tick fired just before it. */
 export function hapticSnap(): void {
+  if (!canFire()) return;
   const now = Date.now();
   if (now - lastSnapAt < TICK_THROTTLE_MS) return;
   lastSnapAt = now;
-  fire(impact(Haptics.ImpactFeedbackStyle.Light));
+  fire('snap', impact(Haptics.ImpactFeedbackStyle.Light));
 }
 
 /** Direct impact by weight: light = tick, medium = thud,
  * heavy = reserved (see header). Defaults to light. */
 export function hapticImpact(style: 'light' | 'medium' | 'heavy' = 'light'): void {
   fire(
+    `impact-${style}`,
     impact(
       style === 'heavy'
         ? Haptics.ImpactFeedbackStyle.Heavy
@@ -163,33 +190,33 @@ export function hapticImpact(style: 'light' | 'medium' | 'heavy' = 'light'): voi
 
 /** success — an async job finished well (export done, saved). */
 export function hapticSuccess(): void {
-  fire(() => Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success));
+  fire('success', () => Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success));
 }
 
 /** warn — a blocked action (export with no cut, limit hit). */
 export function hapticWarning(): void {
-  fire(() => Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning));
+  fire('warning', () => Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning));
 }
 
 /** error — an async job failed / destructive confirm needed. */
 export function hapticError(): void {
-  fire(() => Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error));
+  fire('error', () => Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error));
 }
 
 /** thud — record pressed. Caller fires BEFORE capture begins;
  * not recording-gated (see header). */
 export function hapticRecordStart(): void {
-  fire(impact(Haptics.ImpactFeedbackStyle.Medium), true);
+  fire('record-start', impact(Haptics.ImpactFeedbackStyle.Medium), true);
 }
 
 /** thud — take finished. Caller fires AFTER capture ends, as
  * recording ends; not recording-gated (see header). */
 export function hapticRecordStop(): void {
-  fire(impact(Haptics.ImpactFeedbackStyle.Medium), true);
+  fire('record-stop', impact(Haptics.ImpactFeedbackStyle.Medium), true);
 }
 
 /** thud — shuffle/reshuffle landed (pair with announce()). A single
  * Medium commit feel, no sequenced buzz. */
 export function hapticShuffle(): void {
-  fire(impact(Haptics.ImpactFeedbackStyle.Medium));
+  fire('shuffle', impact(Haptics.ImpactFeedbackStyle.Medium));
 }

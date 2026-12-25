@@ -635,6 +635,10 @@ enum PersonMaskEngine {
         abs(maskDuration - manifestDuration) <= 1.0
       {
         stampUsed(directory: directory)
+        // Mask is on disk: no negative-cache entry (recorded
+        // under any takeId form while it was missing/preparing)
+        // may keep provider() returning nil for it.
+        clearProviderMisses()
         progress(1, "cached")
         return statusJSON(
           takeUri: takeUri, takeId: takeId, fps: fps, quality: quality,
@@ -664,6 +668,9 @@ enum PersonMaskEngine {
           if Task.isCancelled { return nil }
         }
         if readIndex(directory: directory) != nil {
+          // The job we waited on completed: same negative-cache
+          // clear as the other prepare success exits.
+          clearProviderMisses()
           progress(1, "cached")
           return statusJSON(
             takeUri: takeUri, takeId: takeId, fps: fps, quality: quality,
@@ -701,6 +708,11 @@ enum PersonMaskEngine {
       progress(box.progress, box.isCancelled ? "cancelled" : "failed")
       return nil
     }
+    // compute() already invalidated live providers for the
+    // take; clear the negative cache whole as well so a miss
+    // recorded under a different takeId form cannot delay the
+    // freshly baked mask reaching the compositor.
+    clearProviderMisses()
     progress(1, "done")
     return statusJSON(
       takeUri: takeUri, takeId: takeId, fps: fps, quality: quality,
@@ -892,13 +904,20 @@ enum PersonMaskEngine {
       }
       let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
       guard pts.isFinite else { continue }
+      // A corrupt/huge finite PTS must not mint unbounded due
+      // slots (duplicate blob writes + array growth -> disk fill /
+      // jetsam while holding the mask gate). Past the take's end
+      // (+ slack) the pass is done; due is capped below too.
+      if pts > durationSeconds + 1.0 { break }
       let nextTarget = Double(sampleCount) / recipe.fps
       if pts < nextTarget - 0.001 { continue }
       guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { continue }
       // Slots due at or before this frame (usually 1; >1 after a
       // decode gap — duplicates with zero flow, never a time shift).
       var due = 0
-      while Double(sampleCount + due) / recipe.fps <= pts + 0.001 { due += 1 }
+      let maxDue = max(1, targetSamples - sampleCount)
+      while due < maxDue,
+        Double(sampleCount + due) / recipe.fps <= pts + 0.001 { due += 1 }
       due = max(1, due)
       // Per-sample autoreleasepool (memory audit): Vision/CI
       // temporaries from one sample must not accumulate across a
@@ -2142,6 +2161,40 @@ enum PersonMaskEngine {
   private static let providersLock = NSLock()
   private static var providers: [String: PersonMaskProvider] = [:]
   private static var providerOrder: [String] = []
+  /// Short-TTL negative cache: a missing/preparing mask otherwise
+  /// paid file-attribute + directory + index.json parse work on
+  /// EVERY compositor frame (both transition sides). Cleared
+  /// whenever preparation completes (clearProviderMisses, called
+  /// on every prepare success exit) and by invalidateProviders.
+  ///
+  /// Pass-3 stale windows closed here:
+  /// - A miss is keyed takeId|takeUri|recipe, but preparation
+  ///   completes under whatever takeId/uri form JS passed it;
+  ///   a prefix clear by that takeId left misses recorded under
+  ///   a different (e.g. empty) takeId serving nil for up to the
+  ///   TTL after the mask was ready. Clearing is now whole-cache:
+  ///   at most ~65 entries, and the only cost is one disk
+  ///   recheck per still-missing take on its next frame.
+  /// - provider() checks the disk OUTSIDE the lock, so a miss
+  ///   decided before completion could be RECORDED after the
+  ///   completion clear, resurrecting the stale window.
+  ///   providerMissGeneration bumps on every clear; a miss is
+  ///   recorded only if the generation it was decided under is
+  ///   still current.
+  private static var providerMisses: [String: Date] = [:]
+  private static var providerMissGeneration = 0
+
+  /// Drop every negative-cache entry and invalidate any miss
+  /// currently being decided outside the lock. Called when
+  /// preparation completes (mask now on disk) — the next
+  /// provider() call rechecks the disk immediately instead of
+  /// waiting out the TTL.
+  private static func clearProviderMisses() {
+    providersLock.lock()
+    providerMisses.removeAll()
+    providerMissGeneration += 1
+    providersLock.unlock()
+  }
 
   private static func providerKey(takeUri: String, takeId: String, recipe: Recipe) -> String {
     "\(takeId)|\(takeUri)|\(recipe.keyPart)"
@@ -2158,6 +2211,11 @@ enum PersonMaskEngine {
     let keys = providers.keys.filter { $0.hasPrefix("\(takeId)|") }
     for key in keys { providers.removeValue(forKey: key) }
     providerOrder.removeAll { keys.contains($0) }
+    // Whole negative cache, not just this takeId's prefix: a
+    // miss recorded under another takeId form for the same take
+    // must not outlive the invalidation (see providerMisses).
+    providerMisses.removeAll()
+    providerMissGeneration += 1
     providersLock.unlock()
   }
 
@@ -2186,12 +2244,30 @@ enum PersonMaskEngine {
       }
       return cached
     }
+    if let missAt = providerMisses[key],
+      Date().timeIntervalSince(missAt) < 1.0
+    {
+      providersLock.unlock()
+      return nil
+    }
+    // Generation this disk check is decided under: if a prepare
+    // completes (and clears) while the check runs unlocked, the
+    // miss must not be recorded over the clear.
+    let missGeneration = providerMissGeneration
     providersLock.unlock()
     let url = PersonMaskEngineSupport.resolveURL(takeUri)
     guard let cacheKey = cacheKey(for: url, takeId: takeId, recipe: recipe),
       let directory = cacheDirectory(key: cacheKey, takeId: takeId, create: false),
       let created = PersonMaskProvider(directory: directory)
-    else { return nil }
+    else {
+      providersLock.lock()
+      if providerMissGeneration == missGeneration {
+        if providerMisses.count > 64 { providerMisses.removeAll() }
+        providerMisses[key] = Date()
+      }
+      providersLock.unlock()
+      return nil
+    }
     stampUsed(directory: directory)
     providersLock.lock()
     // Two render threads can miss + create concurrently; keep
@@ -2204,6 +2280,7 @@ enum PersonMaskEngine {
       return existing
     }
     providers[key] = created
+    providerMisses.removeValue(forKey: key)
     providerOrder.removeAll { $0 == key }
     providerOrder.append(key)
     while providerOrder.count > 8, let oldest = providerOrder.first {
@@ -2441,27 +2518,35 @@ private final class MaskVideoWriter {
         nil, width, height, kCVPixelFormatType_32BGRA, nil, &pixelBuffer)
     }
     guard let buffer = pixelBuffer else { return false }
-    CVPixelBufferLockBaseAddress(buffer, [])
-    if let base = CVPixelBufferGetBaseAddress(buffer) {
-      let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
-      guard bytesPerRow >= width * 4,
-        CVPixelBufferGetWidth(buffer) >= width,
-        CVPixelBufferGetHeight(buffer) >= height
-      else {
-        CVPixelBufferUnlockBaseAddress(buffer, [])
-        return false
-      }
-      let rows = base.assumingMemoryBound(to: UInt8.self)
-      for y in 0..<height {
-        let row = rows.advanced(by: y * bytesPerRow)
-        for x in 0..<width {
-          let value = bytes[y * width + x]
-          let pixel = row.advanced(by: x * 4)
-          pixel[0] = value
-          pixel[1] = value
-          pixel[2] = value
-          pixel[3] = 255
-        }
+    guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess
+    else { return false }
+    // Lock held from here: EVERY exit must unlock. A nil base
+    // address after a successful lock previously returned
+    // without unlocking —
+    // a leaked lock count on a pooled buffer, which then can
+    // never be recycled cleanly (pass-3).
+    guard let base = CVPixelBufferGetBaseAddress(buffer) else {
+      CVPixelBufferUnlockBaseAddress(buffer, [])
+      return false
+    }
+    let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+    guard bytesPerRow >= width * 4,
+      CVPixelBufferGetWidth(buffer) >= width,
+      CVPixelBufferGetHeight(buffer) >= height
+    else {
+      CVPixelBufferUnlockBaseAddress(buffer, [])
+      return false
+    }
+    let rows = base.assumingMemoryBound(to: UInt8.self)
+    for y in 0..<height {
+      let row = rows.advanced(by: y * bytesPerRow)
+      for x in 0..<width {
+        let value = bytes[y * width + x]
+        let pixel = row.advanced(by: x * 4)
+        pixel[0] = value
+        pixel[1] = value
+        pixel[2] = value
+        pixel[3] = 255
       }
     }
     CVPixelBufferUnlockBaseAddress(buffer, [])
@@ -2501,6 +2586,13 @@ private final class MaskVideoWriter {
       }
       if finishException != nil, once.claim() {
         continuation.resume()
+      }
+      // Bounded wait, same discipline as append: a wedged writer
+      // whose completion never fires must fail the bake (status
+      // reads non-completed below), not hang preparation forever
+      // holding the one-at-a-time gate.
+      DispatchQueue.global().asyncAfter(deadline: .now() + 30) {
+        if once.claim() { continuation.resume() }
       }
     }
     return writer.status == .completed
@@ -2575,10 +2667,18 @@ final class PersonMaskProvider {
       manifestDuration.flatMap {
         $0.isFinite && $0 > 0 && $0 <= 86_400 ? $0 : nil
       } ?? Double(frameCount) / bakedFps
-    self.bakedCoverage =
-      (dict["coverage"] as? [Any])?.compactMap { ($0 as? NSNumber)?.doubleValue } ?? []
+    // Cap/clamp index arrays: a corrupt/hand-edited index must
+    // not allocate unbounded arrays, and NaN coverage would make
+    // every no-person comparison false (mask trusted blindly).
+    self.bakedCoverage = Array(
+      ((dict["coverage"] as? [Any]) ?? []).prefix(frameCount).map {
+        let value = ($0 as? NSNumber)?.doubleValue ?? 1
+        return value.isFinite ? min(1, max(0, value)) : 1
+      })
     self.cutFrames = Set(
-      (dict["cutFrames"] as? [Any])?.compactMap { ($0 as? NSNumber)?.intValue } ?? [])
+      ((dict["cutFrames"] as? [Any]) ?? []).prefix(frameCount).compactMap {
+        ($0 as? NSNumber)?.intValue
+      }.filter { $0 >= 0 && $0 < frameCount })
     let phase = (dict["samplePhaseSeconds"] as? NSNumber)?.doubleValue ?? 0
     self.samplePhaseSeconds = phase.isFinite ? phase : 0
     let generator = AVAssetImageGenerator(asset: AVURLAsset(url: videoURL))

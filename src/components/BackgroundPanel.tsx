@@ -48,6 +48,7 @@ import {
   POSTER_BACKGROUNDS,
   pickBackgroundMedia,
   prepareBundledBackgroundAssets,
+  resolveTakeEffects,
   sanitizeTakeBackground,
   type BackgroundCatalogEntry,
 } from '../lib/backgrounds';
@@ -104,7 +105,7 @@ import {
 } from '../lib/posterStencil';
 import { useStudio } from '../store/StudioContext';
 import { colors, radius, spacing } from '../theme';
-import type { GradientDirection, TakeBackground } from '../types';
+import type { GradientDirection, TakeBackground, TakeMaskSettings } from '../types';
 import { IsolationDiagnostics } from './IsolationDiagnostics';
 import { PersonEffectPicker, SwatchRow } from './PersonEffectPicker';
 import { CALM_SPRING } from './ui/motion';
@@ -284,11 +285,39 @@ export function BackgroundPanel({
     setNote(null);
     studio.applyTakeBackground(applyToAll ? 'all' : [selectedTake.id], background);
   };
-  /** Slider/toggle edits patch each target take's OWN background. */
-  const patchEach = (patch: Partial<TakeBackground>) =>
-    studio.applyTakeBackground(applyToAll ? 'all' : [selectedTake!.id], (take) => {
-      const bg = sanitizeTakeBackground(take.background);
-      return bg ? { ...bg, ...patch } : bg ?? null;
+  /** Mask-stack edits (edge / light match / keying / composite)
+   *  patch each target take's OWN mask via applyTakeEffects — NOT
+   *  the legacy background function form, which returned null for
+   *  plate-less takes and silently dropped the edit from their
+   *  dormant stack under apply-to-all (the settings were missing
+   *  when a plate was later added). Plate-kind edits stay on
+   *  patchKind/patchPoster below. */
+  const patchMask = (patch: Partial<TakeMaskSettings>) =>
+    studio.applyTakeEffects(applyToAll ? 'all' : [selectedTake!.id], (take) => ({
+      mask: { ...resolveTakeEffects(take).mask, ...patch },
+    }));
+  /** Person-effect edits, same dormant-stack discipline. */
+  const patchEffect = (
+    personEffect: PersonRenderConfig | null,
+    personEffectLayers?: PersonEffectLayer[] | null,
+  ) =>
+    studio.applyTakeEffects(applyToAll ? 'all' : [selectedTake!.id], {
+      personEffect,
+      ...(personEffectLayers !== undefined ? { personEffectLayers } : {}),
+    });
+  /** Single-effect edit that must not destroy another take's
+   *  layer stack under apply-to-all: stacked takes get the edit
+   *  on their first layer, unstacked takes the plain effect. */
+  const patchEffectSingle = (render: PersonRenderConfig) =>
+    studio.applyTakeEffects(applyToAll ? 'all' : [selectedTake!.id], (take) => {
+      const layers = resolveTakeEffects(take).personEffectLayers;
+      return layers
+        ? {
+            personEffect: render,
+            personEffectLayers: layers.map((layer, i) =>
+              i === 0 ? { ...layer, render } : layer),
+          }
+        : { personEffect: render };
     });
   const patchPoster = (patch: Partial<NonNullable<TakeBackground['poster']>>) =>
     studio.applyTakeBackground(applyToAll ? 'all' : [selectedTake!.id], (take) => {
@@ -311,36 +340,32 @@ export function BackgroundPanel({
    *  detail (sliding back to a default drops the field; Reset
    *  clears the whole object back to absent = spec defaults). */
   const patchEdgeDetail = (key: EdgeDetailKey, value: number) =>
-    studio.applyTakeBackground(applyToAll ? 'all' : [selectedTake!.id], (take) => {
-      const bg = sanitizeTakeBackground(take.background);
-      if (!bg) return bg ?? null;
+    studio.applyTakeEffects(applyToAll ? 'all' : [selectedTake!.id], (take) => {
+      const mask = resolveTakeEffects(take).mask;
       return {
-        ...bg,
-        edgeDetail: withEdgeDetailValue(bg.edgeDetail, key, Math.round(value * 100) / 100),
+        mask: {
+          ...mask,
+          edgeDetail: withEdgeDetailValue(
+            mask.edgeDetail, key, Math.round(value * 100) / 100),
+        },
       };
     });
-  const resetEdgeDetail = () =>
-    studio.applyTakeBackground(applyToAll ? 'all' : [selectedTake!.id], (take) => {
-      const bg = sanitizeTakeBackground(take.background);
-      return bg ? { ...bg, edgeDetail: undefined } : bg ?? null;
-    });
+  const resetEdgeDetail = () => patchMask({ edgeDetail: undefined });
   const patchComposite = (key: CompositeMatchKey, value: number) =>
-    studio.applyTakeBackground(applyToAll ? 'all' : [selectedTake!.id], (take) => {
-      const bg = sanitizeTakeBackground(take.background);
-      if (!bg) return bg ?? null;
+    studio.applyTakeEffects(applyToAll ? 'all' : [selectedTake!.id], (take) => {
+      const mask = resolveTakeEffects(take).mask;
       return {
-        ...bg,
-        composite: withCompositeMatchValue(bg.composite, key, Math.round(value * 100) / 100),
+        mask: {
+          ...mask,
+          composite: withCompositeMatchValue(
+            mask.composite, key, Math.round(value * 100) / 100),
+        },
       };
     });
   // Reset = the subtle defaults, stamped explicitly (opted
   // in). Absent composite means OFF for pre-existing projects
   // (QA P1-5), so reset must never write undefined.
-  const resetComposite = () =>
-    studio.applyTakeBackground(applyToAll ? 'all' : [selectedTake!.id], (take) => {
-      const bg = sanitizeTakeBackground(take.background);
-      return bg ? { ...bg, composite: newBackgroundComposite() } : bg ?? null;
-    });
+  const resetComposite = () => patchMask({ composite: newBackgroundComposite() });
 
   const base = {
     edge: current?.edge ?? DEFAULT_EDGE,
@@ -371,16 +396,16 @@ export function BackgroundPanel({
   const layerIndex = Math.min(selectedLayer, Math.max(0, effectLayers.length - 1));
   const commitLayers = (next: PersonEffectLayer[] | undefined) => {
     if (!next || next.length === 0) {
-      patchEach({ render: undefined, renderLayers: undefined });
+      patchEffect(null, null);
       setSelectedLayer(0);
       return;
     }
     if (isLegacyEquivalentStack(next)) {
-      patchEach({ render: next[0].render, renderLayers: undefined });
+      patchEffect(next[0].render, null);
       setSelectedLayer(0);
       return;
     }
-    patchEach({ render: next[0].render, renderLayers: next });
+    patchEffect(next[0].render, next);
   };
   const addLayer = () => {
     if (effectLayers.length >= MAX_PERSON_EFFECT_LAYERS) return;
@@ -408,7 +433,7 @@ export function BackgroundPanel({
       // Natural on a layer removes that layer; on the legacy
       // single effect it clears the effect entirely.
       if (hasStack) commitLayers(withoutPersonEffectLayer(effectLayers, layerIndex));
-      else patchEach({ render: undefined, renderLayers: undefined });
+      else patchEffect(null, null);
       return;
     }
     const defaults = PERSON_RENDER_DEFAULTS[mode];
@@ -423,7 +448,7 @@ export function BackgroundPanel({
     if (hasStack) {
       commitLayers(withPatchedPersonEffectLayer(effectLayers, layerIndex, { render }));
     } else {
-      patchEach({ render });
+      patchEffectSingle(render);
     }
   };
   const patchRender = (patch: Partial<PersonRenderConfig>) => {
@@ -433,7 +458,7 @@ export function BackgroundPanel({
     if (current?.renderLayers) {
       commitLayers(withPatchedPersonEffectLayer(effectLayers, layerIndex, { render }));
     } else {
-      patchEach({ render });
+      patchEffectSingle(render);
     }
   };
   // Keying (AI / chroma / combined — src/lib/chromaKey.ts).
@@ -450,26 +475,29 @@ export function BackgroundPanel({
   const keyingMode: KeyingMode = current?.keying?.mode ?? 'ai';
   const keying = resolvedKeying(current?.keying);
   const patchKeying = (patch: Partial<KeyingConfig>) =>
-    studio.applyTakeBackground(applyToAll ? 'all' : [selectedTake!.id], (take) => {
-      const bg = sanitizeTakeBackground(take.background);
-      if (!bg?.keying) return bg ?? null;
-      return { ...bg, keying: sanitizeKeying({ ...bg.keying, ...patch }) };
+    studio.applyTakeEffects(applyToAll ? 'all' : [selectedTake!.id], (take) => {
+      const mask = resolveTakeEffects(take).mask;
+      // Only takes already keying get colour/tweak edits — an
+      // apply-to-all slider must not enable chroma on AI takes.
+      if (!mask.keying) return {};
+      return { mask: { ...mask, keying: sanitizeKeying({ ...mask.keying, ...patch }) } };
     });
   const setKeyingMode = (mode: KeyingMode) => {
     if (mode === 'ai') {
-      patchEach({ keying: undefined });
+      patchMask({ keying: undefined });
       return;
     }
-    studio.applyTakeBackground(applyToAll ? 'all' : [selectedTake!.id], (take) => {
-      const bg = sanitizeTakeBackground(take.background);
-      if (!bg) return bg ?? null;
+    studio.applyTakeEffects(applyToAll ? 'all' : [selectedTake!.id], (take) => {
+      const mask = resolveTakeEffects(take).mask;
       return {
-        ...bg,
-        keying: sanitizeKeying({
-          ...(lastKeyingRef.current ?? {}),
-          ...(bg.keying ?? {}),
-          mode,
-        }),
+        mask: {
+          ...mask,
+          keying: sanitizeKeying({
+            ...(lastKeyingRef.current ?? {}),
+            ...(mask.keying ?? {}),
+            mode,
+          }),
+        },
       };
     });
   };
@@ -1184,7 +1212,7 @@ export function BackgroundPanel({
             step={0.05}
             defaultValue={DEFAULT_EDGE}
             format={(v) => (v === 0 ? 'Auto' : v < 0 ? `Tight ${Math.abs(v).toFixed(1)}` : `Soft ${v.toFixed(1)}`)}
-            onCommit={(edge) => patchEach({ edge })}
+            onCommit={(edge) => patchMask({ edge })}
           />
           <Text style={styles.caption}>
             Plain background + light on you = cleanest cut.
@@ -1193,7 +1221,7 @@ export function BackgroundPanel({
             label="Light match"
             value={current.lightMatch}
             defaultValue={DEFAULT_LIGHT_MATCH}
-            onCommit={(lightMatch) => patchEach({ lightMatch })}
+            onCommit={(lightMatch) => patchMask({ lightMatch })}
           />
           <Text style={styles.caption}>
             Light match sets the edge light wrap only. Colour match to the background is in

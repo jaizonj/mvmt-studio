@@ -79,7 +79,12 @@
     "test:loop-speed": "tsc --ignoreConfig src/lib/loopSpeed.ts --outDir tests/.build-loop-speed --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/loop-speed.test.cjs",
     "test:export-tiers": "tsc --ignoreConfig src/lib/exportTiers.ts src/lib/exportSize.ts src/lib/stageCache.ts --outDir tests/.build-export-tiers --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/export-tiers.test.cjs",
     "test:background-beat-artwork": "tsc --ignoreConfig src/lib/backgrounds.ts --outDir tests/.build-background-beat-artwork --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/background-beat-artwork.test.cjs",
-    "test:editor-panel": "node --test tests/editorPanel.test.cjs"
+    "test:editor-panel": "node --test tests/editorPanel.test.cjs",
+    "test:core-flow": "node --test tests/core-flow.test.cjs",
+    "test:export-shell": "node --test tests/export-shell.test.cjs",
+    "test:take-effects": "tsc --ignoreConfig src/lib/backgrounds.ts --outDir tests/.build-take-effects --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/take-effects.test.cjs",
+    "test:pass2-populated": "node --test tests/pass2-populated.test.cjs",
+    "test:pass3-critic": "node --test tests/pass3-critic.test.cjs"
   },
   "private": true
 }

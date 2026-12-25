@@ -73,8 +73,8 @@ export function IsolationDiagnostics({
         {loaded ? diagnosticsSummary(diagnostics, cache) : 'Measuring…'}
       </Text>
       {loaded
-        ? diagnosticsLines(diagnostics, cache).map((line) => (
-            <Text key={line} style={styles.line}>
+        ? diagnosticsLines(diagnostics, cache).map((line, lineIndex) => (
+            <Text key={`${lineIndex}-${line}`} style={styles.line}>
               {line}
             </Text>
           ))

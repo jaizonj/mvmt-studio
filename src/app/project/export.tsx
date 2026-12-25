@@ -1,8 +1,8 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { File } from 'expo-file-system';
-import { router } from 'expo-router';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
+import { router, useFocusEffect } from 'expo-router';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ActivityIndicator, AppState, Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 import Animated, {
   Easing,
   useAnimatedProps,
@@ -271,6 +271,54 @@ function SuccessCheck() {
 
 let exportIdCounter = 0;
 
+/**
+ * Completion identity of a request (pass-3 critic P0): the key a
+ * finished render is filed under, and the key the live request must
+ * still match for Save/Share to show. It is the request JSON with
+ * only the fields that resolve/patch ASYNCHRONOUSLY around a render
+ * removed, because those change requestKey mid-render through no
+ * user edit and used to make the completion vanish:
+ *  - a catalog background's `uri`: absent (gradient fallback) when
+ *    the user taps Export on a first poster export, patched in by
+ *    the artwork gate, and rebuilt into the live request when the
+ *    bundled-URI version bumps. The plate's identity is its
+ *    catalogId (+ poster/animate/aspect fields, all kept); the
+ *    resolved file path is not. A user-media plate has no
+ *    catalogId, so its uri stays in the key and swapping it still
+ *    stales a completion.
+ *  - `watermarkImageUri`: resolves async on mount; the on/off
+ *    choice (`watermarkEnabled`) stays in the key.
+ *  - the Max hi-res mask recipe (maskFps/maskQuality/
+ *    maskShortEdge): stamped onto the render copy only; in the
+ *    approved request these are the constant standard recipe, and
+ *    the tier itself stays in the key (exportTier/supersample/
+ *    bitrate), so changing tier still stales a completion.
+ *  - `exportId`: per-render, never part of the approved cut.
+ * Everything else — clips, timing, canvas, quality, tier, audio —
+ * stays, so a real edit after rendering still hides the stale
+ * completion. Pure and JSON-shaped on purpose: the pass-3 tests
+ * extract and run this exact function.
+ */
+export function exportCompletionKey(request: CompositeRequest): string {
+  const { exportId, watermarkImageUri, clips, ...rest } = request;
+  void exportId;
+  void watermarkImageUri;
+  return JSON.stringify({
+    ...rest,
+    clips: clips.map((clip) => {
+      if (!clip.background) return clip;
+      const { uri, maskFps, maskQuality, maskShortEdge, ...background } = clip.background;
+      void maskFps;
+      void maskQuality;
+      void maskShortEdge;
+      return {
+        ...clip,
+        background: clip.background.catalogId ? background : { ...background, uri },
+      };
+    }),
+  });
+}
+
 
 interface ValidatedCut {
   sig: string;
@@ -404,8 +452,19 @@ export default function ExportScreen() {
   // fallback first (stored take durations), then upgraded with native
   // inspectAsset measures when the engine is present.
   const edlSig = useMemo(
-    () => (edl ? edl.segments.map((s) => `${s.takeId}:${s.sourceStartFrame}:${s.durationFrames}`).join('|') : ''),
-    [edl],
+    () =>
+      edl
+        ? edl.segments
+            .map((s) => {
+              // Take URI + stored duration ride the signature: a
+              // take file swapped under the same id must invalidate
+              // the native-measured cut, not reuse its measures.
+              const take = takes.find((t) => t.id === s.takeId);
+              return `${s.takeId}:${s.sourceStartFrame}:${s.durationFrames}:${take?.uri ?? ''}:${take?.durationSeconds ?? ''}`;
+            })
+            .join('|')
+        : '',
+    [edl, takes],
   );
   const fallbackCut = useMemo<ValidatedCut | null>(() => {
     if (!edl || edl.segments.length === 0) return null;
@@ -610,6 +669,15 @@ export default function ExportScreen() {
   ]);
 
   const requestKey = useMemo(() => (request ? JSON.stringify(request) : ''), [request]);
+  // Completion identity (see exportCompletionKey): unlike
+  // requestKey — the preview's rebuild trigger, which MUST change
+  // when artwork resolves — this must NOT change when the artwork
+  // gate / watermark / Max recipe resolve around a render, or the
+  // finished render's Save/Share vanishes (pass-3 P0).
+  const completionKey = useMemo(
+    () => (request ? exportCompletionKey(request) : ''),
+    [request],
+  );
   const totalSeconds = cut ? edlDurationSeconds(cut.edl) : 0;
   const cutCount = cut?.edl.segments.length ?? 0;
 
@@ -735,14 +803,55 @@ export default function ExportScreen() {
     [],
   );
 
+  // Audio stops leaving Export (wave D audit): pushing Mix &
+  // Master keeps this screen mounted under the stack, and the
+  // preview kept playing its song underneath the A/B player.
+  // Pause on blur and on backgrounding; never auto-resume — the
+  // transport tap is the user's.
+  useFocusEffect(
+    useCallback(
+      () => () => {
+        setPaused(true);
+      },
+      [],
+    ),
+  );
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (next) => {
+      if (next !== 'active') setPaused(true);
+    });
+    return () => sub.remove();
+  }, []);
+
   // A completion is only valid for the exact cut that produced it: if
   // the EDL (or quality) changed since the render, the completion is
   // stale and the screen returns to its pre-render state (§3.6).
-  const showCompletion = phase === 'done' && result !== null && renderedKey === requestKey;
+  // Compared on completionKey, not requestKey: artwork resolving
+  // during/after the render rebuilds the request (new requestKey)
+  // without changing the cut the file was made from.
+  const showCompletion = phase === 'done' && result !== null && renderedKey === completionKey;
   const saved = showCompletion && savedKey === renderedKey;
 
   const handleRender = async () => {
     if (!request || renderingRef.current) return;
+    // The completion is keyed to the request as the user approved
+    // it, frozen here at tap time. Keying to JSON(renderRequest)
+    // instead (wave D P0) broke completion whenever a gate patched
+    // the render request — Max's hi-res mask recipe, resolved
+    // artwork URIs — because that JSON can never equal the live
+    // key, so a finished render showed no Save/Share and offered
+    // Export again. Keying to the raw requestKey (pass-3 P0) broke
+    // it the other way: the artwork gate resolving a first poster
+    // export bumps the bundled-URI version, the live request
+    // rebuilds WITH the artwork uri, and the frozen approved key
+    // no longer matches it. completionKey excludes exactly those
+    // async-resolved/patched fields (exportCompletionKey), so the
+    // frozen key and the live key agree before, during and after
+    // the render — including Max — while a real edit still stales
+    // the completion. Controls are disabled while rendering, so
+    // the approved cut cannot drift mid-render except by leaving
+    // (which cancels).
+    const approvedKey = completionKey;
     hapticImpact('light');
     renderingRef.current = true;
     exportCancelledRef.current = false;
@@ -919,10 +1028,7 @@ export default function ExportScreen() {
       deleteExportFile(result?.uri);
       const rendered = await renderVideo({ ...renderRequest, exportId: exportIdRef.current });
       setResult(rendered);
-      // Keyed to the request actually rendered: if the artwork
-      // gate patched URIs in, the version bump rebuilds the memo
-      // request to match, so the completion stays valid.
-      setRenderedKey(JSON.stringify(renderRequest));
+      setRenderedKey(approvedKey);
       setPhase('done');
       hapticSuccess();
       announce('Your video is ready. Save to Photos or Share.');
@@ -962,24 +1068,35 @@ export default function ExportScreen() {
     void cancelExport(exportIdRef.current).catch(() => undefined);
   };
 
+  const deliveringRef = useRef(false);
   const handleSaveToPhotos = async () => {
-    if (!result || !showCompletion) return;
-    if (await saveToPhotoLibrary(result.uri)) {
-      setSavedKey(renderedKey);
-      setSaveNote(null);
-      hapticSuccess();
-      announce('Saved to Photos.');
-    } else {
-      hapticError();
-      setSaveNote("Photos permission wasn't granted — you can share the video instead.");
+    if (!result || !showCompletion || deliveringRef.current) return;
+    deliveringRef.current = true;
+    try {
+      if (await saveToPhotoLibrary(result.uri)) {
+        setSavedKey(renderedKey);
+        setSaveNote(null);
+        hapticSuccess();
+        announce('Saved to Photos.');
+      } else {
+        hapticError();
+        setSaveNote("Photos permission wasn't granted — you can share the video instead.");
+      }
+    } finally {
+      deliveringRef.current = false;
     }
   };
 
   const handleShare = async () => {
-    if (!result || !showCompletion) return;
+    if (!result || !showCompletion || deliveringRef.current) return;
+    deliveringRef.current = true;
     hapticSelection();
-    if (!(await shareFile(result.uri, 'video/mp4', { dialogTitle: `Share ${activeProject?.name ?? 'video'}` }))) {
-      setSaveNote("Sharing isn't available on this device.");
+    try {
+      if (!(await shareFile(result.uri, 'video/mp4', { dialogTitle: `Share ${activeProject?.name ?? 'video'}` }))) {
+        setSaveNote("Sharing isn't available on this device.");
+      }
+    } finally {
+      deliveringRef.current = false;
     }
   };
 
@@ -1137,7 +1254,7 @@ export default function ExportScreen() {
                   style={styles.stagePlayButton}
                   hitSlop={8}
                   disabled={phase === 'rendering'}
-                  onPress={() => setPaused((p) => !p)}
+                  onPress={() => { hapticSelection(); setPaused((p) => !p); }}
                   accessibilityRole="button"
                   accessibilityLabel={paused ? 'Play preview' : 'Pause preview'}>
                   <Ionicons name={paused ? 'play' : 'pause'} size={19} color={colors.base} />
@@ -1175,7 +1292,7 @@ export default function ExportScreen() {
               /* Completion — replaces the options area. The facts shown
                  are MEASURED from the written file, never requested. */
               <View style={styles.panel}>
-              <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.completionCard}>
+              <ScrollView style={styles.panelScroll} showsVerticalScrollIndicator={false} contentContainerStyle={styles.completionCard}>
                 <SuccessCheck />
                 <Text style={styles.completionTitle}>Your video is ready</Text>
                 <Text style={styles.completionFacts}>
@@ -1234,7 +1351,7 @@ export default function ExportScreen() {
               </View>
             ) : phase === 'error' ? (
               <View style={styles.panel}>
-              <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.failureCard}>
+              <ScrollView style={styles.panelScroll} showsVerticalScrollIndicator={false} contentContainerStyle={styles.failureCard}>
                 <Ionicons name="alert-circle" size={30} color={colors.danger} />
                 <Text style={styles.failureTitle}>That didn&apos;t work</Text>
                 <Text style={styles.failureBody}>{errorMessage}</Text>
@@ -1249,7 +1366,7 @@ export default function ExportScreen() {
               </View>
             ) : (
               <View style={styles.panel}>
-                <ScrollView showsVerticalScrollIndicator={false}>
+                <ScrollView style={styles.panelScroll} showsVerticalScrollIndicator={false}>
                 {phase === 'cancelled' ? (
                   <Text style={styles.cancelledNote}>Export cancelled — nothing was saved.</Text>
                 ) : null}
@@ -1302,7 +1419,7 @@ export default function ExportScreen() {
                   <View style={styles.optionBlock}>
                     <Pressable
                       style={styles.switchRow}
-                      onPress={() => router.push('/project/mix-master')}
+                      onPress={() => { hapticSelection(); router.push('/project/mix-master'); }}
                       accessibilityRole="button"
                       accessibilityLabel="Mix & Master">
                       <View style={styles.switchText}>
@@ -1599,8 +1716,14 @@ const styles = StyleSheet.create({
     paddingBottom: spacing.md,
     marginTop: spacing.md,
     flexShrink: 1,
+    minHeight: 0,
     maxHeight: '64%',
   },
+  // The panel is height-capped; its ScrollView must shrink into
+  // that cap and scroll internally. Without flexShrink the content
+  // overflows the cap over the pinned action band on short screens
+  // (populated-state audit, wave D).
+  panelScroll: { flexShrink: 1, minHeight: 0 },
   moreRow: {
     flexDirection: 'row',
     alignItems: 'center',

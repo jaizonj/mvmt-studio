@@ -1686,6 +1686,22 @@ export interface PreviewQualityDiagnostics {
   tierChanges: number;
   lastChangeReason: string;
   memoryWarnings: number;
+  /**
+   * Preview span-registry counters (pass-3): how often a
+   * stripped instruction copy was recovered from the registry
+   * (hits), missed it (misses — residual hard-cut risk), or
+   * matched more than one live preview's generation (shadowed
+   * — newest won). Generations/spans size the registry;
+   * evicted counts generations dropped by its bounds. Zero on
+   * builds predating the counters.
+   */
+  spanFallbackHits: number;
+  spanFallbackMisses: number;
+  spanFallbackShadowedHits: number;
+  spanRegistryInstalls: number;
+  spanRegistryGenerations: number;
+  spanRegistrySpans: number;
+  spanRegistryEvictedGenerations: number;
 }
 
 export async function getPreviewQualityDiagnosticsNative(): Promise<PreviewQualityDiagnostics | null> {
@@ -1723,6 +1739,26 @@ export async function getPreviewQualityDiagnosticsNative(): Promise<PreviewQuali
       lastChangeReason:
         typeof d.lastChangeReason === 'string' ? d.lastChangeReason : '',
       memoryWarnings: typeof d.memoryWarnings === 'number' ? d.memoryWarnings : 0,
+      spanFallbackHits:
+        typeof d.spanFallbackHits === 'number' ? d.spanFallbackHits : 0,
+      spanFallbackMisses:
+        typeof d.spanFallbackMisses === 'number' ? d.spanFallbackMisses : 0,
+      spanFallbackShadowedHits:
+        typeof d.spanFallbackShadowedHits === 'number'
+          ? d.spanFallbackShadowedHits
+          : 0,
+      spanRegistryInstalls:
+        typeof d.spanRegistryInstalls === 'number' ? d.spanRegistryInstalls : 0,
+      spanRegistryGenerations:
+        typeof d.spanRegistryGenerations === 'number'
+          ? d.spanRegistryGenerations
+          : 0,
+      spanRegistrySpans:
+        typeof d.spanRegistrySpans === 'number' ? d.spanRegistrySpans : 0,
+      spanRegistryEvictedGenerations:
+        typeof d.spanRegistryEvictedGenerations === 'number'
+          ? d.spanRegistryEvictedGenerations
+          : 0,
     };
   } catch {
     return null;
@@ -1731,7 +1767,11 @@ export async function getPreviewQualityDiagnosticsNative(): Promise<PreviewQuali
 
 export async function setPreviewPaused(previewId: string, paused: boolean): Promise<void> {
   if (!nativeModule) return;
-  return nativeModule.setPreviewPaused(previewId, paused);
+  try {
+    await nativeModule.setPreviewPaused(previewId, paused);
+  } catch {
+    // Stale previewId (rebuild raced the control): best-effort.
+  }
 }
 
 /**
@@ -1750,7 +1790,11 @@ export async function setPreviewCompare(
     typeof compare.splitX === 'number' && Number.isFinite(compare.splitX)
       ? Math.min(1, Math.max(0, compare.splitX))
       : 0.5;
-  return nativeModule.setPreviewCompare(previewId, compare.mode, splitX);
+  try {
+    await nativeModule.setPreviewCompare(previewId, compare.mode, splitX);
+  } catch {
+    // Stale previewId: best-effort, never reject.
+  }
 }
 
 /**
@@ -1773,21 +1817,35 @@ export async function setPreviewPosterMorph(
       : typeof morph.amount === 'number' && Number.isFinite(morph.amount)
         ? Math.min(1, Math.max(0, morph.amount))
         : -1;
-  return nativeModule.setPreviewPosterMorph(
-    previewId,
-    amount,
-    JSON.stringify(morph?.takeIds ?? []),
-  );
+  try {
+    await nativeModule.setPreviewPosterMorph(
+      previewId,
+      amount,
+      JSON.stringify(morph?.takeIds ?? []),
+    );
+  } catch {
+    // Stale previewId: best-effort, never reject.
+  }
 }
 
 export async function seekPreview(previewId: string, seconds: number): Promise<void> {
   if (!nativeModule) return;
-  return nativeModule.seekPreview(previewId, Math.max(0, seconds));
+  const target =
+    typeof seconds === 'number' && Number.isFinite(seconds) ? Math.max(0, seconds) : 0;
+  try {
+    await nativeModule.seekPreview(previewId, target);
+  } catch {
+    // Stale previewId: best-effort, never reject.
+  }
 }
 
 export async function releasePreview(previewId: string): Promise<void> {
   if (!nativeModule) return;
-  return nativeModule.releasePreview(previewId);
+  try {
+    await nativeModule.releasePreview(previewId);
+  } catch {
+    // Already released: best-effort, never reject.
+  }
 }
 
 function parsePersonMaskStatus(json: string | null | undefined): PersonMaskStatus | null {

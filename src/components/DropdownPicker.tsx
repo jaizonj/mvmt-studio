@@ -19,6 +19,9 @@ export interface DropdownOption<T extends string | number> {
   label: string;
   description?: string;
   disabled?: boolean;
+  /** Why the option is disabled — shown under the label so a
+   *  greyed-out row never reads as broken. */
+  disabledReason?: string;
 }
 
 interface DropdownPickerProps<T extends string | number> {
@@ -84,7 +87,9 @@ export function DropdownPicker<T extends string | number>({
                   <Text style={[styles.optionLabel, isSelected && styles.optionLabelSelected]}>
                     {option.label}
                   </Text>
-                  {option.description ? (
+                  {option.disabled && option.disabledReason ? (
+                    <Text style={styles.description}>{option.disabledReason}</Text>
+                  ) : option.description ? (
                     <Text style={styles.description} numberOfLines={1}>
                       {option.description}
                     </Text>

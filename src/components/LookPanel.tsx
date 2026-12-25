@@ -1,7 +1,7 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import Slider from '@react-native-community/slider';
 import { memo, useCallback, useRef, useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import Animated, {
   useAnimatedStyle,
   useReducedMotion,
@@ -132,8 +132,12 @@ export const LookPanel = memo(function LookPanel({ bare }: { bare?: boolean }) {
           </View>
           <Ionicons name={pickerOpen ? 'chevron-up' : 'chevron-down'} size={18} color={colors.labelSecondary} />
         </Pressable>
+        {/* Inline list, not a nested ScrollView: the tab panel
+            already scrolls, and a same-direction inner scroller
+            trapped the gesture so Adjust below was unreachable
+            without starting the drag outside the list. */}
         {pickerOpen ? (
-          <ScrollView style={styles.presetList} nestedScrollEnabled showsVerticalScrollIndicator={false}>
+          <View style={styles.presetList}>
             {LOOK_PRESETS.map((candidate) => {
               const selected = candidate.id === preset.id;
               return (
@@ -156,18 +160,23 @@ export const LookPanel = memo(function LookPanel({ bare }: { bare?: boolean }) {
                 </Pressable>
               );
             })}
-          </ScrollView>
+          </View>
         ) : null}
 
         {!isOriginal ? (
           <>
-            <Pressable
-              style={styles.adjustRow}
-              onPress={toggleAdjust}
-              accessibilityRole="button"
-              accessibilityLabel="Adjust the look"
-              accessibilityState={{ expanded: adjustOpen }}>
-              <Text style={styles.adjustLabel}>Adjust</Text>
+            {/* Sibling pressables, never nested: Reset inside the
+                Adjust toggle could also fire the toggle. */}
+            <View style={styles.adjustRow}>
+              <Pressable
+                style={styles.adjustToggle}
+                onPress={toggleAdjust}
+                accessibilityRole="button"
+                accessibilityLabel="Adjust the look"
+                accessibilityState={{ expanded: adjustOpen }}>
+                <Text style={styles.adjustLabel}>Adjust</Text>
+                <Ionicons name={adjustOpen ? 'chevron-up' : 'chevron-down'} size={18} color={colors.labelSecondary} />
+              </Pressable>
               {hasOverrides ? (
                 <Pressable
                   hitSlop={8}
@@ -180,8 +189,7 @@ export const LookPanel = memo(function LookPanel({ bare }: { bare?: boolean }) {
                   <Text style={styles.resetText}>Reset</Text>
                 </Pressable>
               ) : null}
-              <Ionicons name={adjustOpen ? 'chevron-up' : 'chevron-down'} size={18} color={colors.labelSecondary} />
-            </Pressable>
+            </View>
             {adjustOpen ? (
               <View style={styles.sliders}>
                 <LookSlider
@@ -396,7 +404,6 @@ const styles = StyleSheet.create({
   presetNameSelected: { color: colors.label },
   pickerBlurb: { ...typeScale.footnote, color: colors.labelSecondary },
   presetList: {
-    maxHeight: 264,
     backgroundColor: colors.card,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.separator,
@@ -413,6 +420,13 @@ const styles = StyleSheet.create({
   },
   presetRowSelected: { backgroundColor: colors.elevated },
   adjustRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    minHeight: 36,
+  },
+  adjustToggle: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,

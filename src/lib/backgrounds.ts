@@ -549,6 +549,18 @@ export function resolvedPosterAnimation(
   const { halftone: _storedHalftone, ...rest } = base;
   return {
     ...rest,
+    // Spread-carried fields sanitised like the resolved ones:
+    // a NaN drift/amount from a malformed stored config reached
+    // native, where max/min folds NaN to the range END (full
+    // drift), not the default.
+    drift: clamp01(base.drift, DEFAULT_POSTER_ANIMATION.drift),
+    elementDrift: clamp01(base.elementDrift, DEFAULT_POSTER_ANIMATION.elementDrift),
+    beatPulseAmount: clamp01(
+      base.beatPulseAmount,
+      DEFAULT_POSTER_ANIMATION.beatPulseAmount,
+    ),
+    grainLightSweep: base.grainLightSweep === true,
+    beatPulse: base.beatPulse === true,
     // Explicit true (not absent): absent animate is the LEGACY
     // moving poster natively; sending true selects the new
     // shader layer as the default for every poster kind.
@@ -674,9 +686,19 @@ export function startPosterAnimationMorph(
 ): void {
   stopMorphClock();
   const takeIds = options.takeIds ?? null;
-  const from = morphState?.amount ?? (toOn ? 0 : 1);
+  const held = morphState?.amount;
+  const from =
+    held !== undefined && Number.isFinite(held)
+      ? Math.min(1, Math.max(0, held))
+      : toOn
+        ? 0
+        : 1;
   const to = toOn ? 1 : 0;
-  const fullMs = Math.min(3000, Math.max(50, bloomSeconds * 1000));
+  // NaN bloomSeconds made durationMs NaN: the tick's
+  // elapsed >= durationMs never fired and the rAF loop (plus
+  // the deferred animate-off patch) hung forever.
+  const safeBloom = clampBloomSeconds(bloomSeconds) ?? POSTER_BLOOM_DEFAULT_SECONDS;
+  const fullMs = Math.min(3000, Math.max(50, safeBloom * 1000));
   const durationMs = fullMs * Math.abs(to - from);
   if (durationMs < 1) {
     setMorphState({ amount: to, takeIds });
@@ -745,8 +767,10 @@ export function withPosterAnimationMorph(
   request: CompositeRequest,
   morph: PosterMorphState | number | null,
 ): CompositeRequest {
-  const amount =
+  const rawAmount =
     morph === null ? null : typeof morph === 'number' ? morph : morph.amount;
+  const amount =
+    rawAmount !== null && Number.isFinite(rawAmount) ? rawAmount : null;
   const takeIds = morph === null || typeof morph === 'number' ? null : morph.takeIds;
   let changed = false;
   const clips = request.clips.map((clip) => {
@@ -1448,13 +1472,11 @@ export function lookParamsForTake(
  * preview == export; shuffle needs no handling because clips
  * carry takeId and the stamp follows the take.
  *
- * NATIVE CONTRACT (not yet in the bridge types): CompositeClipInput
- * needs `look?: ResolvedLookParams | null` + `lookIsOverride?:
- * boolean`, and the builder must grade a clip by its own look
- * when lookIsOverride is set (null = ungraded) instead of the
- * request grade. Until then the fields ride the payload and are
- * ignored natively — per-take looks store/apply correctly but
- * render as the project grade.
+ * NATIVE CONTRACT (shipped): CompositeClipInput carries
+ * `look?: ResolvedLookParams | null` + `lookIsOverride?: boolean`
+ * (modules/mvmt-compositor/src/index.ts), and the builder grades
+ * each span by its clip's own look when lookIsOverride is set
+ * (null = ungraded) instead of the request grade.
  */
 export function withPerTakeLooks(
   request: CompositeRequest,

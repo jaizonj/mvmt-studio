@@ -1,6 +1,6 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { memo } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { useStudio } from '../store/StudioContext';
 import { colors, spacing } from '../theme';
@@ -21,6 +21,11 @@ export const TrackSheet = memo(function TrackSheet({ visible, onClose, onPickTra
   const { track, songLibrary, applyLibrarySong, deleteSongLibraryEntry } = useStudio();
   return (
     <Sheet visible={visible} onClose={onClose} title="Choose Song">
+      {/* Scrollable: picker + confirm + a long song library overflow
+          the sheet's 82% max-height, and without this the confirm
+          button / library rows sat unreachable below the fold.
+          flexShrink bounds the ScrollView inside the sheet. */}
+      <ScrollView style={styles.scroll} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
       {visible && track ? (
         <>
           <View style={styles.trackRow}>
@@ -86,11 +91,13 @@ export const TrackSheet = memo(function TrackSheet({ visible, onClose, onPickTra
           </Text>
         </>
       ) : null}
+      </ScrollView>
     </Sheet>
   );
 });
 
 const styles = StyleSheet.create({
+  scroll: { flexShrink: 1 },
   trackRow: {
     flexDirection: 'row',
     alignItems: 'center',

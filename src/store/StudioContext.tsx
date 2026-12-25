@@ -158,6 +158,30 @@ function cleanupOrphanedMedia(
   }
 }
 
+/**
+ * May a player-measured duration be written to the active track?
+ * Only when it was measured from THAT track (pass-3 P1): the
+ * picker/record players learn durations asynchronously, and a
+ * status event from the previous song landing after a switch used
+ * to stamp the old song's length onto the new one — region,
+ * recording length and shuffle sectioning all read that number.
+ * Pure on purpose: the pass-3 tests extract and run this exact
+ * function.
+ */
+export function trackDurationApplies(
+  activeTrackUri: string | null | undefined,
+  measuredUri: string | null | undefined,
+  seconds: number,
+): boolean {
+  return (
+    typeof activeTrackUri === 'string' &&
+    activeTrackUri.length > 0 &&
+    measuredUri === activeTrackUri &&
+    Number.isFinite(seconds) &&
+    seconds > 0
+  );
+}
+
 export function createEmptyProject(name: string): Project {
   const now = Date.now();
   return {
@@ -246,7 +270,14 @@ interface StudioState {
   applyEdl: (edl: Edl, shuffleSequence?: string[]) => void;
 
   setTrack: (track: AudioTrack | null) => void;
-  setTrackDuration: (seconds: number) => void;
+  /**
+   * Record a player-measured duration for the track it was measured
+   * FROM. `uri` is required (pass-3 P1): a duration is learned
+   * asynchronously, and an untagged write landing after a track
+   * switch stamped the previous song's length onto the new song.
+   * Writes whose uri is not the active track's are dropped.
+   */
+  setTrackDuration: (seconds: number, uri: string) => void;
 
   /** The selected part of the track — single source of truth (see AudioRegion). */
   trackRegion: AudioRegion;
@@ -805,9 +836,11 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   );
 
   const setTrackDuration = useCallback(
-    (seconds: number) => {
+    (seconds: number, uri: string) => {
       const current = activeProjectRef.current;
-      if (!current?.track) return;
+      // URI-tag guard (pass-3 P1): drop a measurement that belongs
+      // to a song the user has already switched away from.
+      if (!current?.track || !trackDurationApplies(current.track.uri, uri, seconds)) return;
       if (current.track.durationSeconds && Math.abs(current.track.durationSeconds - seconds) <= 0.5) return;
       patchActiveProject({ track: { ...current.track, durationSeconds: seconds } });
     },

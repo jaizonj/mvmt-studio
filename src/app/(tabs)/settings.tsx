@@ -194,7 +194,13 @@ export default function SettingsScreen() {
             <Pressable
               style={({ pressed }) => [styles.stepButton, pressed && styles.stepButtonPressed]}
               hitSlop={6}
-              onPress={() => studio.setAudioOffsetMs(studio.audioOffsetMs - 10)}
+              onPress={() => {
+                // Clamped: an unbounded offset (held/repeat taps)
+                // silently wrecks take sync; ±1s covers any real
+                // output latency this corrects.
+                if (studio.audioOffsetMs > -1000) hapticSelection();
+                studio.setAudioOffsetMs(Math.max(-1000, studio.audioOffsetMs - 10));
+              }}
               accessibilityRole="button"
               accessibilityLabel="Decrease audio offset">
               <Text style={styles.stepButtonText}>−</Text>
@@ -203,7 +209,10 @@ export default function SettingsScreen() {
             <Pressable
               style={({ pressed }) => [styles.stepButton, pressed && styles.stepButtonPressed]}
               hitSlop={6}
-              onPress={() => studio.setAudioOffsetMs(studio.audioOffsetMs + 10)}
+              onPress={() => {
+                if (studio.audioOffsetMs < 1000) hapticSelection();
+                studio.setAudioOffsetMs(Math.min(1000, studio.audioOffsetMs + 10));
+              }}
               accessibilityRole="button"
               accessibilityLabel="Increase audio offset">
               <Text style={styles.stepButtonText}>+</Text>
