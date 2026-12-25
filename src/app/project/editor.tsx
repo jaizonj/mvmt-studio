@@ -9,7 +9,6 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
-  type ReactNode,
 } from 'react';
 import {
   ActivityIndicator,
@@ -22,12 +21,10 @@ import {
   View,
   type ScrollViewInstance,
   useWindowDimensions,
-  type LayoutChangeEvent,
 } from 'react-native';
 import Animated, {
   Easing,
   interpolateColor,
-  runOnJS,
   useAnimatedStyle,
   useReducedMotion,
   useSharedValue,
@@ -293,10 +290,11 @@ function transitionSummary(segment: EdlSegment, fps: number): string {
  * - a new cut lands with a subtle preview pulse (scale 1.015, spring
  *   back) instead of the old teal SweepOverlay gradient — the cuts
  *   themselves re-deal in the timeline (ShuffleSettle, musicMotion);
- * - the bottom-panel tab underline slides between tabs (TAB_SPRING)
- *   and the panel body height springs open/closed/between tabs
- *   (PanelAccordion, SHEET_SPRING) while the preview shrinks to
- *   84% to make room, springing back when the panel closes;
+ * - the bottom-panel tab underline slides between tabs (TAB_SPRING).
+ *   The panel body itself is NOT height-animated: it mounts at an
+ *   explicit fixed height above the tab row the instant a tab is
+ *   tapped (device bug 2026-12-24/25 — a measured-height accordion
+ *   deadlocked at height 0, so tabs underlined but never opened);
  * - a Look preset change crossfades the preview frame's opacity
  *   (dip to 0.45 and back) so the native grade rebuild reads as a
  *   morph, not a pop. A true dual-preview crossfade would need two
@@ -304,72 +302,6 @@ function transitionSummary(segment: EdlSegment, fps: number): string {
  *   for a grade swap; slider/intensity drags do not fade (they are
  *   continuous, the rebuild already tracks the finger).
  */
-
-/**
- * Height-springing accordion body: measures its content's natural
- * height and springs the clipped container to it, so opening,
- * closing and switching tabs all move as one panel instead of
- * teleporting the scroll content. Closing keeps the last content
- * mounted (frozen, non-interactive) until the spring lands, then
- * unmounts. Content that grows while open (a disclosure inside a
- * panel) re-springs to the new height. Reduce Motion: instant.
- */
-function PanelAccordion({ open, children }: { open: boolean; children: ReactNode }) {
-  const reducedMotion = useReducedMotion();
-  const height = useSharedValue(0);
-  const measured = useSharedValue(0);
-  // Sheet pattern: mount for the entrance during render; the last
-  // open content is kept (frozen) so the close spring has something
-  // to shrink, then unmounts when the spring lands.
-  const [rendered, setRendered] = useState(open);
-  const [prevOpen, setPrevOpen] = useState(open);
-  const [lastOpenNode, setLastOpenNode] = useState<ReactNode>(open ? children : null);
-  if (open !== prevOpen) {
-    setPrevOpen(open);
-    if (open) setRendered(true);
-  }
-  if (open && lastOpenNode !== children) setLastOpenNode(children);
-
-  // Defined before the effect below: react-hooks/immutability
-  // forbids mutating shared values captured by an effect from a
-  // handler created after it. Reanimated shared values are the
-  // sanctioned mutable channel here (same pattern as Sheet).
-  const onContentLayout = (e: LayoutChangeEvent) => {
-    const h = e.nativeEvent.layout.height;
-    if (Math.abs(h - measured.value) < 0.5) return;
-    measured.value = h;
-    if (open) {
-      height.value = reducedMotion ? h : withSpring(h, SHEET_SPRING);
-    }
-  };
-
-  useEffect(() => {
-    if (open) {
-      if (measured.value > 0) {
-        height.value = reducedMotion ? measured.value : withSpring(measured.value, SHEET_SPRING);
-      }
-    } else if (rendered) {
-      if (reducedMotion) {
-        height.value = withTiming(0, { duration: 1 }, (finished) => {
-          if (finished) runOnJS(setRendered)(false);
-        });
-      } else {
-        height.value = withSpring(0, SHEET_SPRING, (finished) => {
-          if (finished) runOnJS(setRendered)(false);
-        });
-      }
-    }
-  }, [open, rendered, reducedMotion, height, measured]);
-
-  const containerStyle = useAnimatedStyle(() => ({ height: height.value }));
-  const node = open ? children : rendered ? lastOpenNode : null;
-  if (!node) return null;
-  return (
-    <Animated.View style={[styles.accordionClip, containerStyle]} pointerEvents={open ? 'auto' : 'none'}>
-      <View onLayout={onContentLayout}>{node}</View>
-    </Animated.View>
-  );
-}
 
 /** One bottom-panel tab: gray label cross-fading to white on the
  *  shared tab spring; the underline itself is a single sliding bar
@@ -676,7 +608,7 @@ function EditorWorkspace() {
   const prevActiveTabRef = useRef(-1);
   const activeTabLayout = openSection ? tabLayouts[openSection] : undefined;
   const [lastTabLayout, setLastTabLayout] = useState<{ x: number; width: number } | null>(null);
-  // Render-phase adjustment (PanelAccordion pattern): remember the
+  // Render-phase adjustment: remember the
   // open tab's layout so the underline can fade out in place on
   // close instead of unmounting/shrinking.
   if (activeTabLayout && activeTabLayout !== lastTabLayout) setLastTabLayout(activeTabLayout);
@@ -2658,82 +2590,20 @@ function EditorWorkspace() {
           ) : null}
 
         </ScrollView>
-          {/* Bottom panel (dark redesign): horizontally scrollable
-              tab row at spec 17pt (QA P1-4 — six labels no longer
-              squeeze to 12.5pt), fade edges hinting the scroll,
-              white underline on the open tab. One open at a time,
-              all closed by default (openSection). Nothing below the
-              panel: watermark is in Look, rename in the header menu. */}
+          {/* Bottom panel (dark redesign): tab row pinned to the
+              bottom edge; tapping a tab mounts its panel body at an
+              explicit fixed height ABOVE the tab row, immediately —
+              no measured-height animation (2026-12-25 device bug:
+              the accordion measured 0 and never opened). The page
+              ScrollView above is flex:1, so it shrinks to make room
+              and the panel is always fully on-screen. One tab open
+              at a time, all closed by default (openSection). */}
           <View style={[styles.bottomPanel, { paddingBottom: Math.max(insets.bottom, spacing.md) }]}>
-            <View
-              style={styles.tabRowWrap}
-              onLayout={(e) => {
-                tabViewWidthRef.current = e.nativeEvent.layout.width;
-                setTabScroll((cur) => ({ ...cur, viewWidth: e.nativeEvent.layout.width }));
-              }}>
+            {openSection !== null ? (
               <ScrollView
-                ref={tabScrollRef}
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                scrollEventThrottle={16}
-                onScroll={(e) => {
-                  tabScrollXRef.current = e.nativeEvent.contentOffset.x;
-                  setTabScroll((cur) => ({ ...cur, x: e.nativeEvent.contentOffset.x }));
-                }}
-                onContentSizeChange={(w) =>
-                  setTabScroll((cur) => ({ ...cur, contentWidth: w }))
-                }
-                contentContainerStyle={styles.tabRow}>
-                {EDITOR_TABS.map((tab) => (
-                  <EditorTab
-                    key={tab.id}
-                    label={tab.label}
-                    active={openSection === tab.id}
-                    onPress={() => toggleSection(tab.id)}
-                    onLayout={(x, width) =>
-                      setTabLayouts((cur) =>
-                        cur[tab.id]?.x === x && cur[tab.id]?.width === width
-                          ? cur
-                          : { ...cur, [tab.id]: { x, width } },
-                      )
-                    }
-                  />
-                ))}
-                {activeTabLayout ?? lastTabLayout ? (
-                  <Animated.View
-                    pointerEvents="none"
-                    style={[
-                      styles.tabUnderline,
-                      { width: (activeTabLayout ?? lastTabLayout)!.width * 0.8 },
-                      tabUnderlineStyle,
-                    ]}
-                  />
-                ) : null}
-              </ScrollView>
-              {tabScroll.x > 4 ? (
-                <LinearGradient
-                  colors={[PANEL, 'rgba(28,28,30,0)']}
-                  start={{ x: 0, y: 0 }}
-                  end={{ x: 1, y: 0 }}
-                  style={styles.tabFadeLeft}
-                  pointerEvents="none"
-                />
-              ) : null}
-              {tabScroll.contentWidth > tabScroll.viewWidth &&
-              tabScroll.x < tabScroll.contentWidth - tabScroll.viewWidth - 4 ? (
-                <LinearGradient
-                  colors={['rgba(28,28,30,0)', PANEL]}
-                  start={{ x: 0, y: 0 }}
-                  end={{ x: 1, y: 0 }}
-                  style={styles.tabFadeRight}
-                  pointerEvents="none"
-                />
-              ) : null}
-            </View>
-
-            <PanelAccordion open={openSection !== null}>
-              <ScrollView
-                style={{ maxHeight: Math.round(winH * 0.44) }}
+                key={openSection}
+                style={[styles.tabPanelBody, { height: Math.round(winH * 0.42) }]}
+                contentContainerStyle={styles.tabPanelContent}
                 showsVerticalScrollIndicator={false}
                 nestedScrollEnabled>
             {openSection === 'shuffle' ? (
@@ -2929,7 +2799,74 @@ function EditorWorkspace() {
               </View>
             ) : null}
               </ScrollView>
-            </PanelAccordion>
+            ) : null}
+
+            <View
+              style={styles.tabRowWrap}
+              onLayout={(e) => {
+                tabViewWidthRef.current = e.nativeEvent.layout.width;
+                setTabScroll((cur) => ({ ...cur, viewWidth: e.nativeEvent.layout.width }));
+              }}>
+              <ScrollView
+                ref={tabScrollRef}
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                scrollEventThrottle={16}
+                onScroll={(e) => {
+                  tabScrollXRef.current = e.nativeEvent.contentOffset.x;
+                  setTabScroll((cur) => ({ ...cur, x: e.nativeEvent.contentOffset.x }));
+                }}
+                onContentSizeChange={(w) =>
+                  setTabScroll((cur) => ({ ...cur, contentWidth: w }))
+                }
+                contentContainerStyle={styles.tabRow}>
+                {EDITOR_TABS.map((tab) => (
+                  <EditorTab
+                    key={tab.id}
+                    label={tab.label}
+                    active={openSection === tab.id}
+                    onPress={() => toggleSection(tab.id)}
+                    onLayout={(x, width) =>
+                      setTabLayouts((cur) =>
+                        cur[tab.id]?.x === x && cur[tab.id]?.width === width
+                          ? cur
+                          : { ...cur, [tab.id]: { x, width } },
+                      )
+                    }
+                  />
+                ))}
+                {activeTabLayout ?? lastTabLayout ? (
+                  <Animated.View
+                    pointerEvents="none"
+                    style={[
+                      styles.tabUnderline,
+                      { width: (activeTabLayout ?? lastTabLayout)!.width * 0.8 },
+                      tabUnderlineStyle,
+                    ]}
+                  />
+                ) : null}
+              </ScrollView>
+              {tabScroll.x > 4 ? (
+                <LinearGradient
+                  colors={[PANEL, 'rgba(28,28,30,0)']}
+                  start={{ x: 0, y: 0 }}
+                  end={{ x: 1, y: 0 }}
+                  style={styles.tabFadeLeft}
+                  pointerEvents="none"
+                />
+              ) : null}
+              {tabScroll.contentWidth > tabScroll.viewWidth &&
+              tabScroll.x < tabScroll.contentWidth - tabScroll.viewWidth - 4 ? (
+                <LinearGradient
+                  colors={['rgba(28,28,30,0)', PANEL]}
+                  start={{ x: 0, y: 0 }}
+                  end={{ x: 1, y: 0 }}
+                  style={styles.tabFadeRight}
+                  pointerEvents="none"
+                />
+              ) : null}
+            </View>
+
 
           </View>
         </>
@@ -3142,9 +3079,13 @@ const styles = StyleSheet.create({
   // labels, white label + white underline when open, fade edges.
   tabRowWrap: {
     position: 'relative',
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: HAIRLINE,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: HAIRLINE,
   },
+  // Open tab body: explicit height set inline (42% of window) so it
+  // is visible the frame it mounts; content scrolls inside it.
+  tabPanelBody: { flexGrow: 0, flexShrink: 0 },
+  tabPanelContent: { paddingBottom: spacing.lg },
   tabRow: { flexDirection: 'row', paddingHorizontal: spacing.md },
   tab: { alignItems: 'center', paddingHorizontal: 14, paddingTop: spacing.md, paddingBottom: 12 },
   tabText: { fontSize: 17, fontWeight: '400', color: GRAY },
@@ -3161,7 +3102,6 @@ const styles = StyleSheet.create({
     borderRadius: 1,
     backgroundColor: WHITE,
   },
-  accordionClip: { overflow: 'hidden' },
   tabContent: { paddingHorizontal: spacing.xl, paddingTop: spacing.lg, gap: spacing.sm },
   lookScopeRow: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
   lookScopeButton: {
