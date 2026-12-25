@@ -234,13 +234,12 @@ function randomSeed(): number {
 }
 
 /**
- * Per-cut mask override (Mask toggle / pair / swap, 2026-12-25).
- *
- * EXPECTED LIB FIELD — `maskEnabled?: boolean` on EdlSegment
- * (src/lib/edl.ts), the ONLY new field this UI writes:
+ * Per-cut mask override (Mask toggle / pair / swap, 2026-12-25):
+ * `maskEnabled?: boolean` on EdlSegment (src/lib/edl.ts), the
+ * ONLY field this UI writes for it:
  *   absent  = inherit the take (masked iff the take has a
- *             background plate — today's behaviour, byte-
- *             identical stored EDL for untouched cuts);
+ *             background plate — byte-identical stored EDL for
+ *             untouched cuts);
  *   true    = this cut renders masked (person cut out over
  *             the take's plate/effect; if the take has no
  *             plate, lib falls back to a default poster plate
@@ -251,34 +250,17 @@ function randomSeed(): number {
  * into ordinary sub-segments (same take, contiguous source,
  * same speed) with maskEnabled set per part, so total length,
  * song sync and the preview=export EDL path are unchanged.
- * Lib must carry the field through layoutSegments /
- * validateEdl / persistence sanitize / edlToCompositeRequest
- * (suppress background when false; force it + include the
- * take in maskRequiredTakeIds when true). Until then the
- * editor carries it itself: partialOf passes it through
- * layout (rest-spread) and commitEdl / the edl memo re-attach
- * it by segment id after validation.
+ * Lib carries the field through layoutSegments / validateEdl /
+ * persistence sanitize / edlToCompositeRequest (suppress
+ * background when false; force it + include the take in
+ * maskRequiredTakeIds when true) — the editor just writes it
+ * and forwards it to backgroundRequestForTake like Export does.
  */
-type SegmentMaskOverride = { maskEnabled?: boolean };
-function maskEnabledOf(segment: EdlSegment): boolean | undefined {
-  return (segment as EdlSegment & SegmentMaskOverride).maskEnabled;
-}
 function withMaskEnabled(segment: EdlSegment, maskEnabled: boolean | undefined): EdlSegment {
-  const next = { ...segment } as EdlSegment & SegmentMaskOverride;
+  const next = { ...segment };
   if (maskEnabled === undefined) delete next.maskEnabled;
   else next.maskEnabled = maskEnabled;
   return next;
-}
-/** Re-attach maskEnabled by id after a lib pass that drops it. */
-function carryMaskOverrides(target: Edl, source: Edl): Edl {
-  const byId = new Map(source.segments.map((seg) => [seg.id, maskEnabledOf(seg)]));
-  if (![...byId.values()].some((v) => v !== undefined)) return target;
-  return {
-    ...target,
-    segments: target.segments.map((seg) =>
-      byId.get(seg.id) === undefined ? seg : withMaskEnabled(seg, byId.get(seg.id)),
-    ),
-  };
 }
 
 /** The layoutSegments input shape for one existing segment. Speed
@@ -307,7 +289,7 @@ function partialOf(s: EdlSegment): {
     ...(s.fixedSource ? { fixedSource: true } : {}),
     ...(s.transitionIn ? { transitionIn: s.transitionIn } : {}),
     ...(s.personTransform ? { personTransform: s.personTransform } : {}),
-    ...(maskEnabledOf(s) !== undefined ? { maskEnabled: maskEnabledOf(s) } : {}),
+    ...(s.maskEnabled !== undefined ? { maskEnabled: s.maskEnabled } : {}),
   };
 }
 
@@ -802,7 +784,7 @@ function EditorWorkspace() {
 
   /** The EDL as shown and edited: the stored edit, validated. */
   const edl = useMemo(
-    () => (storedEdl ? carryMaskOverrides(validate(storedEdl).edl, storedEdl) : null),
+    () => (storedEdl ? validate(storedEdl).edl : null),
     [storedEdl, validate],
   );
   const hasCut = !!edl && edl.segments.length > 0;
@@ -935,8 +917,7 @@ function EditorWorkspace() {
           : `${dropped} cuts were removed — their takes have no footage for those parts of the song.`,
       );
     }
-      const carried = carryMaskOverrides(validated.edl, anchored);
-      applyEdl(carried, carried.segments.map((s) => s.takeId));
+      applyEdl(validated.edl, validated.edl.segments.map((s) => s.takeId));
       // Callers that clear/set the notice themselves need to know
       // whether this commit already explained a drop — clearing
       // unconditionally erased that explanation (fast-modes audit).
@@ -1156,7 +1137,7 @@ function EditorWorkspace() {
     : undefined;
   const selectedMaskInherit = !!resolveTakeEffects(selectedTakeForMask).background;
   const selectedMasked = selected
-    ? (maskEnabledOf(selected) ?? selectedMaskInherit)
+    ? (selected.maskEnabled ?? selectedMaskInherit)
     : false;
   /** One-tap swap masked <-> original for this cut only. */
   const handleToggleCutMask = useCallback(() => {
@@ -1723,8 +1704,15 @@ function EditorWorkspace() {
       // the same per-clip payload.
       framing: studio.framing,
       takePersonTransform: (takeId) => takes.find((t) => t.id === takeId)?.personTransform,
-      takeBackground: (takeId) =>
-        backgroundRequestForTake(takes.find((t) => t.id === takeId), studio.framing, { takes }),
+      // The per-cut mask override forwards with the take id, so
+      // a forced cut wakes the dormant stack over the default
+      // poster and a suppressed cut renders the original room —
+      // Export forwards it identically through the same builder.
+      takeBackground: (takeId, maskEnabled) =>
+        backgroundRequestForTake(takes.find((t) => t.id === takeId), studio.framing, {
+          takes,
+          maskEnabled,
+        }),
       // Keyframe tracks: same option Export passes, one builder.
       keyframes: studio.keyframes,
     });

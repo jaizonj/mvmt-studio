@@ -390,6 +390,13 @@ function sanitizeEdl(raw: unknown): Edl | null {
     const personTransform = sanitizePersonTransform(seg.personTransform);
     if (personTransform) segment.personTransform = personTransform;
     else delete segment.personTransform;
+    // Per-cut mask override: only a literal boolean survives
+    // (true forces masked, false forces the original room);
+    // anything else drops to absent = inherit the take, so a
+    // junk value can never be re-saved or force a plate. A
+    // valid override round-trips untouched, and a segment
+    // without one hydrates byte-identically.
+    keepBool(segment, 'maskEnabled');
     segments.push(segment);
   }
   const edl: Obj = { ...raw, segments };

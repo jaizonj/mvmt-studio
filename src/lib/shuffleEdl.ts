@@ -37,6 +37,14 @@ import { generateShuffle, seededRandom } from './shuffle';
  * This module produces an UNVALIDATED edit — run it through
  * `validateAgainstAssets` (or validateEdl with native measures) before
  * handing it to a player or the exporter, per the EDL contract.
+ *
+ * A shuffle is a NEW cut: its segments carry no per-cut mask
+ * override (`maskEnabled` absent = inherit each take's plate).
+ * Overrides belong to the cut they were set on and do not
+ * survive a re-shuffle — segment identity does not either
+ * (ids here are positional). Rhythm re-cuts are the opposite:
+ * they split existing segments, so editModes.ts preserves the
+ * override wherever a piece keeps its segment's take.
  */
 
 /**

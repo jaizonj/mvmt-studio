@@ -35,6 +35,13 @@ import {
  *   chose. Transitions are a finishing touch: set them after the
  *   cut's shape is settled. (`partialOf` below copies only the
  *   listed fields, so a mode's rebuild drops `transitionIn`.)
+ * - The per-cut mask override (`maskEnabled`) is a property of
+ *   the cut, not the boundary, so it survives wherever the
+ *   segment's identity does: splits and loop copies of the same
+ *   take keep it, and a fast-cut piece keeps it only when the
+ *   round-robin leaves it on its original take — a piece handed
+ *   to a different take inherits that take's plate state, since
+ *   the override was chosen against the original take's.
  */
 
 export type RhythmModeId = 'fast-cuts' | 'fast-slow-fast' | 'repeat' | 'stutter';
@@ -124,6 +131,7 @@ type Partial = {
   speed?: number;
   fixedSource?: boolean;
   personTransform?: EdlSegment['personTransform'];
+  maskEnabled?: boolean;
 };
 
 function partialOf(s: EdlSegment): Partial {
@@ -137,6 +145,9 @@ function partialOf(s: EdlSegment): Partial {
     // Person placement is a property of the clip, not the
     // boundary — modes re-cut timing, they never unframe a cut.
     ...(s.personTransform ? { personTransform: s.personTransform } : {}),
+    // Per-cut mask override likewise (see the header): a split
+    // piece is still the same cut on the same take.
+    ...(typeof s.maskEnabled === 'boolean' ? { maskEnabled: s.maskEnabled } : {}),
   };
 }
 
@@ -302,6 +313,12 @@ function fastCutPartials(
         durationFrames: piece.durationFrames,
         ...(piece.speed !== undefined ? { speed: piece.speed } : {}),
         ...(piece.fixedSource && takeId === segment.takeId ? { fixedSource: true } : {}),
+        // Mask override only where the piece keeps its take (see
+        // the header) — a reassigned piece inherits its new
+        // take's plate state.
+        ...(piece.maskEnabled !== undefined && takeId === segment.takeId
+          ? { maskEnabled: piece.maskEnabled }
+          : {}),
       });
     }
   }
@@ -411,6 +428,12 @@ export function applyRepeat(edl: Edl, segmentId: string, regionFrames: number, o
   const totalPlays = options.repeatCount + 1;
   const partials: Partial[] = [];
   for (let i = 0; i < index; i += 1) partials.push(partialOf(edl.segments[i]));
+  // Loop copies and the remainder are the same cut on the same
+  // take, so the per-cut mask override rides every piece.
+  const maskOverride =
+    typeof segment.maskEnabled === 'boolean'
+      ? { maskEnabled: segment.maskEnabled }
+      : {};
   for (let play = 0; play < totalPlays; play += 1) {
     partials.push({
       id: play === 0 ? segment.id : `${segment.id}-r${play + 1}`,
@@ -418,6 +441,7 @@ export function applyRepeat(edl: Edl, segmentId: string, regionFrames: number, o
       sourceStartFrame: segment.sourceStartFrame,
       durationFrames: sliceFrames,
       ...(segment.speed !== undefined ? { speed: segment.speed } : {}),
+      ...maskOverride,
       fixedSource: true,
     });
   }
@@ -429,6 +453,7 @@ export function applyRepeat(edl: Edl, segmentId: string, regionFrames: number, o
       sourceStartFrame: segment.sourceStartFrame + sliceFrames,
       durationFrames: restFrames,
       ...(segment.speed !== undefined ? { speed: segment.speed } : {}),
+      ...maskOverride,
       fixedSource: true,
     });
   }

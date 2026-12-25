@@ -574,8 +574,14 @@ export default function ExportScreen() {
         // editor preview carries, so export matches preview.
         framing: studio.framing,
         takePersonTransform: (takeId) => takes.find((t) => t.id === takeId)?.personTransform,
-        takeBackground: (takeId) =>
-          backgroundRequestForTake(takes.find((t) => t.id === takeId), studio.framing, { takes }),
+        // Per-cut mask override forwarded identically to the
+        // editor preview (forced cut = default poster + dormant
+        // stack, suppressed cut = original room).
+        takeBackground: (takeId, maskEnabled) =>
+          backgroundRequestForTake(takes.find((t) => t.id === takeId), studio.framing, {
+            takes,
+            maskEnabled,
+          }),
         // Keyframe tracks: identical to the editor preview build.
         keyframes: studio.keyframes,
       });

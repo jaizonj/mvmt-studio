@@ -1528,3 +1528,191 @@ test('person: layout + validation carry the override, identity drops', () => {
   );
   assert.equal('personTransform' in identity.segments[0], false);
 });
+
+// ---- Per-cut mask override (EdlSegment.maskEnabled) ----
+
+const {
+  maskRequiredTakeIds,
+  defaultMaskEnabledBackground,
+  sanitizeMaskEnabled,
+  edlWithKeyframeSpeeds,
+} = require('./.build-edl/src/lib/edl.js');
+
+const plateOf = (kind = 'location') => ({
+  kind,
+  catalogId: 'studio',
+  edge: 0,
+  lightMatch: 0.5,
+  render: { mode: 'silhouette' },
+});
+
+function maskEdl(partials) {
+  return layoutSegments(partials, {
+    ...emptyEdl(FPS),
+    audio: { uri: 'file:///song.mp3', regionStartFrame: 0, volume: 1 },
+  });
+}
+
+test('maskEnabled: absent inherits, untouched EDL + request byte-identical', () => {
+  const edl = maskEdl([
+    { id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 60 },
+    { id: 'b', takeId: 'wild', sourceStartFrame: 60, durationFrames: 60 },
+  ]);
+  assert.equal('maskEnabled' in edl.segments[0], false);
+  assert.equal('maskEnabled' in edl.segments[1], false);
+  // Junk reads as inherit at every gate, never as a force.
+  assert.equal(sanitizeMaskEnabled('yes'), undefined);
+  assert.equal(sanitizeMaskEnabled(null), undefined);
+  assert.equal(sanitizeMaskEnabled(1), undefined);
+  const junk = maskEdl([
+    { id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 60, maskEnabled: 'yes' },
+  ]);
+  assert.equal('maskEnabled' in junk.segments[0], false);
+  // Inherit: the take's plate decides, exactly as before the field.
+  const seen = [];
+  const req = edlToCompositeRequest(edl, uriOf, {
+    takeBackground: (takeId, maskEnabled) => {
+      seen.push([takeId, maskEnabled]);
+      return takeId === 'wild' ? plateOf() : undefined;
+    },
+  });
+  assert.deepEqual(seen, [
+    ['calm', undefined],
+    ['wild', undefined],
+  ]);
+  assert.equal('background' in req.clips[0], false);
+  assert.equal(req.clips[1].background.kind, 'location');
+  assert.deepEqual(maskRequiredTakeIds(req.clips), ['wild']);
+  // Validation keeps an untouched edit deep-equal.
+  const validated = validateEdl(edl, [
+    { takeId: 'calm', durationFrames: 450 },
+    { takeId: 'wild', durationFrames: 450 },
+  ]);
+  assert.deepEqual(validated.edl, edl);
+});
+
+test('maskEnabled: false suppresses the take plate/effect for that cut only', () => {
+  const edl = maskEdl([
+    { id: 'a', takeId: 'wild', sourceStartFrame: 0, durationFrames: 60, maskEnabled: false },
+    { id: 'b', takeId: 'wild', sourceStartFrame: 60, durationFrames: 60 },
+  ]);
+  assert.equal(edl.segments[0].maskEnabled, false);
+  // Even a resolver that ignores the override cannot resurrect
+  // the plate: the builder suppresses it.
+  const req = edlToCompositeRequest(edl, uriOf, { takeBackground: () => plateOf() });
+  assert.equal('background' in req.clips[0], false);
+  assert.equal(req.clips[1].background.kind, 'location');
+  assert.equal(req.clips[1].background.render.mode, 'silhouette');
+  // The suppressed cut alone would not require the take's mask.
+  const only = edlToCompositeRequest(maskEdl([
+    { id: 'a', takeId: 'wild', sourceStartFrame: 0, durationFrames: 60, maskEnabled: false },
+  ]), uriOf, { takeBackground: () => plateOf() });
+  assert.deepEqual(maskRequiredTakeIds(only.clips), []);
+});
+
+test('maskEnabled: true forces the default poster plate when the take has none', () => {
+  const edl = maskEdl([
+    { id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 60, maskEnabled: true },
+    { id: 'b', takeId: 'calm', sourceStartFrame: 60, durationFrames: 60 },
+  ]);
+  // Unwired resolver (no plate for this take): the builder's
+  // fallback plate lands, and only on the forced cut.
+  const req = edlToCompositeRequest(edl, uriOf, { takeBackground: () => undefined });
+  assert.deepEqual(req.clips[0].background, defaultMaskEnabledBackground());
+  assert.equal(req.clips[0].background.kind, 'poster');
+  assert.equal(req.clips[0].background.catalogId, 'poster-hq-acid-green-rave-flyer');
+  assert.equal('background' in req.clips[1], false);
+  // Forced cut puts its take in the prepare/gate set.
+  assert.deepEqual(maskRequiredTakeIds(req.clips), ['calm']);
+  // No resolver at all: same force (preview=export builder contract).
+  const bare = edlToCompositeRequest(edl, uriOf);
+  assert.deepEqual(bare.clips[0].background, defaultMaskEnabledBackground());
+  // A wired resolver's plate (dormant stack included) wins over
+  // the fallback, and receives the override.
+  const wired = edlToCompositeRequest(edl, uriOf, {
+    takeBackground: (takeId, maskEnabled) =>
+      maskEnabled === true ? { ...plateOf('poster'), edge: 0.7 } : undefined,
+  });
+  assert.equal(wired.clips[0].background.edge, 0.7);
+  assert.equal('background' in wired.clips[1], false);
+});
+
+test('maskEnabled: pair segments keep total length, sync and opposite plates', () => {
+  // The editor pair: one 60f cut split original -> masked,
+  // contiguous source, same take.
+  const edl = maskEdl([
+    { id: 'a', takeId: 'wild', sourceStartFrame: 30, durationFrames: 30, maskEnabled: false },
+    { id: 'a-m1', takeId: 'wild', sourceStartFrame: 60, durationFrames: 30, maskEnabled: true },
+    { id: 'b', takeId: 'calm', sourceStartFrame: 90, durationFrames: 60 },
+  ]);
+  assert.equal(edl.totalFrames, 120);
+  assert.deepEqual(
+    edl.segments.map((s) => [s.timelineStartFrame, s.sourceStartFrame, s.maskEnabled]),
+    [
+      [0, 30, false],
+      [30, 60, true],
+      [60, 90, undefined],
+    ],
+  );
+  const req = edlToCompositeRequest(edl, uriOf, {
+    takeBackground: (takeId) => (takeId === 'wild' ? plateOf() : undefined),
+  });
+  assert.equal('background' in req.clips[0], false); // original half
+  assert.equal(req.clips[1].background.kind, 'location'); // masked half, take plate
+  assert.equal('background' in req.clips[2], false); // inherit, no plate
+  assert.deepEqual(maskRequiredTakeIds(req.clips), ['wild']);
+  // Layout + validation carry both halves (incl. through a clamp).
+  const validated = validateEdl(edl, [
+    { takeId: 'wild', durationFrames: 75 },
+    { takeId: 'calm', durationFrames: 450 },
+  ]);
+  assert.deepEqual(
+    validated.edl.segments.map((s) => s.maskEnabled),
+    [false, true, undefined],
+  );
+  assert.equal(validated.edl.segments[1].durationFrames, 15); // clamped, override kept
+});
+
+test('maskEnabled: rhythm re-cuts preserve where segment identity survives', () => {
+  const edl = maskEdl([
+    { id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 120, maskEnabled: false },
+    { id: 'b', takeId: 'wild', sourceStartFrame: 120, durationFrames: 120, maskEnabled: true },
+  ]);
+  // Repeat: loop copies + remainder are the same cut/take.
+  const repeated = applyRepeat(edl, 'a', 0, REPEAT_MODE);
+  assert.ok(repeated.segments.slice(0, 5).every((s) => s.maskEnabled === false));
+  assert.equal(repeated.segments.at(-1).maskEnabled, true);
+  // Fast cuts: pieces keep the override only on their own take;
+  // a piece handed to the other take inherits that take.
+  const fast = applyFastCuts(edl, ['calm', 'wild']);
+  assert.ok(fast.segments.length > 2);
+  for (const seg of fast.segments) {
+    if (seg.takeId === 'calm') assert.notEqual(seg.maskEnabled, true);
+    if (seg.takeId === 'wild') assert.notEqual(seg.maskEnabled, false);
+  }
+  assert.ok(fast.segments.some((s) => s.maskEnabled === false));
+  assert.ok(fast.segments.some((s) => s.maskEnabled === true));
+  // Fast-slow-fast: the slow middle keeps its segments' overrides.
+  const fsf = applyFastSlowFast(edl, ['calm', 'wild'], 240);
+  assert.ok(fsf.segments.some((s) => s.maskEnabled === false));
+  assert.ok(fsf.segments.some((s) => s.maskEnabled === true));
+  // Keyframe-speed bake re-layouts without dropping the override.
+  const baked = edlWithKeyframeSpeeds(edl, { speed: [{ frame: 0, value: 0.5 }] });
+  assert.deepEqual(
+    baked.segments.map((s) => s.maskEnabled),
+    [false, true],
+  );
+});
+
+test('maskEnabled: a fresh shuffle carries no override (new cut inherits)', () => {
+  const { edl } = build();
+  assert.ok(edl.segments.length > 0);
+  assert.ok(edl.segments.every((s) => !('maskEnabled' in s)));
+  const single = buildEdlFromSingleTake({
+    take: { id: 'calm', trackOffsetSeconds: 0, durationSeconds: REGION_SECONDS },
+    regionStartSeconds: 0,
+    regionLengthSeconds: REGION_SECONDS,
+    audioUri: 'file:///track.mp3',
+  });
+  assert.ok(single.segments.every((s) => !('maskEnabled' in s)));
+});

@@ -7,6 +7,7 @@ import {
   backgroundEntryHasVideo,
   backgroundModuleForAspect,
   clipPlateUri,
+  DEFAULT_MASK_POSTER,
   sanitizeBackgroundKindFields,
   type BackgroundKind,
 } from './backgroundKinds';
@@ -59,6 +60,7 @@ export {
 import type {
   AspectRatioId,
   LookParams,
+  MaskEnabledOverride,
   PersonEffectLayer,
   PersonRenderConfig,
   PosterAnimation,
@@ -1731,33 +1733,73 @@ export function useBundledBackgroundAssetsVersion(): number {
   );
 }
 
+/**
+ * The stored-config shape of the default poster plate a
+ * forced-mask cut falls back to (maskEnabled === true, take has
+ * no plate): the Mask panel's starting plate, carrying the
+ * take's dormant mask settings in the embedded fields like any
+ * plate the panel writes. The dormant person effect/layers are
+ * NOT copied in here — backgroundRequestForTake reads them from
+ * the resolved stack owners, exactly as it does over a real
+ * plate, so forcing a cut wakes the whole dormant stack.
+ */
+export function defaultMaskPosterBackground(mask: TakeMaskSettings): TakeBackground {
+  return {
+    kind: 'poster',
+    posterId: DEFAULT_MASK_POSTER.posterId,
+    edge: mask.edge,
+    lightMatch: mask.lightMatch,
+    ...(mask.edgeDetail ? { edgeDetail: { ...mask.edgeDetail } } : {}),
+    ...(mask.composite ? { composite: { ...mask.composite } } : {}),
+    poster: { ...DEFAULT_POSTER_ANIMATION },
+  };
+}
+
 /** Stored config → per-clip request payload (undefined = None).
  *  Project framing (person scale/offset, background fit) rides the
  *  same payload — omitted at defaults so untouched projects send
- *  exactly what they sent before framing existed. */
+ *  exactly what they sent before framing existed.
+ *
+ *  `options.maskEnabled` is the segment's per-cut mask override
+ *  (EdlSegment.maskEnabled, forwarded by edlToCompositeRequest —
+ *  the one preview=export builder): absent inherits the take
+ *  exactly as before; false suppresses the plate/effect for
+ *  this cut (original room); true forces masked — the take's
+ *  plate when it has one, else the default poster plate above
+ *  with the take's dormant mask/effect stack riding it. */
 export function backgroundRequestForTake(
   take: Take | undefined,
   framing?: ProjectFraming,
-  options: { takes?: readonly Take[] } = {},
+  options: { takes?: readonly Take[]; maskEnabled?: MaskEnabledOverride } = {},
 ): CompositeClipBackground | undefined {
+  if (options.maskEnabled === false) return undefined;
   // The stack owners win over the plate's embedded copies:
   // Take.mask / Take.personEffect are authoritative, the embedded
   // fields are their mirror (and the legacy fallback for takes
   // that predate the stack — resolveTakeEffects folds both, so
   // legacy payloads are byte-identical). No plate = no payload:
   // a person effect without a plate is dormant natively (the
-  // stage renders effects over a plate), never a fake plate.
+  // stage renders effects over a plate), never a fake plate —
+  // unless this cut forces masked, in which case the default
+  // poster plate is real (the Mask panel's starting plate) and
+  // the dormant stack wakes over it.
   const effects = resolveTakeEffects(take);
-  const bg = effects.background;
-  if (!bg) return undefined;
   const mask = effects.mask;
+  let bg = effects.background;
   // Timeline-clip plate: resolve the stored take reference to that
   // take's CURRENT uri (same user-video plate path natively). A
   // deleted source take drops the background (original footage)
   // rather than rendering a stale file; MaskPanel surfaces
-  // the missing source so the drop is never silent in the UI.
-  const clipUri = bg.kind === 'clip' ? clipPlateUri(bg.sourceTakeId, options.takes) : undefined;
-  if (bg.kind === 'clip' && !clipUri) return undefined;
+  // the missing source so the drop is never silent in the UI. A
+  // forced-mask cut instead falls back to the default poster —
+  // `true` must never silently render the original room.
+  const clipUri =
+    bg?.kind === 'clip' ? clipPlateUri(bg.sourceTakeId, options.takes) : undefined;
+  if (bg?.kind === 'clip' && !clipUri) bg = undefined;
+  if (!bg) {
+    if (options.maskEnabled !== true) return undefined;
+    bg = defaultMaskPosterBackground(mask);
+  }
   const entry =
     bg.kind === 'location'
       ? LOCATION_BACKGROUNDS.find((e) => e.id === bg.locationId)

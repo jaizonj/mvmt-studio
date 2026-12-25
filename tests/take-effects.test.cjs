@@ -22,6 +22,11 @@ const originalLoad = Module._load;
 Module._load = function (request, parent, isMain) {
   if (request === 'expo-asset') return { Asset: { fromModule: () => ({}) } };
   if (request === 'expo-image-picker') return {};
+  if (request === 'expo-file-system') {
+    // persistence.ts sanitiser tests only — no real fs access.
+    class StubPath {}
+    return { Directory: StubPath, File: StubPath, Paths: { document: '/tmp' } };
+  }
   if (request === './media' || request.endsWith('/media')) {
     return { persistBackgroundFile: async (uri) => uri };
   }
@@ -273,4 +278,115 @@ test('migration: legacy background/mask keying is ignored and dropped, mask stil
   assert.equal('keying' in edited.background, false);
   assert.equal('keying' in edited.mask, false);
   assert.equal(takeNeedsPersonMask(edited), true);
+});
+
+// ---- Per-cut mask override (EdlSegment.maskEnabled) ----
+
+const {
+  HQ_POSTER_BACKGROUNDS,
+  defaultMaskPosterBackground,
+} = require('./.build-take-effects/src/lib/backgrounds.js');
+const { DEFAULT_MASK_POSTER } = require('./.build-take-effects/src/lib/backgroundKinds.js');
+const { defaultMaskEnabledBackground } = require('./.build-take-effects/src/lib/edl.js');
+const { sanitizePersistedProjects } = require('./.build-take-effects/src/lib/persistence.js');
+
+test('maskEnabled: default poster identity matches the catalog starting plate', () => {
+  // backgroundKinds.ts carries the identity for the pure EDL
+  // builder; it must never drift from HQ_POSTER_BACKGROUNDS[0],
+  // the plate the Mask panel starts a take on.
+  const first = HQ_POSTER_BACKGROUNDS[0];
+  assert.equal(DEFAULT_MASK_POSTER.posterId, first.id);
+  assert.equal(DEFAULT_MASK_POSTER.label, first.label);
+  assert.equal(DEFAULT_MASK_POSTER.gradientTop, first.gradientTop);
+  assert.equal(DEFAULT_MASK_POSTER.gradientBottom, first.gradientBottom);
+  assert.equal(DEFAULT_MASK_POSTER.halftone, first.halftone);
+  const stored = defaultMaskPosterBackground({ edge: 0.7, lightMatch: 0.4 });
+  assert.equal(stored.kind, 'poster');
+  assert.equal(stored.posterId, first.id);
+  assert.equal(stored.edge, 0.7);
+});
+
+test('maskEnabled: true wakes the dormant stack over the default poster', () => {
+  const dormant = applyTakeEffectsToTake(
+    applyTakeEffectsToTake(take('a'), {
+      background: plate(),
+      mask: { edge: 0.7, lightMatch: 0.4 },
+      personEffect: silhouette,
+    }),
+    { background: null },
+  );
+  assert.equal(dormant.background, undefined);
+  // Inherit / false: no plate, exactly as before.
+  assert.equal(backgroundRequestForTake(dormant), undefined);
+  assert.equal(backgroundRequestForTake(dormant, undefined, { maskEnabled: false }), undefined);
+  // True: default poster plate + dormant mask settings + effect.
+  const forced = backgroundRequestForTake(dormant, undefined, { maskEnabled: true });
+  assert.equal(forced.kind, 'poster');
+  assert.equal(forced.catalogId, DEFAULT_MASK_POSTER.posterId);
+  assert.equal(forced.posterTitle, DEFAULT_MASK_POSTER.label);
+  assert.equal(forced.edge, 0.7);
+  assert.equal(forced.lightMatch, 0.4);
+  assert.ok(forced.render, 'dormant person effect rides the forced plate');
+  assert.ok(forced.maskFps > 0, 'mask recipe rides the forced plate');
+  assert.equal(forced.poster.animate, true);
+  // False suppresses even a real plate; true keeps the real plate.
+  const plated = applyTakeEffectsToTake(dormant, { background: plate() });
+  assert.equal(backgroundRequestForTake(plated, undefined, { maskEnabled: false }), undefined);
+  assert.equal(
+    backgroundRequestForTake(plated, undefined, { maskEnabled: true }).kind,
+    'location',
+  );
+  // A plate-less take with NO dormant stack forces exactly the
+  // builder fallback payload (minus artwork uri, unresolved in
+  // node) — wired and unwired paths cannot drift apart.
+  const bare = backgroundRequestForTake(take('bare'), undefined, { maskEnabled: true });
+  const { uri: _uri, ...bareRest } = bare;
+  assert.deepEqual(bareRest, defaultMaskEnabledBackground());
+});
+
+test('maskEnabled: persistence round-trip keeps overrides, drops junk, absent untouched', () => {
+  const project = {
+    id: 'p1',
+    name: 'Mask pair',
+    createdAt: 1,
+    updatedAt: 2,
+    track: null,
+    trackRegion: { startSeconds: 0, durationSeconds: null },
+    takes: [take('a')],
+    edl: {
+      version: 1,
+      fps: 30,
+      canvas: { width: 1080, height: 1920 },
+      totalFrames: 180,
+      audio: { uri: 'file:///song.mp3', regionStartFrame: 0, volume: 1 },
+      segments: [
+        { id: 's1', takeId: 'a', timelineStartFrame: 0, sourceStartFrame: 0, durationFrames: 60, maskEnabled: false },
+        { id: 's2', takeId: 'a', timelineStartFrame: 60, sourceStartFrame: 60, durationFrames: 60, maskEnabled: true },
+        { id: 's3', takeId: 'a', timelineStartFrame: 120, sourceStartFrame: 120, durationFrames: 60 },
+      ],
+    },
+    lastShuffleSequence: null,
+    shuffleFrequency: 'normal',
+  };
+  const envelope = { version: 1, projects: [project], activeProjectId: 'p1' };
+  // Save = JSON.stringify(state); load = sanitizePersistedProjects.
+  const loaded = sanitizePersistedProjects(JSON.parse(JSON.stringify(envelope)));
+  assert.deepEqual(
+    loaded.projects[0].edl.segments.map((s) => s.maskEnabled),
+    [false, true, undefined],
+  );
+  assert.equal('maskEnabled' in loaded.projects[0].edl.segments[2], false);
+  // Re-save of the loaded state is byte-identical for the EDL.
+  const reloaded = sanitizePersistedProjects(JSON.parse(JSON.stringify(loaded)));
+  assert.equal(
+    JSON.stringify(reloaded.projects[0].edl),
+    JSON.stringify(loaded.projects[0].edl),
+  );
+  // Junk override drops to inherit; the segment itself survives.
+  const junk = JSON.parse(JSON.stringify(envelope));
+  junk.projects[0].edl.segments[0].maskEnabled = 'yes';
+  junk.projects[0].edl.segments[1].maskEnabled = 1;
+  const cleaned = sanitizePersistedProjects(junk);
+  assert.equal(cleaned.projects[0].edl.segments.length, 3);
+  assert.ok(cleaned.projects[0].edl.segments.every((s) => !('maskEnabled' in s)));
 });

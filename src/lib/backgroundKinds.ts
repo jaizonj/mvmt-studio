@@ -41,6 +41,49 @@ export const DEFAULT_DIM_AMOUNT = 0.35;
  *  export falls back to unless the user picks another. */
 export const DEFAULT_TRANSPARENT_FALLBACK = '#000000';
 
+/**
+ * The default poster plate a forced-mask cut falls back to
+ * (`EdlSegment.maskEnabled === true` on a take with no plate —
+ * src/lib/edl.ts / backgrounds.ts). This is the same plate the
+ * Mask panel starts a take on when masking is switched on with
+ * no plate chosen (HQ_POSTER_BACKGROUNDS[0] in backgrounds.ts);
+ * the identity lives here, in the pure module, so the EDL
+ * request builder can stamp the fallback plate without importing
+ * the Expo-bound catalog. tests/take-effects.test.cjs pins this
+ * id/gradient/label to the catalog entry so the two never drift.
+ */
+export const DEFAULT_MASK_POSTER = {
+  posterId: 'poster-hq-acid-green-rave-flyer',
+  label: 'Acid Rave',
+  gradientTop: '#358708',
+  gradientBottom: '#0E3507',
+  /** Catalog halftone default for this entry (backgrounds.ts). */
+  halftone: 0.5,
+} as const;
+
+/**
+ * Resolved poster-animation payload for the default mask poster:
+ * exactly `resolvedPosterAnimation(undefined, undefined,
+ * { halftoneDefault: DEFAULT_MASK_POSTER.halftone })` from
+ * backgrounds.ts, spelled out here so the pure EDL builder's
+ * fallback plate matches the wired backgrounds.ts payload
+ * field-for-field (pinned by tests/take-effects.test.cjs).
+ */
+export const DEFAULT_MASK_POSTER_ANIMATION = {
+  drift: 0.3,
+  grainLightSweep: true,
+  beatPulse: false,
+  elementDrift: 0.25,
+  beatPulseAmount: 0.3,
+  animate: true,
+  speed: 1,
+  bloomSeconds: 0.8,
+  glow: 0.55,
+  depth: 0.6,
+  shimmer: 0.35,
+  halftone: DEFAULT_MASK_POSTER.halftone,
+} as const;
+
 export const SOLID_SWATCHES: readonly string[] = [
   '#000000',
   '#101012',

@@ -12,7 +12,14 @@ import {
   sanitizeKeyframeTracks,
   type KeyframeTracks,
 } from './keyframes';
-import type { AspectRatioId, PersonTransform, ProjectFraming } from '../types';
+import type {
+  AspectRatioId,
+  MaskEnabledOverride,
+  PersonTransform,
+  ProjectFraming,
+} from '../types';
+import { DEFAULT_MASK_POSTER, DEFAULT_MASK_POSTER_ANIMATION } from './backgroundKinds';
+import { PERSON_MASK_RECIPE } from './matteCache';
 import {
   getTransition,
   resolveTransition,
@@ -118,6 +125,34 @@ export interface EdlSegment {
    * reframes. Undefined = inherit; identity is never stored.
    */
   personTransform?: PersonTransform;
+  /**
+   * Per-cut mask override (Editor → Mask toggle / pair / swap;
+   * see MaskEnabledOverride in src/types.ts). Absent = inherit
+   * the take (masked iff the take has a background plate —
+   * untouched cuts store and render byte-identically); true =
+   * this cut renders masked (the take's plate/effect stack, or
+   * the default poster plate with the take's dormant stack when
+   * the take has no plate); false = this cut renders the
+   * original room even when the take is masked. A mask pair is
+   * just adjacent sub-segments carrying opposite values — no
+   * timing field, so total length and song sync never move.
+   * Carried by layoutSegments / validateEdl / persistence and
+   * honoured by edlToCompositeRequest, the one preview=export
+   * request builder.
+   */
+  maskEnabled?: boolean;
+}
+
+/**
+ * Sanitised per-cut mask override: only a literal boolean
+ * survives; anything else (absent, null, junk from an old or
+ * hand-edited file) reads as inherit. The single sanitisation
+ * point — layout, validation, persistence and the request
+ * builder all read the field through here, so a malformed
+ * stored value can never force or suppress a plate.
+ */
+export function sanitizeMaskEnabled(value: unknown): MaskEnabledOverride {
+  return typeof value === 'boolean' ? value : undefined;
 }
 
 /**
@@ -824,6 +859,7 @@ export function layoutSegments(
     fixedSource?: boolean;
     transitionIn?: EdlSegmentTransition;
     personTransform?: PersonTransform;
+    maskEnabled?: boolean;
   }[],
   base: Edl,
 ): Edl {
@@ -831,7 +867,12 @@ export function layoutSegments(
   const segments: EdlSegment[] = partials
     .filter((p) => p.durationFrames > 0)
     .map((p, index) => {
-      const { transitionIn: _raw, personTransform: _rawPerson, ...rest } = p;
+      const {
+        transitionIn: _raw,
+        personTransform: _rawPerson,
+        maskEnabled: _rawMask,
+        ...rest
+      } = p;
       // The first segment has no entry boundary — its transition
       // is meaningless and stripped, so a stored EDL never carries
       // boundary settings that can't apply.
@@ -840,10 +881,15 @@ export function layoutSegments(
       // sanitised here, identity dropped so a reset clip stores
       // (and requests) exactly what a never-framed clip does.
       const personTransform = resolvePersonTransform(_rawPerson, undefined, undefined);
+      // Per-cut mask override rides layout like person placement;
+      // only a literal boolean is stored, so an inherit cut (and
+      // a junk value) stores exactly what it always did.
+      const maskEnabled = sanitizeMaskEnabled(_rawMask);
       const segment: EdlSegment = {
         ...rest,
         ...(transitionIn ? { transitionIn } : {}),
         ...(personTransform ? { personTransform } : {}),
+        ...(maskEnabled !== undefined ? { maskEnabled } : {}),
         timelineStartFrame: cursor,
       };
       cursor += segmentTimelineDurationFrames(segment);
@@ -878,6 +924,7 @@ export function validateEdl(edl: Edl, assets: AssetMeasure[]): EdlValidation {
     fixedSource?: boolean;
     transitionIn?: EdlSegmentTransition;
     personTransform?: PersonTransform;
+    maskEnabled?: boolean;
   }[] = [];
 
   for (const segment of edl.segments) {
@@ -906,7 +953,10 @@ export function validateEdl(edl: Edl, assets: AssetMeasure[]): EdlValidation {
     // source ranges, it never re-anchors them. So does the entry
     // transition — it is a property of the boundary, not of the
     // source range, and it survives clamping (layoutSegments
-    // sanitises it on the way through).
+    // sanitises it on the way through). The per-cut mask
+    // override rides the same way: clamping a source range
+    // never changes whether the cut renders masked.
+    const maskEnabled = sanitizeMaskEnabled(segment.maskEnabled);
     kept.push({
       id: segment.id,
       takeId: segment.takeId,
@@ -916,6 +966,7 @@ export function validateEdl(edl: Edl, assets: AssetMeasure[]): EdlValidation {
       ...(segment.fixedSource ? { fixedSource: true } : {}),
       ...(segment.transitionIn ? { transitionIn: segment.transitionIn } : {}),
       ...(segment.personTransform ? { personTransform: segment.personTransform } : {}),
+      ...(maskEnabled !== undefined ? { maskEnabled } : {}),
     });
   }
 
@@ -1030,9 +1081,45 @@ export function edlWithKeyframeSpeeds(
       ...(segment.fixedSource ? { fixedSource: true } : {}),
       ...(segment.transitionIn ? { transitionIn: segment.transitionIn } : {}),
       ...(segment.personTransform ? { personTransform: segment.personTransform } : {}),
+      ...(sanitizeMaskEnabled(segment.maskEnabled) !== undefined
+        ? { maskEnabled: segment.maskEnabled }
+        : {}),
     };
   });
   return layoutSegments(partials, edl);
+}
+
+/**
+ * The default poster plate a forced-mask cut (`maskEnabled ===
+ * true`) renders over when its take has no plate of its own and
+ * the caller's resolver supplied none. Identity and animation
+ * defaults are the pure constants in backgroundKinds.ts (the
+ * Mask panel's starting plate); edge/lightMatch are the stack
+ * defaults and the mask recipe is emitted explicitly, exactly
+ * like backgrounds.ts stamps every masked clip. No `uri`: the
+ * catalog artwork resolves through the same bundled-asset path
+ * as any catalog plate (preview version-bump rebuild; the
+ * export gate resolves it or stops visibly) — the gradient +
+ * title are only the in-flight fallback, never the shipped
+ * plate. The wired preview/export resolver
+ * (backgroundRequestForTake with the override forwarded)
+ * produces this same plate PLUS the take's dormant mask/effect
+ * stack and the resolved artwork URI; this fallback exists so
+ * the builder's `true` contract holds for every caller.
+ */
+export function defaultMaskEnabledBackground(): CompositeClipBackground {
+  return {
+    kind: 'poster',
+    catalogId: DEFAULT_MASK_POSTER.posterId,
+    gradientTop: DEFAULT_MASK_POSTER.gradientTop,
+    gradientBottom: DEFAULT_MASK_POSTER.gradientBottom,
+    posterTitle: DEFAULT_MASK_POSTER.label,
+    edge: 0,
+    lightMatch: 0.5,
+    maskFps: PERSON_MASK_RECIPE.fps,
+    maskQuality: PERSON_MASK_RECIPE.quality,
+    poster: { ...DEFAULT_MASK_POSTER_ANIMATION },
+  };
 }
 
 export function edlToCompositeRequest(
@@ -1080,9 +1167,22 @@ export function edlToCompositeRequest(
      * Per-take person-masking background (Editor → Background),
      * resolved by src/lib/backgrounds.ts. Rides preview AND export
      * like the look; undefined per take = None, and callers that
-     * omit it send exactly the request they always did.
+     * omit it send exactly the request they always did. The
+     * segment's per-cut mask override rides along as the second
+     * argument: backgrounds.ts answers `true` on a plate-less
+     * take with the default poster plate carrying the take's
+     * dormant mask/effect stack, so preview and export force
+     * identically through this one builder. The builder enforces
+     * the override itself either way — `false` suppresses any
+     * plate the callback returns, and `true` falls back to
+     * `defaultMaskEnabledBackground()` when the callback yields
+     * none — so an unwired caller can never silently render the
+     * opposite of what the cut says.
      */
-    takeBackground?: (takeId: string) => CompositeClipBackground | undefined;
+    takeBackground?: (
+      takeId: string,
+      maskEnabled?: MaskEnabledOverride,
+    ) => CompositeClipBackground | undefined;
     /**
      * Project framing (Editor → Frame): aspect + project-level
      * person placement. The aspect normally rides the EDL itself
@@ -1163,7 +1263,25 @@ export function edlToCompositeRequest(
     // the request, so a legacy cut sends exactly what it always did.
     const boundary = index > 0 ? sanitizeTransitionIn(segment.transitionIn) : undefined;
     const boundaryMode = boundary ? transitionBackgroundMode(boundary) : 'with-clip';
-    const clipBackground = options.takeBackground?.(segment.takeId);
+    // Per-cut mask override (Mask toggle / pair / swap): absent
+    // inherits the take's plate exactly as before; false renders
+    // the original room — the background/effect plate is
+    // suppressed for THIS clip only, whatever the take carries;
+    // true renders masked — the take's plate when it has one,
+    // else the default poster plate (the wired resolver adds the
+    // take's dormant mask/effect stack; the builder fallback
+    // below guarantees a plate even unwired). Either way the
+    // clip's background presence is what maskRequiredTakeIds
+    // reads, so a forced cut's take is prepared/gated and a
+    // suppressed cut's is not (a masked transition window still
+    // requires both sides' masks — that is the boundary's need,
+    // not the plate's).
+    const maskEnabled = sanitizeMaskEnabled(segment.maskEnabled);
+    const clipBackground =
+      maskEnabled === false
+        ? undefined
+        : (options.takeBackground?.(segment.takeId, maskEnabled) ??
+          (maskEnabled === true ? defaultMaskEnabledBackground() : undefined));
     const jumpCut =
       boundary?.locationJumpCutOnBeat && !window
         ? {
@@ -1335,7 +1453,12 @@ const MASKED_TRANSITION_KINDS: ReadonlySet<string> = new Set([
  * native stage exactly (MvmtCompositorModule coreKinds +
  * Transitions.swift renderTransition/stageClip):
  *  - a clip with a background reads its own person-isolation
- *    mask (body + windows) — always, no exceptions;
+ *    mask (body + windows) — always, no exceptions. The per-cut
+ *    mask override is already folded into that presence by
+ *    edlToCompositeRequest: a `maskEnabled: true` cut carries a
+ *    plate (the take's, or the default poster) so its take is
+ *    required here, and a `maskEnabled: false` cut carries none
+ *    so its take is required only by a masked boundary below;
  *  - a boundary window (half > 0) whose background mode is masked
  *    (continuity / person-only / background-only / background-cut)
  *    or whose kind is occlusion/location-jump reads BOTH sides'

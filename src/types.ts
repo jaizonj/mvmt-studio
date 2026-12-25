@@ -107,6 +107,21 @@ export interface PosterAnimation {
  */
 export type GradientDirection = 'vertical' | 'horizontal' | 'diagonal' | 'diagonal-up';
 
+/**
+ * Per-cut mask override (`EdlSegment.maskEnabled`, src/lib/edl.ts):
+ * absent/undefined = inherit the take (masked iff the take has a
+ * background plate — the historical behaviour, byte-identical
+ * stored EDL and composite request for untouched cuts); true =
+ * this cut renders masked (the take's plate/effect stack, or the
+ * default poster plate with the take's dormant stack when the
+ * take has no plate); false = this cut renders the original
+ * room, even when the take is masked. The editor's mask toggle /
+ * pair / swap write only this field; layout, validation,
+ * persistence and the shared preview=export request builder
+ * (edlToCompositeRequest) carry and honour it.
+ */
+export type MaskEnabledOverride = boolean | undefined;
+
 export interface TakeBackground {
   kind:
     | 'location'
