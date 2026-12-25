@@ -422,14 +422,12 @@ struct CompositeClipBackgroundRecord: Record {
   @Field
   var keyframes: KeyframesRecord? = nil
 
-  /// Matte engine override (ChromaKey.swift): absent = AI
-  /// person segmentation; 'chroma' = colour key only (no AI
-  /// mask read in the stage); 'combined' = chroma matte
-  /// intersect/union the AI matte before MaskEdgeRefiner.
-  /// Per-clip subject setting, not background identity
-  /// (continuity sharing ignores it, like render).
-  @Field
-  var keying: KeyingRecord? = nil
+  // No matte-engine override field: the matte is always
+  // person segmentation. Payloads from old builds/projects
+  // may still carry a legacy matte-engine entry on this
+  // record; bridge conversion iterates declared fields only,
+  // so undeclared keys are ignored on decode and the clip
+  // renders with the person matte.
 
   /// Seamless-loop period (seconds) for bundled animated
   /// backgrounds (kind 'poster' + mp4 `uri`, catalog animated-*).
@@ -1124,9 +1122,6 @@ final class MvmtTransitionRenderer {
   /// ambient shadow + plate colour match. Per side, same
   /// P0-4 discipline as the refiners.
   private let proCompositors = [ProCompositor(), ProCompositor()]
-  /// Chroma-key matte/cleanup/combine (ChromaKey.swift).
-  /// Per side, same P0-4 discipline as the refiners.
-  private let chromaEngines = [ChromaKeyEngine(), ChromaKeyEngine()]
   /// Animated still-poster shader stage (PosterAnimation.swift).
   /// Per side like the refiners above, plus a third instance for
   /// the continuity-shared plate (slotSide "plate"), which is
@@ -1248,7 +1243,7 @@ final class MvmtTransitionRenderer {
     var composited: CIImage
     var mask: CIImage?
     /// Unmasked footage as filmed (canvas transform only — no
-    /// light match, placement, counter-parallax or key cleanup):
+    /// light match, placement or counter-parallax):
     /// the "before" of the Scene-tab compare. Always the raw frame.
     var original: CIImage
     /// B/W matte for the compare Matte chip (white = person),
@@ -1281,7 +1276,6 @@ final class MvmtTransitionRenderer {
     let edgeRefiner = edgeRefiners[sideIndex]
     let proCompositor = proCompositors[sideIndex]
     let posterStencil = posterStencils[sideIndex]
-    let chromaEngine = chromaEngines[sideIndex]
     guard let buffer = request.sourceFrame(byTrackID: clip.trackID) else {
       return nil
     }
@@ -1330,14 +1324,10 @@ final class MvmtTransitionRenderer {
         mask: nil, original: frame)
     }
 
-    // Keying engine (ChromaKey.swift): chroma-only clips never
-    // read the AI mask — their matte is derived from the placed
-    // frame below, and it also serves split/occlusion. Combined
-    // and AI clips read it as before. A background-less clip
-    // has no keying, so masked transitions still get AI there.
-    let keying = ChromaKeyResolved.resolve(clip.background?.keying)
-    let wantsMask = (needsMask || clip.background != nil || splitForeground)
-      && keying?.mode != .chroma
+    // The matte is always person segmentation: read it
+    // whenever a background, a split, or the transition
+    // needs it.
+    let wantsMask = needsMask || clip.background != nil || splitForeground
     var mask: CIImage?
     /// True when `mask` is the precomputed HQ matte (not the
     /// fast live interim): gates MaskEdgeParams.fineDetail.
@@ -1388,11 +1378,10 @@ final class MvmtTransitionRenderer {
         matte: compareMatte(mask, compare: compare, extent: extent, slot: slot))
     }
 
-    // Background set but no usable AI mask (Vision failed / no
-    // person) and no chroma fallback: show the raw frame rather
-    // than cutting a hole in the subject. Chroma-only needs no
-    // AI mask; combined falls back to the chroma matte alone.
-    if mask == nil && keying == nil {
+    // Background set but no usable person mask (Vision failed /
+    // no person): show the raw frame rather than cutting a
+    // hole in the subject.
+    if mask == nil {
       return StagedClip(
         foreground: frame, background: frame, composited: frame, mask: nil,
         original: frame)
@@ -1466,14 +1455,12 @@ final class MvmtTransitionRenderer {
     // either way, but cropping first would re-amputate the
     // recovered head/feet.
     var subject = placementRecovers ? fullFrame : frame
-    var placedFrame = placementRecovers ? fullFrame : frame
     var placedMask = mask
     if personScale != 1 || personDX != 0 || personDY != 0 {
       let transform = Self.aboutCenter(
         extent: extent, scale: personScale,
         translation: CGPoint(x: personDX, y: personDY))
       subject = subject.transformed(by: transform)
-      placedFrame = placedFrame.transformed(by: transform).cropped(to: extent)
       placedMask = placedMask?.transformed(by: transform).cropped(to: extent)
     }
     // Keyframed scale can evaluate to exactly 1 on a frame whose
@@ -1481,7 +1468,6 @@ final class MvmtTransitionRenderer {
     // extent-sized matte (a larger extent reads as a small mask
     // to upscale and would squash). No-op on the cropped path.
     placedMask = placedMask?.cropped(to: extent)
-    placedFrame = placedFrame.cropped(to: extent)
     // Moving-poster counter-parallax: the plate drifts one way
     // (backgroundImage), the masked person drifts 35% as far the
     // other way with a touch of scale so the subject's frame
@@ -1505,7 +1491,6 @@ final class MvmtTransitionRenderer {
           scale: anim.legacy ? 1.02 : CGFloat(1 + 0.02 * anim.amount),
           translation: CGPoint(x: -drift.width * 0.35, y: -drift.height * 0.35))
         subject = subject.transformed(by: counter)
-        placedFrame = placedFrame.transformed(by: counter).cropped(to: extent)
         placedMask = placedMask?.transformed(by: counter).cropped(to: extent)
       }
     }
@@ -1520,40 +1505,9 @@ final class MvmtTransitionRenderer {
     } else {
       subject = subject.cropped(to: extent)
     }
-    // Chroma keying: matte from the PLACED frame (placement +
-    // counter-parallax already applied, so matte and subject
-    // align by construction; light match deliberately not
-    // applied — the key reads the filmed screen colour).
-    // Combined intersects/unions with the placed AI matte;
-    // kernel failure keeps the AI matte (combined) or leaves
-    // placedMask nil (chroma-only → raw frame below). Spill /
-    // shadow cleanup then runs on both subject flavours before
-    // the refiner / person-effect stage.
-    if let keying,
-      let chromaMatte = chromaEngine.matte(
-        foreground: placedFrame, params: keying, extent: extent)
-    {
-      switch keying.mode {
-      case .chroma:
-        placedMask = chromaMatte
-      case .combined:
-        if let aiMatte = placedMask {
-          placedMask = chromaEngine.combined(
-            aiMatte: aiMatte, chromaMatte: chromaMatte,
-            union: keying.union, extent: extent) ?? aiMatte
-        } else {
-          placedMask = chromaMatte
-        }
-      }
-      subject = chromaEngine.cleaned(
-        foreground: subject.cropped(to: extent), params: keying,
-        extent: extent) ?? subject
-      placedFrame = chromaEngine.cleaned(
-        foreground: placedFrame, params: keying, extent: extent)
-        ?? placedFrame
-    }
-    // No matte from either engine (chroma kernel failure with
-    // no AI mask): raw frame, never a hole / black.
+    // Placement / counter-parallax could not produce a matte
+    // (mask lost to a degenerate transform): raw frame, never
+    // a hole / black.
     guard let finalMask = placedMask else {
       return StagedClip(
         foreground: frame, background: frame, composited: frame, mask: nil,
@@ -1569,19 +1523,19 @@ final class MvmtTransitionRenderer {
     let groundedPlate = proCompositor.shadowedPlate(
       plate, mask: finalMask, stats: plateStats,
       config: compositeConfig, extent: extent)
-    // Hair/fine-detail refinement only for a cached HQ AI
-    // matte (auto/accurate recipe): the fast live interim and
-    // chroma/combined mattes keep the legacy radii their
-    // fringe physics were tuned for. Deterministic from the
-    // request + cache presence — export always has the cache
-    // (prepare gate), ready preview matches it exactly.
-    let fineDetail = maskFromCache && keying == nil
+    // Hair/fine-detail refinement only for a cached HQ person
+    // matte (auto/accurate recipe): the fast live interim
+    // keeps the legacy radii its fringe physics were tuned
+    // for. Deterministic from the request + cache presence —
+    // export always has the cache (prepare gate), ready
+    // preview matches it exactly.
+    let fineDetail = maskFromCache
       && (background.maskQuality == "auto" || background.maskQuality == "accurate")
     // Poster/stencil person modes through the refined core/soft
     // matte over the same plate — poster backgrounds included.
-    // Foreground is `subject` (colour-matched +
-    // chroma-cleaned, exactly what the normal composite below
-    // uses), NOT the raw placed frame: filmed-subject modes
+    // Foreground is `subject` (colour-matched, exactly what
+    // the normal composite below uses), NOT the raw frame:
+    // filmed-subject modes
     // (neon/splatter/sticker/echo/rgb-split) must respond to the
     // Light match slider like Natural does, and luminance modes
     // read the matched luminance (silhouette's constant fill is

@@ -1,7 +1,7 @@
 /**
  * Before/after compare for the Scene tab (Editor → Scene): hold the
  * preview to see the unmasked original, or latch Original / Matte /
- * Split from the chip row at the top of BackgroundPanel.
+ * Split from the chip row at the top of MaskPanel.
  *
  * Preview-only by construction, three locks deep:
  *  1. State is local editor state — never persisted, never in the

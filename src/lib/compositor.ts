@@ -52,7 +52,6 @@ export {
   type CaptureResult,
   type CaptureStartArgs,
   type CompositeClipBackground,
-  type CompositeKeying,
   type CompositeClipInput,
   type CompositeKeyframe,
   type CompositeKeyframes,

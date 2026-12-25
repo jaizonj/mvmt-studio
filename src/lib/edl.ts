@@ -1334,9 +1334,8 @@ const MASKED_TRANSITION_KINDS: ReadonlySet<string> = new Set([
  * the prepare/export-gate set (masking critic P1-1). Mirrors the
  * native stage exactly (MvmtCompositorModule coreKinds +
  * Transitions.swift renderTransition/stageClip):
- *  - a clip with a background reads its own mask (body + windows),
- *    EXCEPT chroma-only keying, whose matte is colour-derived
- *    (src/lib/chromaKey.ts) and serves split/occlusion too;
+ *  - a clip with a background reads its own person-isolation
+ *    mask (body + windows) — always, no exceptions;
  *  - a boundary window (half > 0) whose background mode is masked
  *    (continuity / person-only / background-only / background-cut)
  *    or whose kind is occlusion/location-jump reads BOTH sides'
@@ -1358,14 +1357,12 @@ export function maskRequiredTakeIds(
   const add = (takeId: string | undefined) => {
     if (takeId && !required.includes(takeId)) required.push(takeId);
   };
-  // Chroma-only keying (background.keying.mode 'chroma') reads
-  // no AI mask — the native stage derives its matte from the
-  // frame and uses it for split/occlusion too — so it neither
-  // prepares nor export-gates on the person-mask cache.
-  const needsAiMask = (clip: (typeof clips)[number]) =>
-    clip.background?.keying?.mode !== 'chroma';
+  // Person isolation is the only matte path: every background
+  // clip and both sides of a masked window prepare/gate on the
+  // person mask. (A legacy removed field on an old clip's
+  // background is ignored — it never suppresses the mask.)
   clips.forEach((clip, index) => {
-    if (clip.background && needsAiMask(clip)) add(clip.takeId);
+    if (clip.background) add(clip.takeId);
     if (index === 0) return;
     const hasWindow = (clip.transitionInHalfSeconds ?? 0) > 0 && !!clip.transitionInStyleKind;
     if (!hasWindow) return;
@@ -1373,8 +1370,8 @@ export function maskRequiredTakeIds(
       !!clip.transitionBackgroundMode && clip.transitionBackgroundMode !== 'with-clip';
     const maskedKind = MASKED_TRANSITION_KINDS.has(clip.transitionInStyleKind as string);
     if (maskedMode || maskedKind) {
-      if (needsAiMask(clips[index - 1])) add(clips[index - 1].takeId);
-      if (needsAiMask(clip)) add(clip.takeId);
+      add(clips[index - 1].takeId);
+      add(clip.takeId);
     }
   });
   return required;

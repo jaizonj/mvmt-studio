@@ -1,5 +1,5 @@
 /**
- * Node tests for AI-isolation QA P1 helpers
+ * Node tests for Person-isolation QA P1 helpers
  * (src/lib/isolationDiagnostics.ts): measured-only diagnostics
  * formatting, missing user-plate selection, thermal-pause
  * watchdog. Run with: npm run test:isolation-qa

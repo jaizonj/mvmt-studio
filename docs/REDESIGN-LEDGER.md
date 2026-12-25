@@ -2846,3 +2846,10 @@ Adversarial critic ~6/10: export completion artwork-path P0, duration race, reco
 Pass 3: all critic P0/P1 fixed (exportCompletionKey, URI-tagged duration, record try/finally+queued stop, per-preview span generations, mask unlock/cache).
 Gates: 31 test suites pass, tsc clean, lint 0 errors. Swift/device unverified until CI + Jaizon phone.
 Audits: docs/audits/{core-flow,editor-populated,scene-native,export-shell,populated-qa,pass2,pass3,pass3-native}-2026-12-25.md
+
+## 2026-12-25 Mask tab / chroma deletion (Jaizon)
+- Delete chroma key entirely; keep only person isolation; never call it "AI" in app UI copy.
+- Dedicated bottom tab "Mask": enable per take, background choice, edge/feather/expand, person scale/position, effect types, apply-to-all, before/after, simple dark pro-editor.
+- Waves disjoint: (A) native modules/mvmt-compositor chroma removal, (B) JS lib/types/tests chroma removal + migration ignoring old keying fields, (C) editor+BackgroundPanel->Mask tab UI/copy. Contract: old projects' background.keying ignored/dropped on sanitize; native instruction decode tolerates/absent keying.
+- Preserve sync/shuffle timing. CI green exact commit + populated Mask QA screenshots required.
+- Done locally Dec25: chroma deleted JS+native, Mask tab (This take/All takes, Poster/Ambient/Yours, Original/Matte/Split, This cut toggle+pair, Edge/Position/Effect sections), burst removed per Jaizon, per-cut toggle/swap/pair kept. Populated QA ~/workspace/mvmt-progress/mask-tab-2026-12-25/contact-sheet.png. Tests 30 suites pass, tsc clean, lint 0 errors.

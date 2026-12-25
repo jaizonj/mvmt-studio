@@ -231,14 +231,11 @@ export interface CompositeClipBackground {
    *  keyframes never ride here — JS resolves them at the segment
    *  frame into clip.speed. */
   keyframes?: CompositeKeyframes;
-  /** Matte engine override (src/lib/chromaKey.ts, rendered by
-   *  ChromaKey.swift in the same per-clip stage): absent = AI
-   *  person segmentation only; 'chroma' = colour key only (no
-   *  AI mask read); 'combined' = chroma matte intersect/union
-   *  the AI matte. Sent fully resolved, identical in preview
-   *  and export; the resulting matte feeds MaskEdgeRefiner
-   *  exactly like the AI matte. */
-  keying?: CompositeKeying;
+  // No matte-engine override: the matte is always person
+  // segmentation. Payloads from old builds/projects may still
+  // carry a legacy matte-engine entry here at runtime; the
+  // native record does not declare it, so bridge conversion
+  // ignores it on decode.
 }
 
 /** One layer of a person-effect stack (mirrors
@@ -276,25 +273,6 @@ export interface CompositeKeyframe {
   value: number;
   /** Curve arriving at this key from the previous one. */
   easing: 'linear' | 'ease-in' | 'ease-out' | 'ease-in-out' | 'hold';
-}
-
-/** Chroma-key config for one clip's background (mirrors
- *  KeyingRecord in ios/ChromaKey.swift field-for-field).
- *  Native clamps every field again defensively. */
-export interface CompositeKeying {
-  mode: 'chroma' | 'combined';
-  /** Key colour (#RRGGBB): green/blue preset or custom. */
-  keyColor: string;
-  /** Hue-deviation tolerance 0..1 (default 0.35). */
-  tolerance: number;
-  /** Alpha-ramp width past the tolerance 0..1 (default 0.35). */
-  softness: number;
-  /** Spill suppression strength 0..1 (default 0.7). */
-  spill: number;
-  /** Shadow preservation 0..1 (default 0.4; 0 keys shadows out). */
-  shadow: number;
-  /** Combined-mode combination (ignored in chroma mode). */
-  combine: 'intersect' | 'union';
 }
 
 /**

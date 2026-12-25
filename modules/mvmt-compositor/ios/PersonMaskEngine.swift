@@ -21,7 +21,7 @@ import Vision
 // docs/audits/ai-isolation-temporal.md; decision logic mirrored
 // + unit-tested in src/lib/maskTemporal.ts):
 //   1. Sample Vision segmentation at 15 fps (default) on the
-//      AI-isolation ladder (docs/audits/ai-isolation-
+//      person-isolation ladder (docs/audits/ai-isolation-
 //      segmentation.md): quality "auto" (default) = person
 //      INSTANCE mask union (iOS 17+, up to 4 people) with
 //      semantic .accurate verification on empty/crowded frames;
@@ -168,7 +168,7 @@ enum PersonMaskEngine {
   /// v4: temporal-consistency pass (warped cut detection,
   /// flow-validity + confidence weighting, dropout runs,
   /// cut-frame snap, sample-phase correction, HEVC bitrate).
-  /// v5: AI-isolation ladder ("auto" instance-union/accurate,
+  /// v5: person-isolation ladder ("auto" instance-union/accurate,
   /// pinned revisions, authoritative-empty handling).
   static let recipeVersion = 5
   /// Mirrors PERSON_MASK_RECIPE in src/lib/matteCache.ts — the JS
@@ -1323,7 +1323,7 @@ enum PersonMaskEngine {
 
   /// Vision on one raw frame → stored-size grayscale matte
   /// (white = person, the ONE matte format every source —
-  /// instance, semantic, future chroma — must emit before
+  /// instance or semantic — must emit before
   /// MaskEdgeRefiner). Nil only on total Vision/CI failure
   /// (caller holds the last mask + marks it held for dropout
   /// repair). An authoritative no-person frame returns a zero

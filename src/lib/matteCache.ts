@@ -19,9 +19,7 @@
  * What is NOT baked (no invalidation needed): MaskEdgeRefiner /
  * PosterStencil edge work (choke, feather, despill, light wrap,
  * guided snap) runs at composite time on the cached matte, in
- * preview and export alike. A future chroma-key matte is the same:
- * a deterministic per-frame kernel of (frame, key colour, params)
- * with no temporal state — cache nothing, key nothing.
+ * preview and export alike.
  */
 
 export const PERSON_MASK_RECIPE = {
@@ -29,7 +27,7 @@ export const PERSON_MASK_RECIPE = {
   version: 5,
   /** Segmentation sample rate; baked mask rate is 2x (flow midpoints). */
   fps: 15,
-  /** 'auto' = HQ AI-isolation ladder (instance union iOS 17+,
+  /** 'auto' = HQ person-isolation ladder (instance union iOS 17+,
    *  semantic .accurate below; docs/audits/ai-isolation-
    *  segmentation.md). Sparse mode override: maskEdge.ts
    *  resolvePersonMaskQuality ('hq'/'live' pin semantic tiers). */

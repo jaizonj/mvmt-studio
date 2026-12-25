@@ -1,5 +1,5 @@
 /**
- * AI-isolation QA P1 readout + guards (pure logic, unit-tested
+ * Person-isolation QA P1 readout + guards (pure logic, unit-tested
  * in tests/isolation-qa.test.cjs):
  *
  *  - Diagnostics formatting: MEASURED numbers only. A counter

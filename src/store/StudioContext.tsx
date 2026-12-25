@@ -293,7 +293,7 @@ interface StudioState {
    *  own mask/person effect/look (the template's embedded edge/
    *  render never overwrite them), and clearing to None keeps
    *  the stack for when a plate returns. Function form is an
-   *  authoritative per-take edit (BackgroundPanel sliders): the
+   *  authoritative per-take edit (MaskPanel sliders): the
    *  returned plate's embedded edge/render become that take's
    *  mask/person effect. Prefer applyTakeEffects for new code. */
   applyTakeBackground: (

@@ -32,7 +32,7 @@ test('open tab body mounts at explicit fixed height above the tab row', () => {
 test('every editor tab has a content branch wired to toggleSection', () => {
   const tabsBlock = src.match(/const EDITOR_TABS = \[([\s\S]*?)\] as const;/)[1];
   const ids = [...tabsBlock.matchAll(/id: '(\w+)'/g)].map((m) => m[1]);
-  assert.deepEqual(ids, ['shuffle', 'modes', 'look', 'lyrics', 'frame', 'background']);
+  assert.deepEqual(ids, ['shuffle', 'modes', 'look', 'lyrics', 'frame', 'mask']);
   for (const id of ids) {
     assert.match(src, new RegExp(`openSection === '${id}' \\? \\(`), `${id} content branch`);
   }
@@ -85,8 +85,8 @@ test('modes tab surfaces its own failure/clipped notice', () => {
 test('selected-cut panel scrolls into view and offers per-take entries', () => {
   assert.match(src, /pageScrollRef\.current\?\.scrollToEnd/);
   assert.match(src, /Look for this take/);
-  assert.match(src, /Scene for this take/);
-  assert.match(src, /toggleSection\('background'\)/);
+  assert.match(src, /Mask for this take/);
+  assert.match(src, /toggleSection\('mask'\)/);
 });
 
 test('tab panel scroll handles the keyboard (lyrics text fields)', () => {

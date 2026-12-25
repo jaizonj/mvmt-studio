@@ -11,7 +11,7 @@ import type { ProjectLyrics, SongLibraryEntry } from '../types';
  * fraction of a second between imports).
  */
 
-/** Normalise a track name for keying: drop the extension, fold
+/** Normalise a track name for lookup: drop the extension, fold
  * case, punctuation and spacing away. */
 export function normalizeSongName(name: string): string {
   return name

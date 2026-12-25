@@ -36,7 +36,7 @@ import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AspectPanel, FramingGuides } from '../../components/AspectPanel';
-import { BackgroundPanel } from '../../components/BackgroundPanel';
+import { MaskPanel } from '../../components/MaskPanel';
 import { KeyframePanel } from '../../components/KeyframePanel';
 import { DropdownPicker } from '../../components/DropdownPicker';
 import { LookPanel } from '../../components/LookPanel';
@@ -152,7 +152,7 @@ import { colors, formatTime, radius, spacing, type as typeScale } from '../../th
  * header, then ONE vertical ScrollView holding the media-dominant
  * preview, slim transport, timeline, selected-cut panel and a
  * #1C1C1E bottom panel whose scrollable tab row (Shuffle / Modes /
- * Look / Lyrics / Frame / Scene at spec 17pt, gray → white
+ * Look / Lyrics / Frame / Mask at spec 17pt, gray → white
  * underline, all closed by default) holds the tools. The watermark
  * toggle lives in the Look tab; project rename lives in the header
  * overflow menu — nothing sits in an accordion below the panel.
@@ -203,7 +203,7 @@ const EDITOR_TABS = [
   { id: 'look', label: 'Look' },
   { id: 'lyrics', label: 'Lyrics' },
   { id: 'frame', label: 'Frame' },
-  { id: 'background', label: 'Scene' },
+  { id: 'mask', label: 'Mask' },
 ] as const;
 const SHUFFLE_FREQUENCY_OPTIONS: { value: ShuffleFrequency; label: string }[] = [
   { value: 'chill', label: 'Chill' },
@@ -233,6 +233,54 @@ function randomSeed(): number {
   return (Math.random() * 0xffffffff) >>> 0;
 }
 
+/**
+ * Per-cut mask override (Mask toggle / pair / swap, 2026-12-25).
+ *
+ * EXPECTED LIB FIELD — `maskEnabled?: boolean` on EdlSegment
+ * (src/lib/edl.ts), the ONLY new field this UI writes:
+ *   absent  = inherit the take (masked iff the take has a
+ *             background plate — today's behaviour, byte-
+ *             identical stored EDL for untouched cuts);
+ *   true    = this cut renders masked (person cut out over
+ *             the take's plate/effect; if the take has no
+ *             plate, lib falls back to a default poster plate
+ *             with the take's dormant mask/effect stack);
+ *   false   = this cut renders the original room, even when
+ *             the take is masked.
+ * A pair is NOT a timing field: the UI splits the cut
+ * into ordinary sub-segments (same take, contiguous source,
+ * same speed) with maskEnabled set per part, so total length,
+ * song sync and the preview=export EDL path are unchanged.
+ * Lib must carry the field through layoutSegments /
+ * validateEdl / persistence sanitize / edlToCompositeRequest
+ * (suppress background when false; force it + include the
+ * take in maskRequiredTakeIds when true). Until then the
+ * editor carries it itself: partialOf passes it through
+ * layout (rest-spread) and commitEdl / the edl memo re-attach
+ * it by segment id after validation.
+ */
+type SegmentMaskOverride = { maskEnabled?: boolean };
+function maskEnabledOf(segment: EdlSegment): boolean | undefined {
+  return (segment as EdlSegment & SegmentMaskOverride).maskEnabled;
+}
+function withMaskEnabled(segment: EdlSegment, maskEnabled: boolean | undefined): EdlSegment {
+  const next = { ...segment } as EdlSegment & SegmentMaskOverride;
+  if (maskEnabled === undefined) delete next.maskEnabled;
+  else next.maskEnabled = maskEnabled;
+  return next;
+}
+/** Re-attach maskEnabled by id after a lib pass that drops it. */
+function carryMaskOverrides(target: Edl, source: Edl): Edl {
+  const byId = new Map(source.segments.map((seg) => [seg.id, maskEnabledOf(seg)]));
+  if (![...byId.values()].some((v) => v !== undefined)) return target;
+  return {
+    ...target,
+    segments: target.segments.map((seg) =>
+      byId.get(seg.id) === undefined ? seg : withMaskEnabled(seg, byId.get(seg.id)),
+    ),
+  };
+}
+
 /** The layoutSegments input shape for one existing segment. Speed
  *  rides along (undefined = 1x) so re-layouts never drop it, and so
  *  do the pinned-source flag (loops keep their source) and the
@@ -248,6 +296,7 @@ function partialOf(s: EdlSegment): {
   fixedSource?: boolean;
   transitionIn?: EdlSegmentTransition;
   personTransform?: EdlSegment['personTransform'];
+  maskEnabled?: boolean;
 } {
   return {
     id: s.id,
@@ -258,6 +307,7 @@ function partialOf(s: EdlSegment): {
     ...(s.fixedSource ? { fixedSource: true } : {}),
     ...(s.transitionIn ? { transitionIn: s.transitionIn } : {}),
     ...(s.personTransform ? { personTransform: s.personTransform } : {}),
+    ...(maskEnabledOf(s) !== undefined ? { maskEnabled: maskEnabledOf(s) } : {}),
   };
 }
 
@@ -589,12 +639,12 @@ function EditorWorkspace() {
   // Edit consolidation (2026-11-13): the controls below the timeline
   // live in collapsible sections — one open at a time, all closed by
   // default, so the preview + timeline stay the hero.
-  const [openSection, setOpenSection] = useState<'modes' | 'shuffle' | 'look' | 'lyrics' | 'frame' | 'background' | null>(
+  const [openSection, setOpenSection] = useState<'modes' | 'shuffle' | 'look' | 'lyrics' | 'frame' | 'mask' | null>(
     null,
   );
   const pageScrollRef = useRef<ScrollViewInstance>(null);
   const toggleSection = useCallback(
-    (section: 'modes' | 'shuffle' | 'look' | 'lyrics' | 'frame' | 'background') => {
+    (section: 'modes' | 'shuffle' | 'look' | 'lyrics' | 'frame' | 'mask') => {
       hapticSelection();
       setOpenSection((current) => {
         const next = current === section ? null : section;
@@ -615,13 +665,17 @@ function EditorWorkspace() {
     personOffsetX?: number;
     personOffsetY?: number;
   } | null>(null);
-  // Scene-tab before/after compare (src/lib/previewCompare.ts):
+  // Mask-tab before/after compare (src/lib/previewCompare.ts):
   // latched chip (Original/Matte/Split) + transient press-hold.
   // Local state only — never persisted, never in the request key,
   // so compare flips live on the existing preview and export is
   // structurally unaffected.
   const [compareChip, setCompareChip] = useState<PreviewCompareState>(PREVIEW_COMPARE_OFF);
   const [holdingOriginal, setHoldingOriginal] = useState(false);
+  /** Keyframes live under Mask as a collapsed secondary section,
+   *  so the Mask primary surface stays enable/scope/type/plates/
+   *  compare. */
+  const [keyframesOpen, setKeyframesOpen] = useState(false);
 
   // ---- Motion-2 preview/panel motion --------------------------------
   const reducedMotion = useReducedMotion();
@@ -747,7 +801,10 @@ function EditorWorkspace() {
   );
 
   /** The EDL as shown and edited: the stored edit, validated. */
-  const edl = useMemo(() => (storedEdl ? validate(storedEdl).edl : null), [storedEdl, validate]);
+  const edl = useMemo(
+    () => (storedEdl ? carryMaskOverrides(validate(storedEdl).edl, storedEdl) : null),
+    [storedEdl, validate],
+  );
   const hasCut = !!edl && edl.segments.length > 0;
   const totalSeconds = edl ? edlDurationSeconds(edl) : 0;
 
@@ -878,7 +935,8 @@ function EditorWorkspace() {
           : `${dropped} cuts were removed — their takes have no footage for those parts of the song.`,
       );
     }
-      applyEdl(validated.edl, validated.edl.segments.map((s) => s.takeId));
+      const carried = carryMaskOverrides(validated.edl, anchored);
+      applyEdl(carried, carried.segments.map((s) => s.takeId));
       // Callers that clear/set the notice themselves need to know
       // whether this commit already explained a drop — clearing
       // unconditionally erased that explanation (fast-modes audit).
@@ -1085,6 +1143,98 @@ function EditorWorkspace() {
     },
     [selected, handleSetSpeed],
   );
+
+  // ---- Per-cut mask: toggle / pair --------------------------
+  // Both are plain EDL edits through commitEdl (undoable,
+  // re-anchored, validated) — timing and song sync never move:
+  // the toggle flips one segment's maskEnabled, the pair
+  // splits the segment into contiguous same-take parts whose
+  // durations sum to the original. Preview and export read the
+  // same EDL, so what swaps here swaps in the export.
+  const selectedTakeForMask = selected
+    ? takes.find((t) => t.id === selected.takeId)
+    : undefined;
+  const selectedMaskInherit = !!resolveTakeEffects(selectedTakeForMask).background;
+  const selectedMasked = selected
+    ? (maskEnabledOf(selected) ?? selectedMaskInherit)
+    : false;
+  /** One-tap swap masked <-> original for this cut only. */
+  const handleToggleCutMask = useCallback(() => {
+    if (!edl || !selected) return;
+    hapticSelection();
+    const next = !selectedMasked;
+    commitEdl(
+      {
+        ...edl,
+        segments: edl.segments.map((seg) =>
+          seg.id === selected.id
+            ? withMaskEnabled(seg, next === selectedMaskInherit ? undefined : next)
+            : seg,
+        ),
+      },
+      { skipReanchor: true },
+    );
+    announce(next ? 'This cut is masked.' : 'This cut shows the original.');
+  }, [edl, selected, selectedMasked, selectedMaskInherit, commitEdl]);
+  /** Split the selected cut at source-frame offsets into parts
+   *  with explicit mask states. Entry transition stays on the
+   *  first part; later parts are hard cuts (the swap itself).
+   *  Returns the id of the part at `selectIndex`. */
+  const splitSelectedCut = useCallback(
+    (parts: { durationFrames: number; maskEnabled: boolean }[], selectIndex: number) => {
+      if (!edl || !selected) return;
+      let sourceCursor = selected.sourceStartFrame;
+      const split: EdlSegment[] = parts.map((part, i) => {
+        const seg: EdlSegment = {
+          id: i === 0 ? selected.id : `${selected.id}-m${i}-${randomSeed().toString(36)}`,
+          takeId: selected.takeId,
+          timelineStartFrame: selected.timelineStartFrame,
+          sourceStartFrame: sourceCursor,
+          durationFrames: part.durationFrames,
+          ...(selected.speed !== undefined ? { speed: selected.speed } : {}),
+          ...(selected.fixedSource ? { fixedSource: true } : {}),
+          ...(i === 0 && selected.transitionIn
+            ? { transitionIn: selected.transitionIn }
+            : {}),
+          ...(selected.personTransform
+            ? { personTransform: selected.personTransform }
+            : {}),
+        };
+        sourceCursor += part.durationFrames;
+        return withMaskEnabled(seg, part.maskEnabled);
+      });
+      commitEdl(
+        {
+          ...edl,
+          segments: edl.segments.flatMap((seg) =>
+            seg.id === selected.id ? split : [seg],
+          ),
+        },
+        // Source ranges are already contiguous and song-anchored;
+        // skip the anchor so a fixedSource loop's parts keep
+        // their exact footage.
+        { skipReanchor: true },
+      );
+      setSelectedSegmentId(split[Math.min(selectIndex, split.length - 1)].id);
+      setSelectedTransitionId(null);
+    },
+    [edl, selected, commitEdl],
+  );
+  /** Duplicate as a pair: first half original, second half
+   *  masked — same clip, same total length. */
+  const handleMaskPair = useCallback(() => {
+    if (!selected || selected.durationFrames < MIN_CUT_FRAMES * 2) return;
+    hapticSelection();
+    const first = Math.floor(selected.durationFrames / 2);
+    splitSelectedCut(
+      [
+        { durationFrames: first, maskEnabled: false },
+        { durationFrames: selected.durationFrames - first, maskEnabled: true },
+      ],
+      1,
+    );
+    announce('Cut split: original, then masked.');
+  }, [selected, splitSelectedCut]);
 
   // ---- Transitions (inspector) ------------------------------------
   /** The boundary the inspector edits: the segment the selected
@@ -1983,12 +2133,12 @@ function EditorWorkspace() {
   }, [frameOpen]);
   /* eslint-enable react-hooks/refs */
 
-  // Scene-tab compare: active only while Scene is open AND the cut
+  // Mask-tab compare: active only while Mask is open AND the cut
   // actually carries a background somewhere — closing the tab (or
   // removing the last background) sends 'off' live, so compare can
   // never linger over the shuffle landing or into export.
-  const sceneOpen = mode === 'edit' && openSection === 'background';
-  const compareEnabled = sceneOpen && (previewRequest?.clips.some((c) => c.background) ?? false);
+  const maskOpen = mode === 'edit' && openSection === 'mask';
+  const compareEnabled = maskOpen && (previewRequest?.clips.some((c) => c.background) ?? false);
   const effectiveCompare = useMemo(
     () => (compareEnabled ? effectivePreviewCompare(compareChip, holdingOriginal) : PREVIEW_COMPARE_OFF),
     [compareEnabled, compareChip, holdingOriginal],
@@ -2005,7 +2155,7 @@ function EditorWorkspace() {
   // mode the same touch drags the divider instead. One pan with
   // minDistance 0 so the hold engages on touch-down, not after a
   // long-press delay; finalize always clears the hold (scroll
-  // takeover included). Enabled only in Scene, so the preview
+  // takeover included). Enabled only in Mask, so the preview
   // never steals touches elsewhere.
   /* eslint-disable react-hooks/refs */
   const compareGesture = useMemo(() => {
@@ -2161,6 +2311,43 @@ function EditorWorkspace() {
     />
     </>
   );
+
+  // Per-cut mask controls — shared by the selected-cut panel
+  // (timeline) and the Mask tab's "This cut" section. Stateless
+  // element: handlers live here in the editor,
+  // so rendering it in both places stays in sync.
+  const cutMaskControls = selected ? (
+    <View style={styles.cutMaskBlock}>
+      <View style={styles.cutMaskRow}>
+        <View style={styles.cutMaskText}>
+          <Text style={styles.cutMaskLabel}>Mask this cut</Text>
+          <Text style={styles.caption}>
+            {selectedMasked
+              ? 'Masked — swap to the original any time, timing stays.'
+              : 'Original room — swap to masked, timing stays.'}
+          </Text>
+        </View>
+        <Switch
+          value={selectedMasked}
+          onValueChange={handleToggleCutMask}
+          trackColor={WATERMARK_TRACK_COLOR}
+          thumbColor={WHITE}
+          accessibilityLabel="Mask this cut"
+        />
+      </View>
+      <View style={styles.lookScopeRow}>
+        <Pressable
+          style={styles.lookScopeButton}
+          onPress={handleMaskPair}
+          disabled={selected.durationFrames < MIN_CUT_FRAMES * 2}
+          accessibilityRole="button"
+          accessibilityState={{ disabled: selected.durationFrames < MIN_CUT_FRAMES * 2 }}
+          accessibilityLabel="Split this cut into original then masked halves">
+          <Text style={styles.lookScopeText}>Original → masked pair</Text>
+        </Pressable>
+      </View>
+    </View>
+  ) : null;
 
   // Take chips for the selected cut — shared verbatim by the
   // shuffle landing (tap a cut, then a chip to switch its take,
@@ -2675,8 +2862,9 @@ function EditorWorkspace() {
                       ? 'Slow motion — this cut stretches on the timeline, the song plays on.'
                       : 'Fast — this cut compresses on the timeline, the song plays on.'}
                 </Text>
+                {cutMaskControls}
                 {/* Per-take effects entry points: this cut's take is
-                    already selected, so Look/Scene open scoped to it
+                    already selected, so Look/Mask open scoped to it
                     (pin look / background+mask for this take, or
                     apply to all, inside those tabs). */}
                 <View style={styles.lookScopeRow}>
@@ -2689,10 +2877,10 @@ function EditorWorkspace() {
                   </Pressable>
                   <Pressable
                     style={styles.lookScopeButton}
-                    onPress={() => toggleSection('background')}
+                    onPress={() => toggleSection('mask')}
                     accessibilityRole="button"
-                    accessibilityLabel="Open Scene for this cut's take">
-                    <Text style={styles.lookScopeText}>Scene for this take</Text>
+                    accessibilityLabel="Open Mask for this cut's take">
+                    <Text style={styles.lookScopeText}>Mask for this take</Text>
                   </Pressable>
                 </View>
                 {/* Transition into this cut — opens the inspector
@@ -2894,14 +3082,35 @@ function EditorWorkspace() {
                 <AspectPanel />
               </View>
             ) : null}
-            {openSection === 'background' ? (
+            {openSection === 'mask' ? (
               <View style={styles.tabContent}>
-                <BackgroundPanel
+                <MaskPanel
                   selectedTakeId={selected?.takeId ?? null}
+                  cutControls={cutMaskControls}
+                  cutMaskValue={
+                    selected ? (selectedMasked ? 'Masked' : 'Original') : undefined
+                  }
                   compare={compareChip}
                   onCompareChange={setCompareChip}
                   compareEnabled={previewRequest?.clips.some((c) => c.background) ?? false}
                 />
+                <Pressable
+                  onPress={() => {
+                    hapticSelection();
+                    setKeyframesOpen((open) => !open);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel="Keyframes"
+                  accessibilityState={{ expanded: keyframesOpen }}
+                  style={styles.keyframesRow}>
+                  <Text style={styles.keyframesLabel}>Keyframes</Text>
+                  <Ionicons
+                    name={keyframesOpen ? 'chevron-up' : 'chevron-down'}
+                    size={16}
+                    color={GRAY}
+                  />
+                </Pressable>
+                {keyframesOpen ? (
                 <KeyframePanel
                   positionStore={positionStore}
                   fps={edl?.fps ?? DEFAULT_FPS}
@@ -2938,13 +3147,14 @@ function EditorWorkspace() {
                     }
                   }}
                 />
+                ) : null}
               </View>
             ) : null}
               </ScrollView>
             ) : null}
 
             {/* All six tabs always fully visible: flex segments, no
-                horizontal scroll (Scene used to sit half off-screen
+                horizontal scroll (the last tab used to sit half off-screen
                 behind a fade at 17pt labels). */}
             <View style={[styles.tabRowWrap, styles.tabRow]}>
               {EDITOR_TABS.map((tab) => (
@@ -3075,7 +3285,15 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 8,
   },
-  // Scene compare: split divider + handle, mode label pill.
+  keyframesRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    minHeight: 44,
+    marginTop: spacing.sm,
+  },
+  keyframesLabel: { fontSize: 15, color: WHITE },
+  // Mask compare: split divider + handle, mode label pill.
   compareDivider: {
     position: 'absolute',
     top: 0,
@@ -3237,6 +3455,16 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   lookScopeText: { color: WHITE, fontSize: 13, fontWeight: '600' },
+  cutMaskBlock: { gap: spacing.sm },
+  cutMaskRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.md,
+    minHeight: 44,
+  },
+  cutMaskText: { flex: 1 },
+  cutMaskLabel: { fontSize: 15, fontWeight: '600', color: WHITE },
   panelHairline: {
     height: StyleSheet.hairlineWidth,
     backgroundColor: HAIRLINE,

@@ -3,7 +3,7 @@
  * contact/ambient shadow, shadow offset, and plate colour-
  * temperature/intensity match for the masked person.
  *
- * MIGRATION (AI-isolation QA P1-5, 2026-12-24): this system
+ * MIGRATION (person-isolation QA P1-5, 2026-12-24): this system
  * used to default ON for every background, including projects
  * created before it existed — silently changing their look,
  * stacked on the legacy fixed light tweak. Now:

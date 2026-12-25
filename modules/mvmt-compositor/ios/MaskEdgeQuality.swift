@@ -81,11 +81,11 @@ struct MaskEdgeParams {
   /// before temporal blending (spec §7). Prevents
   /// double-crunching the matte.
   var inputAlreadyLeveled: Bool = false
-  /// Hair / fine-detail matte (AI isolation, docs/audits/
+  /// Hair / fine-detail matte (person isolation, docs/audits/
   /// ai-isolation-segmentation.md): true only when the matte came
   /// from the HQ precompute ladder (instance-union / accurate),
-  /// never for the fast live interim matte or a future chroma
-  /// matte (different fringe physics). Gentler levels, less choke
+  /// never for the fast live interim matte (different fringe
+  /// physics). Gentler levels, less choke
   /// and feather, tighter guided snap — strands the HQ engine
   /// resolved must not be eaten by radii tuned for a soft matte.
   /// Resolved by the caller from the clip recipe + cache hit, so

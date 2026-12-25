@@ -298,9 +298,8 @@ export async function precomputePersonMasksForTakes(
 ): Promise<void> {
   const { onlyBackgroundEnabled = true, ...prepareOptions } = options;
   for (const take of takes) {
-    // Chroma-only keying never reads the AI mask — preparing
-    // it would burn Vision/flow for a matte nothing consumes.
-    if (onlyBackgroundEnabled && take.background?.keying?.mode === 'chroma') continue;
+    // Person isolation always reads the mask when a plate is
+    // on — prepare it (legacy removed fields never suppress it).
     if (onlyBackgroundEnabled && !take.background) continue;
     // Sequential on purpose (thermal); ensurePersonMasks queues.
     await ensurePersonMasks(take, prepareOptions);
@@ -310,7 +309,7 @@ export async function precomputePersonMasksForTakes(
 /** Trigger: a take was added. Precomputes only if it already
  *  carries a background (e.g. duplicated/imported with one). */
 export function onTakeAddedForMasks(take: Take): void {
-  if (take.background && take.background.keying?.mode !== 'chroma') {
+  if (take.background) {
     void ensurePersonMasks(take);
   }
 }

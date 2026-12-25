@@ -11,7 +11,6 @@ import {
   type BackgroundKind,
 } from './backgroundKinds';
 import { sanitizeBeatGrid, type BeatGrid } from './beatGrid';
-import { resolvedKeying, sanitizeKeying } from './chromaKey';
 import { newBackgroundComposite, sanitizeCompositeMatch } from './compositeMatch';
 import { LOOK_PARAM_RANGES, resolveLookParams } from './looks';
 import {
@@ -445,7 +444,7 @@ export const ANIMATED_LOOP_BACKGROUNDS: readonly BackgroundCatalogEntry[] = [
 ];
 
 /** HQ loops (animated-poster-hq/ 10s loops from the HQ stills
- * + the AI hero loop; vertical loop plate, horizontal still
+ * + the hero loop; vertical loop plate, horizontal still
  * for animate-off wide aspects). Legacy animated-* ids for
  * the first six are preserved; later loops are animated-hq-*. */
 export const ANIMATED_POSTER_BACKGROUNDS: readonly BackgroundCatalogEntry[] = [
@@ -458,7 +457,7 @@ export const ANIMATED_POSTER_BACKGROUNDS: readonly BackgroundCatalogEntry[] = [
   { id: 'animated-pink-punk', label: 'Pink Punk', gradientTop: '#DEB1B9', gradientBottom: '#E4D1CC', image: require('../../assets/backgrounds/poster-hq/overscan-1.25x/pink-punk-zine-vertical-overscan125.jpg'), imageHorizontal: require('../../assets/backgrounds/poster-hq/overscan-1.25x/pink-punk-zine-horizontal-overscan125.jpg'), video: require('../../assets/backgrounds/animated-poster-hq/pink-punk-zine-loop.mp4'), loopSeconds: 10 },
   { id: 'animated-neon-graffiti', label: 'Neon Graffiti', gradientTop: '#2B1F5C', gradientBottom: '#18153C', image: require('../../assets/backgrounds/poster-hq/overscan-1.25x/purple-neon-graffiti-vertical-overscan125.jpg'), imageHorizontal: require('../../assets/backgrounds/poster-hq/overscan-1.25x/purple-neon-graffiti-horizontal-overscan125.jpg'), video: require('../../assets/backgrounds/animated-poster-hq/purple-neon-graffiti-loop.mp4'), loopSeconds: 10 },
   { id: 'animated-vaporwave', label: 'Vaporwave', gradientTop: '#1D0B5C', gradientBottom: '#9B1C99', image: require('../../assets/backgrounds/poster-hq/overscan-1.25x/purple-vaporwave-vertical-overscan125.jpg'), imageHorizontal: require('../../assets/backgrounds/poster-hq/overscan-1.25x/purple-vaporwave-horizontal-overscan125.jpg'), video: require('../../assets/backgrounds/animated-poster-hq/purple-vaporwave-loop.mp4'), loopSeconds: 10 },
-  { id: 'animated-grunge-ai', label: 'Grunge AI Loop', gradientTop: '#EDCBC1', gradientBottom: '#E9D5C9', image: require('../../assets/backgrounds/poster-hq/overscan-1.25x/grunge-halftone-splatter-vertical-overscan125.jpg'), imageHorizontal: require('../../assets/backgrounds/poster-hq/overscan-1.25x/grunge-halftone-splatter-horizontal-overscan125.jpg'), video: require('../../assets/backgrounds/animated-poster-hq/ai/grunge-halftone-splatter-ai-loop.mp4'), loopSeconds: 10 },
+  { id: 'animated-grunge-ai', label: 'Grunge Motion Loop', gradientTop: '#EDCBC1', gradientBottom: '#E9D5C9', image: require('../../assets/backgrounds/poster-hq/overscan-1.25x/grunge-halftone-splatter-vertical-overscan125.jpg'), imageHorizontal: require('../../assets/backgrounds/poster-hq/overscan-1.25x/grunge-halftone-splatter-horizontal-overscan125.jpg'), video: require('../../assets/backgrounds/animated-poster-hq/ai/grunge-halftone-splatter-ai-loop.mp4'), loopSeconds: 10 },
 ];
 
 // === END POSTER CATALOG ===
@@ -1007,12 +1006,9 @@ export function sanitizeTakeBackground(raw: unknown): TakeBackground | undefined
       const renderLayers = sanitizePersonEffectLayers(r.renderLayers);
       return renderLayers ? { renderLayers } : {};
     })(),
-    // Keying engine (chroma/combined); 'ai'/malformed drops to
-    // absent, sparse fields only — see src/lib/chromaKey.ts.
-    ...(() => {
-      const keying = sanitizeKeying(r.keying);
-      return keying ? { keying } : {};
-    })(),
+    // Legacy projects may carry a removed background field;
+    // it is ignored here and dropped from the sanitised shape
+    // (person isolation is the only matte path).
     ...(kind === 'poster'
       ? {
           poster: {
@@ -1083,13 +1079,13 @@ export function sanitizeTakeMask(raw: unknown): TakeMaskSettings | undefined {
   const r = raw as Record<string, unknown>;
   const edgeDetail = sanitizeEdgeDetail(r.edgeDetail);
   const composite = sanitizeCompositeMatch(r.composite);
-  const keying = sanitizeKeying(r.keying);
+  // Any legacy removed field on r is ignored/dropped: the
+  // sanitised mask is built field-by-field above.
   return {
     edge: typeof r.edge === 'number' ? clampEdge(r.edge) : DEFAULT_EDGE,
     lightMatch: clamp01(r.lightMatch, DEFAULT_LIGHT_MATCH),
     ...(edgeDetail ? { edgeDetail } : {}),
     ...(composite ? { composite } : {}),
-    ...(keying ? { keying } : {}),
   };
 }
 
@@ -1162,7 +1158,6 @@ export function cloneTakeMask(mask: TakeMaskSettings): TakeMaskSettings {
     lightMatch: mask.lightMatch,
     ...(mask.edgeDetail ? { edgeDetail: { ...mask.edgeDetail } } : {}),
     ...(mask.composite ? { composite: { ...mask.composite } } : {}),
-    ...(mask.keying ? { keying: { ...mask.keying } } : {}),
   };
 }
 
@@ -1179,12 +1174,18 @@ export function clonePersonEffect(effect: PersonRenderConfig): PersonRenderConfi
 }
 
 /** Deep copy of a plate (nested poster/render/edgeDetail/
- *  composite/keying included) — apply-to-all must never share
+ *  composite included) — apply-to-all must never share
  *  one object across takes, or a later per-take edit would
  *  appear to edit every take that shares the reference. */
 export function cloneTakeBackground(bg: TakeBackground): TakeBackground {
+  // Strip any legacy removed field an unsanitised old project
+  // object may still carry, so clones never re-save it.
+  const { keying: _legacyKeying, ...rest } = bg as TakeBackground & {
+    keying?: unknown;
+  };
+  void _legacyKeying;
   return {
-    ...bg,
+    ...rest,
     ...(bg.poster ? { poster: { ...bg.poster } } : {}),
     ...(bg.render ? { render: clonePersonEffect(bg.render) } : {}),
     ...(bg.renderLayers
@@ -1192,7 +1193,6 @@ export function cloneTakeBackground(bg: TakeBackground): TakeBackground {
       : {}),
     ...(bg.edgeDetail ? { edgeDetail: { ...bg.edgeDetail } } : {}),
     ...(bg.composite ? { composite: { ...bg.composite } } : {}),
-    ...(bg.keying ? { keying: { ...bg.keying } } : {}),
   };
 }
 
@@ -1202,7 +1202,6 @@ function maskFromBackground(bg: TakeBackground): TakeMaskSettings {
     lightMatch: bg.lightMatch,
     ...(bg.edgeDetail ? { edgeDetail: bg.edgeDetail } : {}),
     ...(bg.composite ? { composite: bg.composite } : {}),
-    ...(bg.keying ? { keying: bg.keying } : {}),
   });
 }
 
@@ -1277,7 +1276,7 @@ export function takeEffectsPatchFromTake(take: Take): TakeEffectsPatch {
 }
 
 /** Mirror the stack owners into a plate's embedded fields (the
- *  shape BackgroundPanel + the payload have always read). */
+ *  shape MaskPanel + the payload have always read). */
 function mirrorStackIntoBackground(
   bg: TakeBackground,
   mask: TakeMaskSettings,
@@ -1291,8 +1290,6 @@ function mirrorStackIntoBackground(
   else delete next.edgeDetail;
   if (mask.composite) next.composite = { ...mask.composite };
   else delete next.composite;
-  if (mask.keying) next.keying = { ...mask.keying };
-  else delete next.keying;
   if (personEffect) next.render = clonePersonEffect(personEffect);
   else delete next.render;
   if (personEffectLayers) next.renderLayers = clonePersonEffectLayers(personEffectLayers);
@@ -1308,7 +1305,7 @@ function mirrorStackIntoBackground(
  * keeps all three for when a plate comes back.
  *
  * `backgroundAuthoritative` is for the legacy applyTakeBackground
- * function form (BackgroundPanel sliders): the returned plate's
+ * function form (MaskPanel sliders): the returned plate's
  * embedded edge/render ARE the edit, so mask/person effect are
  * derived from it. The value form is a plate template: its
  * embedded edge/render are the SELECTED take's, and must not
@@ -1436,13 +1433,13 @@ export function applyEffectsToTakes(
 }
 
 /** True when this take's clips read the precomputed person mask
- *  (a plate is on and the matte engine is not chroma-only). A
+ *  (a plate is on — person isolation always needs the mask). A
  *  person effect with NO plate is dormant — the native stage
  *  renders effects over a plate — so it needs no mask until a
  *  plate is chosen (hasDormantPersonEffect surfaces that state). */
 export function takeNeedsPersonMask(take: Take | undefined): boolean {
   const effects = resolveTakeEffects(take);
-  return !!effects.background && effects.mask.keying?.mode !== 'chroma';
+  return !!effects.background;
 }
 
 export function hasDormantPersonEffect(take: Take | undefined): boolean {
@@ -1757,7 +1754,7 @@ export function backgroundRequestForTake(
   // Timeline-clip plate: resolve the stored take reference to that
   // take's CURRENT uri (same user-video plate path natively). A
   // deleted source take drops the background (original footage)
-  // rather than rendering a stale file; BackgroundPanel surfaces
+  // rather than rendering a stale file; MaskPanel surfaces
   // the missing source so the drop is never silent in the UI.
   const clipUri = bg.kind === 'clip' ? clipPlateUri(bg.sourceTakeId, options.takes) : undefined;
   if (bg.kind === 'clip' && !clipUri) return undefined;
@@ -1818,7 +1815,7 @@ export function backgroundRequestForTake(
     ...(bg.kind === 'transparent' ? { transparentPreview: true } : {}),
     edge: mask.edge,
     lightMatch: mask.lightMatch,
-    // AI-isolation recipe, explicit on every masked clip: the
+    // Person-isolation recipe, explicit on every masked clip: the
     // native stage looks the precomputed cache up by exactly
     // this fps/quality (matteCache.ts single source; native
     // defaults mirror it for payloads that omit it). Emitting
@@ -1854,12 +1851,6 @@ export function backgroundRequestForTake(
       const effect: Pick<CompositeClipBackground, 'render' | 'renderLayers'> =
         personEffectPayload(effects.personEffect, effects.personEffectLayers);
       return effect;
-    })(),
-    // Fully-resolved keying rides preview + export identically;
-    // absent = AI segmentation (payload byte-identical).
-    ...(() => {
-      const keying = resolvedKeying(mask.keying);
-      return keying ? { keying } : {};
     })(),
     ...(framing && framing.backgroundFit === 'fit' ? { backgroundFit: 'fit' as const } : {}),
     // Poster animation + beat timing: bpm/beatOffsetSeconds

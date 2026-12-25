@@ -640,7 +640,7 @@ function PresetRow({
 }
 
 /**
- * Thin pro-editor slider, commit-on-release (BackgroundPanel's
+ * Thin pro-editor slider, commit-on-release (MaskPanel's
  * PanelSlider pattern): draft while dragging, detent haptics
  * quantized to 5%-of-travel buckets — snap at the end stops and
  * the default, plain tick elsewhere (haptics-map §4).

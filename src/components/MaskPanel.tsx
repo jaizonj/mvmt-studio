@@ -61,16 +61,6 @@ import {
   type CompositeMatchKey,
 } from '../lib/compositeMatch';
 import {
-  KEY_COLOR_PRESETS,
-  KEY_COLOR_SWATCHES,
-  KEYING_DEFAULTS,
-  normalizeKeyColor,
-  resolvedKeying,
-  sanitizeKeying,
-  type KeyingConfig,
-  type KeyingMode,
-} from '../lib/chromaKey';
-import {
   defaultWrapForLightMatch,
   EDGE_DETAIL_DEFAULTS,
   resolvedEdgeDetail,
@@ -105,9 +95,9 @@ import {
 } from '../lib/posterStencil';
 import { useStudio } from '../store/StudioContext';
 import { colors, radius, spacing } from '../theme';
-import type { GradientDirection, TakeBackground, TakeMaskSettings } from '../types';
+import type { GradientDirection, PersonTransform, TakeBackground, TakeMaskSettings } from '../types';
 import { IsolationDiagnostics } from './IsolationDiagnostics';
-import { PersonEffectPicker, SwatchRow } from './PersonEffectPicker';
+import { PersonEffectPicker } from './PersonEffectPicker';
 import { CALM_SPRING } from './ui/motion';
 import { SegmentedControl } from './SegmentedControl';
 
@@ -149,44 +139,55 @@ function BackgroundTile({
 }
 
 /**
- * Background tab (person masking): pick a location, a poster
- * (graphic art or moving gradient), or your own video/photo — the
- * subject is cut out and composited over it. Person effects:
- * Natural + ten render modes (silhouette … echo clone) picked in
- * PersonEffectPicker with live thumbnail tiles, swatches/presets
- * and one slider per mode (src/lib/posterStencil.ts). Applies to
- * the selected cut's take or every take. Dark pro-editor panel:
- * thumbnail grid, swatches, thin sliders, nothing else.
+ * Mask tab: cut the person out of the selected take (or every
+ * take) and composite them over a poster, an ambient background, or
+ * the user's own media. Primary surface is deliberately small —
+ * enable switch, take scope, background type, plate picker,
+ * before/after compare. Everything else (edge, position &
+ * size, person effect, light & shadow, poster motion, more
+ * backgrounds, quality) sits in collapsible sections below.
  */
-export function BackgroundPanel({
+export function MaskPanel({
   selectedTakeId,
   compare = PREVIEW_COMPARE_OFF,
   onCompareChange,
   compareEnabled = false,
+  cutControls,
+  cutMaskValue,
 }: {
   selectedTakeId: string | null;
-  /** Scene-tab before/after compare (preview-only, local editor
+  /** Mask-tab before/after compare (preview-only, local editor
    *  state — src/lib/previewCompare.ts). Chips render only while
    *  the cut carries a background to compare against. */
   compare?: PreviewCompareState;
   onCompareChange?: (next: PreviewCompareState) => void;
   compareEnabled?: boolean;
+  /** Per-cut mask controls (toggle / pair) built by the
+   *  editor, which owns the EDL — rendered here as the "This
+   *  cut" collapsible section, same element as the selected-cut
+   *  panel on the timeline. */
+  cutControls?: React.ReactNode;
+  /** "Masked" / "Original" for the selected cut, shown on the
+   *  This cut section row. */
+  cutMaskValue?: string;
 }) {
   const studio = useStudio();
   const [scope, setScope] = useState<'selected' | 'all'>('selected');
   const [note, setNote] = useState<string | null>(null);
   const [picking, setPicking] = useState(false);
   const [hexDraft, setHexDraft] = useState('');
-  // Sampled/custom key colour hex entry (Keying section).
-  const [keyHexDraft, setKeyHexDraft] = useState('');
-  // Pro edge controls stay behind a disclosure — Edge + Light
-  // match are the simple primary controls.
+  // Fine-edge controls stay behind a nested disclosure inside
+  // the Edge section.
   const [edgeDetailOpen, setEdgeDetailOpen] = useState(false);
-  // Pro compositing (shadow/colour match) behind its own
-  // disclosure, collapsed by default like every secondary
-  // section (QA P1-7 panel bloat): primary = Locations, your
-  // media, Edge + Light match; everything else is one tap in.
-  const [compositeOpen, setCompositeOpen] = useState(false);
+  // Background-type picker (Poster / Ambient / Yours). Null =
+  // follow the plate already on the take; tapping a type only
+  // browses that shelf until a plate is picked.
+  // Tagged with the take it was picked for, so selecting a
+  // different cut falls back to that take's own plate type.
+  const [categoryOverride, setCategoryOverride] = useState<{
+    takeId: string | null;
+    category: 'poster' | 'ambient' | 'yours';
+  } | null>(null);
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({});
   const toggleSection = (id: string) => {
     hapticSelection();
@@ -199,9 +200,8 @@ export function BackgroundPanel({
   // covers reopening a project whose background is on but whose
   // mask cache is missing (evicted / new device).
   const maskTake = selectedTake ?? studio.takes[0];
-  // Chroma-only keying never reads the AI mask — don't prepare it.
   const maskState = usePersonMaskProgress(maskTake, {
-    autoStart: !!current && current.keying?.mode !== 'chroma',
+    autoStart: !!current,
   });
   const applyToAll = scope === 'all' || !selectedTake;
   // Mask-prepare completion haptics (map §3.6): success/error only on
@@ -285,7 +285,7 @@ export function BackgroundPanel({
     setNote(null);
     studio.applyTakeBackground(applyToAll ? 'all' : [selectedTake.id], background);
   };
-  /** Mask-stack edits (edge / light match / keying / composite)
+  /** Mask-stack edits (edge / light match / composite)
    *  patch each target take's OWN mask via applyTakeEffects — NOT
    *  the legacy background function form, which returned null for
    *  plate-less takes and silently dropped the edit from their
@@ -385,8 +385,6 @@ export function BackgroundPanel({
     // Switching plates keeps the Poster Mode person style.
     ...(current?.render ? { render: current.render } : {}),
     ...(current?.renderLayers ? { renderLayers: current.renderLayers } : {}),
-    // Switching plates keeps the keying engine + screen setup.
-    ...(current?.keying ? { keying: current.keying } : {}),
   };
   // Layered person effects (<= 3): the picker edits the SELECTED
   // layer; a stack equivalent to one legacy effect collapses back
@@ -461,46 +459,99 @@ export function BackgroundPanel({
       patchEffectSingle(render);
     }
   };
-  // Keying (AI / chroma / combined — src/lib/chromaKey.ts).
-  // Last chroma setup seen this session, so AI → Chroma
-  // restores the screen colour/tweaks instead of defaults
-  // (same pattern as lastPosterRef). Edits patch each target
-  // take's OWN keying through the sparse sanitiser: sliding a
-  // value back to its default drops the field, AI drops the
-  // whole object (absent = AI, payload unchanged).
-  const lastKeyingRef = useRef<KeyingConfig | null>(null);
+  // Enable switch: a plate on the take IS the mask being on.
+  // Turning off clears the plate but keeps the take's mask /
+  // effect stack dormant (applyTakeEffects contract), and the
+  // plate itself is remembered for this panel session so
+  // turning back on restores exactly what was there. Turning
+  // on with nothing remembered starts on the first poster.
+  const enabled = !!current;
+  const enabledCount = studio.takes.filter((t) =>
+    sanitizeTakeBackground(t.background),
+  ).length;
+  const lastPlateByTakeRef = useRef<Record<string, TakeBackground>>({});
   useEffect(() => {
-    if (current?.keying) lastKeyingRef.current = current.keying;
-  }, [current]);
-  const keyingMode: KeyingMode = current?.keying?.mode ?? 'ai';
-  const keying = resolvedKeying(current?.keying);
-  const patchKeying = (patch: Partial<KeyingConfig>) =>
-    studio.applyTakeEffects(applyToAll ? 'all' : [selectedTake!.id], (take) => {
-      const mask = resolveTakeEffects(take).mask;
-      // Only takes already keying get colour/tweak edits — an
-      // apply-to-all slider must not enable chroma on AI takes.
-      if (!mask.keying) return {};
-      return { mask: { ...mask, keying: sanitizeKeying({ ...mask.keying, ...patch }) } };
-    });
-  const setKeyingMode = (mode: KeyingMode) => {
-    if (mode === 'ai') {
-      patchMask({ keying: undefined });
+    if (current && maskTake) lastPlateByTakeRef.current[maskTake.id] = current;
+  }, [current, maskTake]);
+  const category: 'poster' | 'ambient' | 'yours' =
+    (categoryOverride?.takeId === selectedTakeId
+      ? categoryOverride.category
+      : null) ??
+    (current?.kind === 'location'
+      ? 'ambient'
+      : current &&
+          (current.uri ||
+            current.kind === 'video' ||
+            current.kind === 'photo' ||
+            current.kind === 'clip')
+        ? 'yours'
+        : 'poster');
+  const setMaskEnabled = (next: boolean) => {
+    hapticSelection();
+    const targets = applyToAll
+      ? studio.takes
+      : selectedTake
+        ? [selectedTake]
+        : [];
+    if (!next) {
+      for (const take of targets) {
+        const plate = sanitizeTakeBackground(take.background);
+        if (plate) lastPlateByTakeRef.current[take.id] = plate;
+      }
+      apply(null);
       return;
     }
-    studio.applyTakeEffects(applyToAll ? 'all' : [selectedTake!.id], (take) => {
-      const mask = resolveTakeEffects(take).mask;
-      return {
-        mask: {
-          ...mask,
-          keying: sanitizeKeying({
-            ...(lastKeyingRef.current ?? {}),
-            ...(mask.keying ?? {}),
-            mode,
-          }),
-        },
-      };
-    });
+    cancelPosterAnimationMorph();
+    pendingOffPatchRef.current = null;
+    setPendingAnimate(null);
+    setNote(null);
+    const remembered = lastPlateByTakeRef.current;
+    const fallback: TakeBackground = HQ_POSTER_BACKGROUNDS[0]
+      ? {
+          kind: 'poster',
+          posterId: HQ_POSTER_BACKGROUNDS[0].id,
+          ...base,
+          poster: posterForPlate(),
+        }
+      : { kind: 'location', locationId: LOCATION_BACKGROUNDS[0]?.id, ...base };
+    studio.applyTakeEffects(applyToAll ? 'all' : [selectedTake!.id], (take) => ({
+      // Takes already on keep their plate; the rest restore
+      // their remembered plate or start on the fallback.
+      background:
+        sanitizeTakeBackground(take.background) ??
+        remembered[take.id] ??
+        (selectedTake ? remembered[selectedTake.id] : undefined) ??
+        fallback,
+    }));
   };
+  // Person scale / position for the targeted take(s): the
+  // take's own transform when set, else the project framing.
+  // Sliders write a per-take transform (every take when the
+  // scope is All); Reset drops it back to the project framing.
+  const personTransform: PersonTransform = maskTake?.personTransform ?? {
+    scale: studio.framing.personScale,
+    offsetX: studio.framing.personOffsetX,
+    offsetY: studio.framing.personOffsetY,
+  };
+  const patchPersonTransform = (patch: Partial<PersonTransform>) => {
+    const next = { ...personTransform, ...patch };
+    const targets = applyToAll ? studio.takes : selectedTake ? [selectedTake] : [];
+    for (const take of targets) studio.updateTake(take.id, { personTransform: next });
+  };
+  const resetPersonTransform = () => {
+    hapticSelection();
+    const targets = applyToAll ? studio.takes : selectedTake ? [selectedTake] : [];
+    for (const take of targets) {
+      studio.updateTake(take.id, { personTransform: undefined });
+    }
+  };
+  const edgeDetail = resolvedEdgeDetail(current?.edgeDetail, current?.lightMatch);
+  const composite = resolvedCompositeMatch(current?.composite);
+  const effectLabel =
+    PERSON_RENDER_MODE_META.find(
+      (m) => m.mode === effectLayers[layerIndex]?.render.mode,
+    )?.label ?? 'Natural';
+
   const pick = async (kind: 'video' | 'photo' | 'poster') => {
     if (picking) return;
     setPicking(true);
@@ -529,7 +580,7 @@ export function BackgroundPanel({
   };
 
   if (studio.takes.length === 0) {
-    return <Text style={styles.caption}>Record a take first — backgrounds cut you out of it.</Text>;
+    return <Text style={styles.caption}>Record a take first — Mask cuts you out of it.</Text>;
   }
 
   const gradientTile = (entry: BackgroundCatalogEntry) => (
@@ -585,9 +636,9 @@ export function BackgroundPanel({
     current?.kind === 'clip' &&
     !studio.takes.some((t) => t.id === current.sourceTakeId);
 
-  // Collapsed-by-default secondary sections (QA P1-7): the
-  // resting panel is scope + Locations + your media + Edge/
-  // Light; colour/clip/poster/keying/person/animation/quality
+  // Collapsed-by-default secondary sections: the resting
+  // panel is enable + scope + background type + plates +
+  // compare; edge/position/effect/light/motion/more/quality
   // are one tap in, value shown on the row.
   const sectionHeader = (id: string, label: string, value?: string) => (
     <Pressable
@@ -608,8 +659,257 @@ export function BackgroundPanel({
     </Pressable>
   );
 
+  const cutSection = cutControls ? (
+    <>
+      {sectionHeader('cut', 'This cut', cutMaskValue)}
+      {openSections.cut ? cutControls : null}
+    </>
+  ) : null;
+
   return (
     <View>
+      {/* Primary: enable, scope, background type, plates, compare. */}
+      <View style={styles.enableRow}>
+        <View style={styles.enableText}>
+          <Text style={styles.enableLabel}>Mask</Text>
+          <Text style={styles.caption}>
+            {enabled
+              ? applyToAll && enabledCount < studio.takes.length
+                ? `On for ${enabledCount} of ${studio.takes.length} takes`
+                : applyToAll
+                  ? 'On for every take'
+                  : 'On for this take'
+              : 'Cut yourself out over a new background'}
+          </Text>
+        </View>
+        <Switch
+          value={enabled}
+          onValueChange={setMaskEnabled}
+          trackColor={{ true: colors.accent, false: colors.elevated }}
+          accessibilityLabel="Mask"
+        />
+      </View>
+      {selectedTake ? (
+        <SegmentedControl<'selected' | 'all'>
+          options={[
+            { value: 'selected', label: 'This take' },
+            { value: 'all', label: 'All takes' },
+          ]}
+          value={scope}
+          onChange={(v) => setScope(v === 'all' ? 'all' : 'selected')}
+          accessibilityLabel="Apply mask changes to"
+        />
+      ) : (
+        <Text style={styles.caption}>Tap a cut to target one take — changes apply to all takes for now.</Text>
+      )}
+
+      {current ? (
+        <>
+          <View style={styles.categoryRow}>
+          <SegmentedControl<'poster' | 'ambient' | 'yours'>
+            options={[
+              { value: 'poster', label: 'Poster' },
+              { value: 'ambient', label: 'Ambient' },
+              { value: 'yours', label: 'Yours' },
+            ]}
+            value={category}
+            onChange={(category) => setCategoryOverride({ takeId: selectedTakeId, category })}
+            accessibilityLabel="Background type"
+          />
+          </View>
+          {category === 'ambient' ? (
+            <>
+      <View style={styles.grid}>
+        {LOCATION_BACKGROUNDS.map((entry) =>
+          <BackgroundTile
+            key={entry.id}
+            label={entry.label}
+            selected={current?.kind === 'location' && current.locationId === entry.id}
+            onPress={() => apply({ kind: 'location', locationId: entry.id, ...base })}>
+{// Ambient locations carry a poster still as thumbnail;
+            // gradient-only locations keep the gradient tile.
+            entry.image ? (
+              <Image source={entry.image} style={styles.tileFill} contentFit="cover" />
+            ) : (
+              gradientTile(entry)
+            )}
+          </BackgroundTile>,
+        )}
+      </View>
+            </>
+          ) : category === 'poster' ? (
+            <>
+      {/* Every named poster, sectioned by set: shader stills
+          (HQ / poster art / photo / graphic), then pre-rendered
+          loops (animated / HQ). Thumbnail = vertical still;
+          wide projects render the horizontal variant. */}
+      {(
+        [
+          { title: 'HQ posters', entries: HQ_POSTER_BACKGROUNDS, loop: false },
+          { title: 'Poster art', entries: POSTER_ART_BACKGROUNDS, loop: false },
+          { title: 'Photo posters', entries: PHOTO_POSTER_BACKGROUNDS, loop: false },
+          { title: 'Graphic posters', entries: GRAPHIC_POSTER_BACKGROUNDS, loop: false },
+          { title: 'Animated loops', entries: ANIMATED_LOOP_BACKGROUNDS, loop: true },
+          { title: 'HQ loops', entries: ANIMATED_POSTER_BACKGROUNDS, loop: true },
+        ] as const
+      ).map((section) => (
+        <View key={section.title}>
+          <Text style={styles.label}>{section.title}</Text>
+          <View style={styles.grid}>
+            {section.entries.map((entry) =>
+              <BackgroundTile
+                key={entry.id}
+                label={entry.label}
+                selected={current?.kind === 'poster' && !current.uri && current.posterId === entry.id}
+                onPress={() =>
+                  apply({
+                    kind: 'poster',
+                    posterId: entry.id,
+                    ...base,
+                    poster: posterForPlate(),
+                  })}>
+{<>
+                  {entry.image ? (
+                    <Image source={entry.image} style={styles.tileFill} contentFit="cover" />
+                  ) : (
+                    gradientTile(entry)
+                  )}
+                  {section.loop ? (
+                    <View style={styles.loopBadge}>
+                      <Ionicons name="play" size={11} color={colors.onAccent} />
+                    </View>
+                  ) : null}
+                </>}
+              </BackgroundTile>,
+            )}
+          </View>
+        </View>
+      ))}
+
+      <Text style={styles.label}>Moving posters</Text>
+      <View style={styles.grid}>
+        {POSTER_BACKGROUNDS.map((entry) =>
+          <BackgroundTile
+            key={entry.id}
+            label={entry.label}
+            selected={current?.kind === 'poster' && !current.uri && current.posterId === entry.id}
+            onPress={() =>
+              apply({
+                kind: 'poster',
+                posterId: entry.id,
+                ...base,
+                poster: posterForPlate(),
+              })}>
+{<>
+              {gradientTile(entry)}
+              <Text style={styles.posterTitle}>{entry.label.toUpperCase()}</Text>
+            </>}
+          </BackgroundTile>,
+        )}
+      </View>
+
+            </>
+          ) : (
+            <>
+      <View style={styles.pickRow}>
+        {(
+          [
+            { kind: 'video' as const, label: 'My Video', icon: 'videocam-outline' as const },
+            { kind: 'photo' as const, label: 'Photo', icon: 'image-outline' as const },
+            { kind: 'poster' as const, label: 'My Poster', icon: 'sparkles-outline' as const },
+          ]
+        ).map(({ kind, label, icon }) => {
+          const selected = current?.kind === kind && !!current.uri;
+          return (
+            <Pressable
+              key={kind}
+              onPress={() => void pick(kind)}
+              disabled={picking}
+              accessibilityRole="button"
+              accessibilityLabel={`Pick ${label} background`}
+              accessibilityState={{ selected }}
+              style={[styles.pickButton, selected && styles.pickButtonSelected]}>
+              {selected && kind !== 'video' ? (
+                <Image source={{ uri: current.uri }} style={styles.pickThumb} contentFit="cover" />
+              ) : (
+                <Ionicons name={icon} size={18} color={selected ? colors.accent : colors.label} />
+              )}
+              <Text style={styles.pickLabel} numberOfLines={1}>
+                {selected && current.name ? current.name : label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+      <Text style={styles.caption}>
+        Or use another take as the video behind you.
+      </Text>
+      <View style={styles.grid}>
+        {studio.takes.map((take, index) =>
+          <BackgroundTile
+            key={`clip-${take.id}`}
+            label={take.displayName ?? `Take ${take.seq ?? index + 1}`}
+            selected={current?.kind === 'clip' && current.sourceTakeId === take.id}
+            onPress={() => apply({ kind: 'clip', sourceTakeId: take.id, ...base })}>
+{<View style={[styles.tileFill, styles.noneTile]}>
+              <Ionicons name="film-outline" size={22} color={colors.labelSecondary} />
+            </View>}
+          </BackgroundTile>,
+        )}
+      </View>
+      {clipSourceMissing ? (
+        <Text style={styles.caption}>
+          That take was deleted — pick another, or the original room shows.
+        </Text>
+      ) : null}
+            </>
+          )}
+      {note ? <Text style={styles.caption}>{note}</Text> : null}
+      {userPlateMissing ? (
+        <Text style={styles.warning}>
+          That file is missing — pick it again, or choose another background.
+          Export will stop until it is replaced.
+        </Text>
+      ) : null}
+      {current && maskState.status === 'preparing' ? (
+        <View>
+          <Text style={styles.caption}>
+            {maskState.stage === 'paused-thermal'
+              ? 'Preparing mask — paused to let the phone cool. Preview is interim until it finishes.'
+              : `Preparing mask — ${Math.round(maskState.progress * 100)}%. Preview is interim until it finishes.`}
+          </Text>
+          <View style={styles.maskProgressTrack}>
+            <View
+              style={[styles.maskProgressFill, { width: `${Math.round(maskState.progress * 100)}%` }]}
+            />
+          </View>
+          <Pressable
+            onPress={() => {
+              hapticSelection();
+              if (maskTake) cancelPersonMasks(maskTake.id);
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="Cancel mask preparation">
+            <Text style={styles.caption}>Cancel</Text>
+          </Pressable>
+        </View>
+      ) : null}
+      {current && (maskState.status === 'failed' || maskState.status === 'cancelled' || maskState.status === 'deferred') ? (
+        <Pressable
+          onPress={() => {
+            hapticSelection();
+            if (maskTake) void ensurePersonMasks(maskTake);
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Retry mask preparation">
+          <Text style={styles.caption}>
+            {maskState.status === 'deferred'
+              ? 'Mask preparation deferred (Low Power Mode) — tap to prepare now.'
+              : 'Mask preparation did not finish — tap to retry.'}
+          </Text>
+        </Pressable>
+      ) : null}
+
       {compareEnabled && onCompareChange ? (
         <>
           <View style={styles.compareRow}>
@@ -635,60 +935,513 @@ export function BackgroundPanel({
           </View>
           <Text style={styles.caption}>
             {compare.mode === 'split'
-              ? 'Drag on the preview to move the split — original left, scene right.'
+              ? 'Drag on the preview to move the split — original left, masked right.'
               : compare.mode === 'matte'
                 ? 'White is you, black is cut away. Hold the preview for the original.'
                 : 'Hold the preview to see the original.'}
           </Text>
         </>
       ) : null}
-      {selectedTake ? (
-        <SegmentedControl<'selected' | 'all'>
-          options={[
-            { value: 'selected', label: 'Selected take' },
-            { value: 'all', label: 'All takes' },
-          ]}
-          value={scope}
-          onChange={(v) => setScope(v === 'all' ? 'all' : 'selected')}
-          accessibilityLabel="Apply background to"
-        />
-      ) : (
-        <Text style={styles.caption}>Tap a cut to target one take — for now this applies to all takes.</Text>
-      )}
-
-      <Text style={styles.label}>Locations</Text>
-      <View style={styles.grid}>
-        {<BackgroundTile
-            key={'none'}
-            label={'None'}
-            selected={!current}
-            onPress={() => apply(null)}>
-{(
-          <View style={[styles.tileFill, styles.noneTile]}>
-            <Ionicons name="close-circle-outline" size={22} color={colors.labelSecondary} />
-          </View>
-        )}
-          </BackgroundTile>}
-        {LOCATION_BACKGROUNDS.map((entry) =>
-          <BackgroundTile
-            key={entry.id}
-            label={entry.label}
-            selected={current?.kind === 'location' && current.locationId === entry.id}
-            onPress={() => apply({ kind: 'location', locationId: entry.id, ...base })}>
-{// Ambient locations carry a poster still as thumbnail;
-            // gradient-only locations keep the gradient tile.
-            entry.image ? (
-              <Image source={entry.image} style={styles.tileFill} contentFit="cover" />
-            ) : (
-              gradientTile(entry)
-            )}
-          </BackgroundTile>,
-        )}
-      </View>
-
+          {/* Secondary: collapsible sections, one tap in. */}
+          {cutSection}
+          {sectionHeader(
+            'edge',
+            'Edge',
+            current.edge !== 0 || current.edgeDetail ? 'Custom' : 'Auto',
+          )}
+          {openSections.edge ? (
+            <>
+              <PanelSlider
+                label="Edge"
+                value={current.edge}
+                minimumValue={-2}
+                maximumValue={2}
+                step={0.05}
+                defaultValue={DEFAULT_EDGE}
+                format={(v) => (v === 0 ? 'Auto' : v < 0 ? `Tight ${Math.abs(v).toFixed(1)}` : `Soft ${v.toFixed(1)}`)}
+                onCommit={(edge) => patchMask({ edge })}
+              />
+              <PanelSlider
+                label="Feather"
+                value={edgeDetail.soften}
+                minimumValue={0}
+                maximumValue={2}
+                step={0.01}
+                defaultValue={EDGE_DETAIL_DEFAULTS.soften}
+                format={(v) => `${Math.round((v / 2) * 100)}%`}
+                onCommit={(v) => patchEdgeDetail('soften', v)}
+              />
+              <PanelSlider
+                label="Expand"
+                value={-edgeDetail.contract}
+                minimumValue={-2}
+                maximumValue={2}
+                step={0.05}
+                defaultValue={0}
+                format={(v) =>
+                  v === 0
+                    ? 'Auto'
+                    : v > 0
+                      ? `Expand ${v.toFixed(1)}px`
+                      : `Contract ${Math.abs(v).toFixed(1)}px`
+                }
+                onCommit={(v) => patchEdgeDetail('contract', -v)}
+              />
+              <Text style={styles.caption}>
+                Plain background + light on you = cleanest cut.
+              </Text>
+              <Pressable
+                onPress={() => {
+                  hapticSelection();
+                  setEdgeDetailOpen((open) => !open);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Fine edge"
+                accessibilityState={{ expanded: edgeDetailOpen }}
+                style={styles.disclosureRow}>
+                <Text style={styles.sliderLabel}>Fine edge</Text>
+                <Ionicons
+                  name={edgeDetailOpen ? 'chevron-up' : 'chevron-down'}
+                  size={16}
+                  color={colors.labelSecondary}
+                />
+              </Pressable>
+              {edgeDetailOpen ? (
+                <>
+                  <PanelSlider
+                    label="Decontaminate"
+                    value={edgeDetail.decontaminate}
+                    defaultValue={EDGE_DETAIL_DEFAULTS.decontaminate}
+                    onCommit={(v) => patchEdgeDetail('decontaminate', v)}
+                  />
+                  <PanelSlider
+                    label="Edge snap"
+                    value={edgeDetail.snap}
+                    defaultValue={EDGE_DETAIL_DEFAULTS.snap}
+                    onCommit={(v) => patchEdgeDetail('snap', v)}
+                  />
+                  <PanelSlider
+                    label="Light wrap"
+                    value={edgeDetail.wrap}
+                    defaultValue={defaultWrapForLightMatch(current.lightMatch)}
+                    format={(v) =>
+                      current.edgeDetail?.wrap === undefined && v === edgeDetail.wrap
+                        ? `${Math.round(v * 100)}% · Auto`
+                        : `${Math.round(v * 100)}%`
+                    }
+                    onCommit={(v) => patchEdgeDetail('wrap', v)}
+                  />
+                  <Pressable
+                    onPress={() => {
+                      if (!current.edgeDetail) return;
+                      hapticSelection();
+                      resetEdgeDetail();
+                    }}
+                    disabled={!current.edgeDetail}
+                    accessibilityRole="button"
+                    accessibilityLabel="Reset edge detail"
+                    accessibilityState={{ disabled: !current.edgeDetail }}
+                    style={styles.resetRow}>
+                    <Text
+                      style={[
+                        styles.resetLabel,
+                        !current.edgeDetail && styles.resetLabelDisabled,
+                      ]}>
+                      Reset edge
+                    </Text>
+                  </Pressable>
+                </>
+              ) : null}
+            </>
+          ) : null}
+          {sectionHeader(
+            'position',
+            'Position & size',
+            maskTake?.personTransform ? 'Custom' : 'Auto',
+          )}
+          {openSections.position ? (
+            <>
+              <PanelSlider
+                label="Person size"
+                value={personTransform.scale}
+                minimumValue={0.2}
+                maximumValue={1.6}
+                step={0.01}
+                defaultValue={1}
+                format={(v) => `${Math.round(v * 100)}%`}
+                onCommit={(scale) => patchPersonTransform({ scale })}
+              />
+              <PanelSlider
+                label="Left / right"
+                value={personTransform.offsetX}
+                minimumValue={-0.4}
+                maximumValue={0.4}
+                step={0.01}
+                defaultValue={0}
+                format={(v) => (v === 0 ? 'Center' : `${v > 0 ? '+' : ''}${Math.round(v * 100)}%`)}
+                onCommit={(offsetX) => patchPersonTransform({ offsetX })}
+              />
+              <PanelSlider
+                label="Up / down"
+                value={personTransform.offsetY}
+                minimumValue={-0.4}
+                maximumValue={0.4}
+                step={0.01}
+                defaultValue={0}
+                format={(v) => (v === 0 ? 'Center' : `${v > 0 ? '+' : ''}${Math.round(v * 100)}%`)}
+                onCommit={(offsetY) => patchPersonTransform({ offsetY })}
+              />
+              {maskTake?.personTransform ? (
+                <Pressable
+                  onPress={resetPersonTransform}
+                  accessibilityRole="button"
+                  accessibilityLabel="Reset person position and size"
+                  style={styles.resetRow}>
+                  <Text style={styles.resetLabel}>Reset person</Text>
+                </Pressable>
+              ) : null}
+            </>
+          ) : null}
+      {current ? (
+        <>
+          {sectionHeader('effect', 'Effect', effectLabel)}
+          {openSections.effect ? (
+            <>
+          <PersonEffectPicker
+            render={effectLayers[layerIndex]?.render}
+            takeUri={maskTake?.uri}
+            takeDurationSeconds={maskTake?.durationSeconds}
+            onSelectMode={setRenderMode}
+            onPatch={patchRender}
+          />
+          {/* Layer stack: bottom first, tap to edit that layer in
+              the picker above. Add duplicates the selected layer
+              (then change its mode); reorder/remove/opacity/blend
+              act on the selected layer. */}
+          <Text style={styles.label}>
+            Effect layers{effectLayers.length ? ` · ${effectLayers.length}/3` : ''}
+          </Text>
+          {effectLayers.map((layer, index) => {
+            const meta = PERSON_RENDER_MODE_META.find((m) => m.mode === layer.render.mode);
+            const selected = index === layerIndex;
+            return (
+              <View key={index} style={styles.layerRow}>
+                <Pressable
+                  onPress={() => {
+                    hapticSelection();
+                    setSelectedLayer(index);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Edit layer ${index + 1}, ${meta?.label ?? layer.render.mode}`}
+                  accessibilityState={{ selected }}
+                  style={[styles.layerMain, selected && styles.layerMainSelected]}>
+                  <Text style={styles.pickLabel}>
+                    {index + 1}. {meta?.label ?? layer.render.mode}
+                    {layer.blend !== 'normal' ? ` · ${layer.blend}` : ''}
+                    {layer.opacity < 1 ? ` · ${Math.round(layer.opacity * 100)}%` : ''}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => {
+                    hapticSelection();
+                    commitLayers(withMovedPersonEffectLayer(effectLayers, index, 1));
+                    setSelectedLayer(Math.min(effectLayers.length - 1, index + 1));
+                  }}
+                  disabled={index >= effectLayers.length - 1}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Move layer ${index + 1} up`}
+                  hitSlop={6}>
+                  <Ionicons
+                    name="chevron-up"
+                    size={18}
+                    color={index >= effectLayers.length - 1 ? colors.hairline : colors.labelSecondary}
+                  />
+                </Pressable>
+                <Pressable
+                  onPress={() => {
+                    hapticSelection();
+                    commitLayers(withMovedPersonEffectLayer(effectLayers, index, -1));
+                    setSelectedLayer(Math.max(0, index - 1));
+                  }}
+                  disabled={index === 0}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Move layer ${index + 1} down`}
+                  hitSlop={6}>
+                  <Ionicons
+                    name="chevron-down"
+                    size={18}
+                    color={index === 0 ? colors.hairline : colors.labelSecondary}
+                  />
+                </Pressable>
+                <Pressable
+                  onPress={() => {
+                    hapticSelection();
+                    commitLayers(withoutPersonEffectLayer(effectLayers, index));
+                    setSelectedLayer(0);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Remove layer ${index + 1}`}
+                  hitSlop={6}>
+                  <Ionicons name="trash-outline" size={17} color={colors.labelSecondary} />
+                </Pressable>
+              </View>
+            );
+          })}
+          {effectLayers.length < MAX_PERSON_EFFECT_LAYERS ? (
+            <Pressable
+              onPress={addLayer}
+              accessibilityRole="button"
+              accessibilityLabel="Add effect layer"
+              style={styles.addLayerRow}>
+              <Ionicons name="add-circle-outline" size={18} color={colors.accent} />
+              <Text style={styles.resetLabel}>Add layer</Text>
+            </Pressable>
+          ) : null}
+          {effectLayers[layerIndex] && current.renderLayers ? (
+            <>
+              <PanelSlider
+                label={`Layer ${layerIndex + 1} opacity`}
+                value={effectLayers[layerIndex].opacity}
+                defaultValue={1}
+                onCommit={(opacity) =>
+                  commitLayers(
+                    withPatchedPersonEffectLayer(effectLayers, layerIndex, { opacity }),
+                  )
+                }
+              />
+              <SegmentedControl<PersonEffectBlend>
+                options={PERSON_EFFECT_BLENDS.map((blend) => ({
+                  value: blend,
+                  label: blend[0].toUpperCase() + blend.slice(1),
+                }))}
+                value={effectLayers[layerIndex].blend}
+                onChange={(blend) => {
+                  hapticSelection();
+                  commitLayers(
+                    withPatchedPersonEffectLayer(effectLayers, layerIndex, { blend }),
+                  );
+                }}
+                accessibilityLabel={`Layer ${layerIndex + 1} blend mode`}
+              />
+            </>
+          ) : null}
+            </>
+          ) : null}
+        </>
+      ) : null}
+          {sectionHeader('light', 'Light & shadow', current.composite ? 'On' : 'Off')}
+          {openSections.light ? (
+            <>
+              <PanelSlider
+                label="Light match"
+                value={current.lightMatch}
+                defaultValue={DEFAULT_LIGHT_MATCH}
+                onCommit={(lightMatch) => patchMask({ lightMatch })}
+              />
+              <PanelSlider
+                label="Shadow"
+                value={composite.shadow}
+                defaultValue={COMPOSITE_MATCH_DEFAULTS.shadow}
+                onCommit={(v) => patchComposite('shadow', v)}
+              />
+              <PanelSlider
+                label="Shadow offset"
+                value={composite.shadowOffset}
+                defaultValue={COMPOSITE_MATCH_DEFAULTS.shadowOffset}
+                onCommit={(v) => patchComposite('shadowOffset', v)}
+              />
+              <PanelSlider
+                label="Color match"
+                value={composite.colorMatch}
+                defaultValue={COMPOSITE_MATCH_DEFAULTS.colorMatch}
+                onCommit={(v) => patchComposite('colorMatch', v)}
+              />
+              <Text style={styles.caption}>
+                {current.composite
+                  ? 'Shadow grounds you on the background; color match tints you toward it. Slide to 0 to turn a stage off.'
+                  : 'Shadow and color match are off for this background. Move a slider to turn them on.'}
+              </Text>
+              <Pressable
+                onPress={() => {
+                  hapticSelection();
+                  resetComposite();
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Reset light and shadow to subtle defaults"
+                style={styles.resetRow}>
+                <Text style={styles.resetLabel}>Reset to subtle defaults</Text>
+              </Pressable>
+            </>
+          ) : null}
+      {current?.kind === 'poster' ? (
+        <>
+          {sectionHeader('animation', 'Poster motion')}
+          {openSections.animation ? (
+            <>
+          {/* Own section: animate
+              switch, speed slider (snaps to 1.00x) and the beat
+              toggle — beat-sync on loop plates, beat pulse on
+              still posters — plus the still-poster drift controls. */}
+          {(() => {
+            const poster = current.poster ?? DEFAULT_POSTER_ANIMATION;
+            const loopSeconds = posterLoopSeconds(current);
+            const isLoopPlate = loopSeconds !== undefined;
+            const animateOn = pendingAnimate ?? posterAnimationOn(poster);
+            const beatSync = poster.beatSync === true && isLoopPlate;
+            return (
+              <>
+                <AnimateSwitch
+                    value={animateOn}
+                    captionOn={
+                      isLoopPlate
+                        ? 'Loop playing — speed controls it. Ambient video unaffected.'
+                        : undefined
+                    }
+                    captionOff={
+                      isLoopPlate
+                        ? 'Loop frozen on its poster frame. Ambient video unaffected.'
+                        : undefined
+                    }
+                    onChange={(next) => {
+                      // Preview morph (still AND loop plates):
+                      // live amount 0->1 / 1->0 over the bloom at
+                      // rAF rate, scoped to this panel's takes;
+                      // export omits the amount and plays the
+                      // native per-run bloom from the bool.
+                      // Reduce Motion: instant, bool only.
+                      const bloom =
+                        clampBloomSeconds(poster.bloomSeconds) ??
+                        POSTER_BLOOM_DEFAULT_SECONDS;
+                      const takeIds = applyToAll ? null : [selectedTake!.id];
+                      if (reducedMotion) {
+                        pendingOffPatchRef.current = null;
+                        setPendingAnimate(null);
+                        cancelPosterAnimationMorph();
+                        patchPoster({ animate: next });
+                      } else if (next) {
+                        // On patches immediately (payload gains
+                        // the loop video / shader layer) and the
+                        // amount ramps from the held 0. Reversing
+                        // a pending off needs no patch — stored
+                        // config never flipped.
+                        const reversingPendingOff = pendingOffPatchRef.current !== null;
+                        pendingOffPatchRef.current = null;
+                        setPendingAnimate(null);
+                        if (!reversingPendingOff) patchPoster({ animate: true });
+                        startPosterAnimationMorph(true, bloom, { takeIds });
+                      } else {
+                        // Off defers the patch until the amount
+                        // lands at 0 (see pendingAnimate above).
+                        setPendingAnimate(false);
+                        pendingOffPatchRef.current = () =>
+                          patchPoster({ animate: false });
+                        startPosterAnimationMorph(false, bloom, {
+                          takeIds,
+                          onComplete: () => {
+                            pendingOffPatchRef.current?.();
+                            pendingOffPatchRef.current = null;
+                            setPendingAnimate(null);
+                          },
+                        });
+                      }
+                    }}
+                  />
+                {animateOn ? (
+                  <PanelSlider
+                    label="Animation speed"
+                    value={poster.speed ?? 1}
+                    minimumValue={LOOP_SPEED_MIN}
+                    maximumValue={LOOP_SPEED_MAX}
+                    step={0.01}
+                    defaultValue={1}
+                    snapValue={1}
+                    format={(v) => {
+                      if (!beatSync || loopSeconds === undefined) return `${v.toFixed(2)}x`;
+                      const effective = loopSpeedForPoster(
+                        { speed: v, beatSync: true },
+                        loopSeconds,
+                      );
+                      return `${effective.toFixed(2)}x · ${Math.round(loopBeats(effective, loopSeconds))} beats`;
+                    }}
+                    // PanelSlider's snapValue magnet commits
+                    // exactly 1 inside its snap radius — one
+                    // threshold, owned by the slider.
+                    onCommit={(speed) => patchPoster({ speed })}
+                  />
+                ) : null}
+                {isLoopPlate && animateOn ? (
+                  <>
+                    <ToggleRow
+                      label={`Beat-sync loop · assumed ${ASSUMED_BEAT_BPM} BPM`}
+                      value={beatSync}
+                      onChange={(next) => patchPoster({ beatSync: next })}
+                    />
+                    {beatSync ? (
+                      <Text style={styles.caption}>
+                        Loop spans a whole number of beats on the assumed grid — effective
+                        speed shown above.
+                      </Text>
+                    ) : null}
+                  </>
+                ) : null}
+                {!isLoopPlate && animateOn ? (
+                  <>
+                    <PanelSlider
+                      label="Drift"
+                      value={poster.drift}
+                      defaultValue={DEFAULT_POSTER_ANIMATION.drift}
+                      onCommit={(drift) => patchPoster({ drift })}
+                    />
+                    <PanelSlider
+                      label="Element drift"
+                      value={poster.elementDrift}
+                      defaultValue={DEFAULT_POSTER_ANIMATION.elementDrift}
+                      onCommit={(elementDrift) => patchPoster({ elementDrift })}
+                    />
+                    <ToggleRow
+                      label="Grain + light sweep"
+                      value={poster.grainLightSweep}
+                      onChange={(grainLightSweep) => patchPoster({ grainLightSweep })}
+                    />
+                  </>
+                ) : null}
+                {animateOn ? (
+                  <>
+                    {/* Beat pulse on still AND loop plates alike:
+                        native pulses any poster plate once the
+                        payload carries bpm/beatOffsetSeconds
+                        (backgrounds.ts beatPulseTiming). */}
+                    <ToggleRow
+                      label={`Beat pulse · assumed ${ASSUMED_BEAT_BPM} BPM`}
+                      value={poster.beatPulse}
+                      onChange={(beatPulse) => patchPoster({ beatPulse })}
+                    />
+                    {poster.beatPulse ? (
+                      <>
+                        <Text style={styles.caption}>
+                          Pulses from the start of the cut on the assumed grid — your
+                          song&apos;s tempo isn&apos;t measured yet.
+                        </Text>
+                        <PanelSlider
+                          label="Pulse amount"
+                          value={poster.beatPulseAmount}
+                          defaultValue={DEFAULT_POSTER_ANIMATION.beatPulseAmount}
+                          onCommit={(beatPulseAmount) => patchPoster({ beatPulseAmount })}
+                        />
+                      </>
+                    ) : null}
+                  </>
+                ) : null}
+              </>
+            );
+          })()}
+            </>
+          ) : null}
+        </>
+      ) : null}
       {sectionHeader(
-        'color',
-        'Color & effects',
+        'more',
+        'More backgrounds',
         current?.kind === 'solid'
           ? 'Solid'
           : current?.kind === 'gradient'
@@ -699,7 +1452,7 @@ export function BackgroundPanel({
                 ? 'Transparent'
                 : undefined,
       )}
-      {openSections.color ? (
+      {openSections.more ? (
         <>
       <View style={styles.grid}>
         {<BackgroundTile
@@ -893,502 +1646,6 @@ export function BackgroundPanel({
 
         </>
       ) : null}
-
-      {sectionHeader('clip', 'Timeline clip', current?.kind === 'clip' ? 'Selected' : undefined)}
-      {openSections.clip ? (
-        <>
-      <Text style={styles.caption}>
-        Use another take as the background video behind you.
-      </Text>
-      <View style={styles.grid}>
-        {studio.takes.map((take, index) =>
-          <BackgroundTile
-            key={`clip-${take.id}`}
-            label={take.displayName ?? `Take ${take.seq ?? index + 1}`}
-            selected={current?.kind === 'clip' && current.sourceTakeId === take.id}
-            onPress={() => apply({ kind: 'clip', sourceTakeId: take.id, ...base })}>
-{<View style={[styles.tileFill, styles.noneTile]}>
-              <Ionicons name="film-outline" size={22} color={colors.labelSecondary} />
-            </View>}
-          </BackgroundTile>,
-        )}
-      </View>
-        </>
-      ) : null}
-      {clipSourceMissing ? (
-        <Text style={styles.caption}>
-          That background take was deleted — pick another clip, or the original room shows.
-        </Text>
-      ) : null}
-
-      {sectionHeader('posters', 'Poster art', current?.kind === 'poster' && !current.uri ? 'Selected' : undefined)}
-      {openSections.posters ? (
-        <>
-      {/* Every named poster, sectioned by set: shader stills
-          (HQ / poster art / photo / graphic), then pre-rendered
-          loops (animated / HQ). Thumbnail = vertical still;
-          wide projects render the horizontal variant. */}
-      {(
-        [
-          { title: 'HQ posters', entries: HQ_POSTER_BACKGROUNDS, loop: false },
-          { title: 'Poster art', entries: POSTER_ART_BACKGROUNDS, loop: false },
-          { title: 'Photo posters', entries: PHOTO_POSTER_BACKGROUNDS, loop: false },
-          { title: 'Graphic posters', entries: GRAPHIC_POSTER_BACKGROUNDS, loop: false },
-          { title: 'Animated loops', entries: ANIMATED_LOOP_BACKGROUNDS, loop: true },
-          { title: 'HQ loops', entries: ANIMATED_POSTER_BACKGROUNDS, loop: true },
-        ] as const
-      ).map((section) => (
-        <View key={section.title}>
-          <Text style={styles.label}>{section.title}</Text>
-          <View style={styles.grid}>
-            {section.entries.map((entry) =>
-              <BackgroundTile
-                key={entry.id}
-                label={entry.label}
-                selected={current?.kind === 'poster' && !current.uri && current.posterId === entry.id}
-                onPress={() =>
-                  apply({
-                    kind: 'poster',
-                    posterId: entry.id,
-                    ...base,
-                    poster: posterForPlate(),
-                  })}>
-{<>
-                  {entry.image ? (
-                    <Image source={entry.image} style={styles.tileFill} contentFit="cover" />
-                  ) : (
-                    gradientTile(entry)
-                  )}
-                  {section.loop ? (
-                    <View style={styles.loopBadge}>
-                      <Ionicons name="play" size={11} color={colors.onAccent} />
-                    </View>
-                  ) : null}
-                </>}
-              </BackgroundTile>,
-            )}
-          </View>
-        </View>
-      ))}
-
-      <Text style={styles.label}>Moving posters</Text>
-      <View style={styles.grid}>
-        {POSTER_BACKGROUNDS.map((entry) =>
-          <BackgroundTile
-            key={entry.id}
-            label={entry.label}
-            selected={current?.kind === 'poster' && !current.uri && current.posterId === entry.id}
-            onPress={() =>
-              apply({
-                kind: 'poster',
-                posterId: entry.id,
-                ...base,
-                poster: posterForPlate(),
-              })}>
-{<>
-              {gradientTile(entry)}
-              <Text style={styles.posterTitle}>{entry.label.toUpperCase()}</Text>
-            </>}
-          </BackgroundTile>,
-        )}
-      </View>
-
-        </>
-      ) : null}
-
-      <View style={styles.pickRow}>
-        {(
-          [
-            { kind: 'video' as const, label: 'My Video', icon: 'videocam-outline' as const },
-            { kind: 'photo' as const, label: 'Photo', icon: 'image-outline' as const },
-            { kind: 'poster' as const, label: 'My Poster', icon: 'sparkles-outline' as const },
-          ]
-        ).map(({ kind, label, icon }) => {
-          const selected = current?.kind === kind && !!current.uri;
-          return (
-            <Pressable
-              key={kind}
-              onPress={() => void pick(kind)}
-              disabled={picking}
-              accessibilityRole="button"
-              accessibilityLabel={`Pick ${label} background`}
-              accessibilityState={{ selected }}
-              style={[styles.pickButton, selected && styles.pickButtonSelected]}>
-              {selected && kind !== 'video' ? (
-                <Image source={{ uri: current.uri }} style={styles.pickThumb} contentFit="cover" />
-              ) : (
-                <Ionicons name={icon} size={18} color={selected ? colors.accent : colors.label} />
-              )}
-              <Text style={styles.pickLabel} numberOfLines={1}>
-                {selected && current.name ? current.name : label}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </View>
-      {note ? <Text style={styles.caption}>{note}</Text> : null}
-      {userPlateMissing ? (
-        <Text style={styles.warning}>
-          That background file is missing — pick it again, or choose another background.
-          Export will stop until it is replaced.
-        </Text>
-      ) : null}
-      {current && keyingMode !== 'chroma' && maskState.status === 'preparing' ? (
-        <View>
-          <Text style={styles.caption}>
-            {maskState.stage === 'paused-thermal'
-              ? 'Preparing background — paused to let the phone cool. Preview is interim until it finishes.'
-              : `Preparing background — ${Math.round(maskState.progress * 100)}%. Preview uses a quick interim matte until the prepared one is ready.`}
-          </Text>
-          <View style={styles.maskProgressTrack}>
-            <View
-              style={[styles.maskProgressFill, { width: `${Math.round(maskState.progress * 100)}%` }]}
-            />
-          </View>
-          <Pressable
-            onPress={() => {
-              hapticSelection();
-              if (maskTake) cancelPersonMasks(maskTake.id);
-            }}
-            accessibilityRole="button"
-            accessibilityLabel="Cancel background preparation">
-            <Text style={styles.caption}>Cancel</Text>
-          </Pressable>
-        </View>
-      ) : null}
-      {current && keyingMode !== 'chroma' && (maskState.status === 'failed' || maskState.status === 'cancelled' || maskState.status === 'deferred') ? (
-        <Pressable
-          onPress={() => {
-            hapticSelection();
-            if (maskTake) void ensurePersonMasks(maskTake);
-          }}
-          accessibilityRole="button"
-          accessibilityLabel="Retry background preparation">
-          <Text style={styles.caption}>
-            {maskState.status === 'deferred'
-              ? 'Background preparation deferred (Low Power Mode) — tap to prepare now.'
-              : 'Background preparation did not finish — tap to retry.'}
-          </Text>
-        </Pressable>
-      ) : null}
-
-      {current ? (
-        <>
-          {sectionHeader('keying', 'Keying', keyingMode === 'ai' ? 'AI' : keyingMode === 'chroma' ? 'Chroma' : 'Combined')}
-          {openSections.keying ? (
-            <>
-          <SegmentedControl<KeyingMode>
-            options={[
-              { value: 'ai', label: 'AI' },
-              { value: 'chroma', label: 'Chroma' },
-              { value: 'combined', label: 'Combined' },
-            ]}
-            value={keyingMode}
-            onChange={setKeyingMode}
-            accessibilityLabel="Keying engine"
-          />
-          {keying ? (
-            <>
-              <Text style={styles.caption}>
-                {keying.mode === 'chroma'
-                  ? 'Colour key only — props stay in frame, no AI mask needed.'
-                  : 'Chroma edge + AI cleanup: props the key keeps, AI removes.'}
-              </Text>
-              <View style={styles.pickRow}>
-                {KEY_COLOR_PRESETS.map((preset) => {
-                  const selected = keying.keyColor === preset.keyColor;
-                  return (
-                    <Pressable
-                      key={preset.id}
-                      onPress={() => {
-                        if (!selected) hapticSelection();
-                        patchKeying({ keyColor: preset.keyColor });
-                      }}
-                      accessibilityRole="button"
-                      accessibilityLabel={`${preset.label} key colour`}
-                      accessibilityState={{ selected }}
-                      style={[styles.pickButton, selected && styles.pickButtonSelected]}>
-                      <View style={[styles.keyDot, { backgroundColor: preset.keyColor }]} />
-                      <Text style={styles.pickLabel} numberOfLines={1}>
-                        {preset.label}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-              <SwatchRow
-                label="Custom key colour"
-                colors={KEY_COLOR_SWATCHES}
-                selectedColor={keying.keyColor}
-                onPick={(keyColor) => {
-                  if (keyColor !== keying.keyColor) hapticSelection();
-                  patchKeying({ keyColor });
-                }}
-              />
-              {/* Sampled colour: type/paste the screen's hex
-                  (tap-to-sample needs a native frame sampler —
-                  see src/lib/chromaKey.ts header). */}
-              <View style={styles.hexRow}>
-                <View
-                  style={[styles.keyDot, { backgroundColor: keying.keyColor }]}
-                  accessibilityLabel={`Current key colour ${keying.keyColor}`}
-                />
-                <TextInput
-                  value={keyHexDraft}
-                  onChangeText={setKeyHexDraft}
-                  placeholder={keying.keyColor}
-                  placeholderTextColor={colors.labelSecondary}
-                  autoCapitalize="characters"
-                  autoCorrect={false}
-                  maxLength={7}
-                  accessibilityLabel="Sampled key colour hex"
-                  style={styles.hexInput}
-                />
-                <Pressable
-                  onPress={() => {
-                    const keyColor = normalizeKeyColor(keyHexDraft);
-                    if (!keyColor) {
-                      hapticError();
-                      setNote('Enter a hex colour like #00B140.');
-                      return;
-                    }
-                    setNote(null);
-                    if (keyColor !== keying.keyColor) hapticSelection();
-                    patchKeying({ keyColor });
-                    setKeyHexDraft('');
-                  }}
-                  accessibilityRole="button"
-                  accessibilityLabel="Apply sampled key colour"
-                  style={styles.hexApply}>
-                  <Text style={styles.pickLabel}>Use color</Text>
-                </Pressable>
-              </View>
-              <PanelSlider
-                label="Tolerance"
-                value={keying.tolerance}
-                defaultValue={KEYING_DEFAULTS.tolerance}
-                onCommit={(tolerance) => patchKeying({ tolerance })}
-              />
-              <PanelSlider
-                label="Softness"
-                value={keying.softness}
-                defaultValue={KEYING_DEFAULTS.softness}
-                onCommit={(softness) => patchKeying({ softness })}
-              />
-              <PanelSlider
-                label="Spill cleanup"
-                value={keying.spill}
-                defaultValue={KEYING_DEFAULTS.spill}
-                onCommit={(spill) => patchKeying({ spill })}
-              />
-              <PanelSlider
-                label="Keep shadows"
-                value={keying.shadow}
-                defaultValue={KEYING_DEFAULTS.shadow}
-                onCommit={(shadow) => patchKeying({ shadow })}
-              />
-              {keying.mode === 'combined' ? (
-                <SegmentedControl<'intersect' | 'union'>
-                  options={[
-                    { value: 'intersect', label: 'Intersect' },
-                    { value: 'union', label: 'Union' },
-                  ]}
-                  value={keying.combine}
-                  onChange={(combine) =>
-                    patchKeying({ combine: combine === 'union' ? 'union' : undefined })
-                  }
-                  accessibilityLabel="Combined matte mode"
-                />
-              ) : null}
-            </>
-          ) : null}
-            </>
-          ) : null}
-          <PanelSlider
-            label="Edge"
-            value={current.edge}
-            minimumValue={-2}
-            maximumValue={2}
-            step={0.05}
-            defaultValue={DEFAULT_EDGE}
-            format={(v) => (v === 0 ? 'Auto' : v < 0 ? `Tight ${Math.abs(v).toFixed(1)}` : `Soft ${v.toFixed(1)}`)}
-            onCommit={(edge) => patchMask({ edge })}
-          />
-          <Text style={styles.caption}>
-            Plain background + light on you = cleanest cut.
-          </Text>
-          <PanelSlider
-            label="Light match"
-            value={current.lightMatch}
-            defaultValue={DEFAULT_LIGHT_MATCH}
-            onCommit={(lightMatch) => patchMask({ lightMatch })}
-          />
-          <Text style={styles.caption}>
-            Light match sets the edge light wrap only. Colour match to the background is in
-            Composite below.
-          </Text>
-          <Pressable
-            onPress={() => {
-              hapticSelection();
-              setEdgeDetailOpen((open) => !open);
-            }}
-            accessibilityRole="button"
-            accessibilityLabel="Edge detail"
-            accessibilityState={{ expanded: edgeDetailOpen }}
-            style={styles.disclosureRow}>
-            <Text style={styles.sliderLabel}>Edge detail</Text>
-            <View style={styles.disclosureValue}>
-              <Text style={styles.sliderValue}>{current.edgeDetail ? 'Custom' : 'Auto'}</Text>
-              <Ionicons
-                name={edgeDetailOpen ? 'chevron-up' : 'chevron-down'}
-                size={16}
-                color={colors.labelSecondary}
-              />
-            </View>
-          </Pressable>
-          {edgeDetailOpen
-            ? (() => {
-                const detail = resolvedEdgeDetail(current.edgeDetail, current.lightMatch);
-                return (
-                  <>
-                    <PanelSlider
-                      label="Contract / expand"
-                      value={detail.contract}
-                      minimumValue={-2}
-                      maximumValue={2}
-                      step={0.05}
-                      defaultValue={EDGE_DETAIL_DEFAULTS.contract}
-                      format={(v) =>
-                        v === 0
-                          ? 'Auto'
-                          : v > 0
-                            ? `Contract ${v.toFixed(1)}px`
-                            : `Expand ${Math.abs(v).toFixed(1)}px`
-                      }
-                      onCommit={(v) => patchEdgeDetail('contract', v)}
-                    />
-                    <PanelSlider
-                      label="Soften"
-                      value={detail.soften}
-                      minimumValue={0}
-                      maximumValue={2}
-                      step={0.01}
-                      defaultValue={EDGE_DETAIL_DEFAULTS.soften}
-                      onCommit={(v) => patchEdgeDetail('soften', v)}
-                    />
-                    <PanelSlider
-                      label="Decontaminate"
-                      value={detail.decontaminate}
-                      defaultValue={EDGE_DETAIL_DEFAULTS.decontaminate}
-                      onCommit={(v) => patchEdgeDetail('decontaminate', v)}
-                    />
-                    <PanelSlider
-                      label="Edge snap"
-                      value={detail.snap}
-                      defaultValue={EDGE_DETAIL_DEFAULTS.snap}
-                      onCommit={(v) => patchEdgeDetail('snap', v)}
-                    />
-                    <PanelSlider
-                      label="Light wrap"
-                      value={detail.wrap}
-                      defaultValue={defaultWrapForLightMatch(current.lightMatch)}
-                      format={(v) =>
-                        current.edgeDetail?.wrap === undefined && v === detail.wrap
-                          ? `${Math.round(v * 100)}% · Auto`
-                          : `${Math.round(v * 100)}%`
-                      }
-                      onCommit={(v) => patchEdgeDetail('wrap', v)}
-                    />
-                    <Pressable
-                      onPress={() => {
-                        if (!current.edgeDetail) return;
-                        hapticSelection();
-                        resetEdgeDetail();
-                      }}
-                      disabled={!current.edgeDetail}
-                      accessibilityRole="button"
-                      accessibilityLabel="Reset edge detail"
-                      accessibilityState={{ disabled: !current.edgeDetail }}
-                      style={styles.resetRow}>
-                      <Text
-                        style={[
-                          styles.resetLabel,
-                          !current.edgeDetail && styles.resetLabelDisabled,
-                        ]}>
-                        Reset edge detail
-                      </Text>
-                    </Pressable>
-                  </>
-                );
-              })()
-            : null}
-          <Pressable
-            onPress={() => {
-              hapticSelection();
-              setCompositeOpen((open) => !open);
-            }}
-            accessibilityRole="button"
-            accessibilityLabel="Composite"
-            accessibilityState={{ expanded: compositeOpen }}
-            style={styles.disclosureRow}>
-            <Text style={styles.sliderLabel}>Composite</Text>
-            <View style={styles.disclosureValue}>
-              <Text style={styles.sliderValue}>
-                {current.composite ? 'On' : 'Off'}
-              </Text>
-              <Ionicons
-                name={compositeOpen ? 'chevron-up' : 'chevron-down'}
-                size={16}
-                color={colors.labelSecondary}
-              />
-            </View>
-          </Pressable>
-          {compositeOpen
-            ? (() => {
-                const composite = resolvedCompositeMatch(current.composite);
-                return (
-                  <>
-                    <Text style={styles.caption}>
-                      {current.composite
-                        ? 'Shadow grounds you on the background; colour match tints you toward it. Slide to 0 to turn a stage off.'
-                        : 'Off for this background (it predates shadow/colour match, so its look is unchanged). Move a slider to turn it on.'}{' '}
-                      Light wrap lives in Edge detail.
-                    </Text>
-                    <PanelSlider
-                      label="Shadow"
-                      value={composite.shadow}
-                      defaultValue={COMPOSITE_MATCH_DEFAULTS.shadow}
-                      onCommit={(v) => patchComposite('shadow', v)}
-                    />
-                    <PanelSlider
-                      label="Shadow offset"
-                      value={composite.shadowOffset}
-                      defaultValue={COMPOSITE_MATCH_DEFAULTS.shadowOffset}
-                      onCommit={(v) => patchComposite('shadowOffset', v)}
-                    />
-                    <PanelSlider
-                      label="Color match"
-                      value={composite.colorMatch}
-                      defaultValue={COMPOSITE_MATCH_DEFAULTS.colorMatch}
-                      onCommit={(v) => patchComposite('colorMatch', v)}
-                    />
-                    <Pressable
-                      onPress={() => {
-                        hapticSelection();
-                        resetComposite();
-                      }}
-                      accessibilityRole="button"
-                      accessibilityLabel="Reset composite to subtle defaults"
-                      style={styles.resetRow}>
-                      <Text style={styles.resetLabel}>Reset to subtle defaults</Text>
-                    </Pressable>
-                  </>
-                );
-              })()
-            : null}
-        </>
-      ) : null}
-
       {sectionHeader('quality', 'Quality & cache', studio.previewQualityMode)}
       {openSections.quality ? (
         <>
@@ -1413,301 +1670,15 @@ export function BackgroundPanel({
           <IsolationDiagnostics showCacheControls />
         </>
       ) : null}
-
-      {current ? (
+        </>
+      ) : (
         <>
-          {sectionHeader('person', 'Person')}
-          {openSections.person ? (
-            <>
-          <PersonEffectPicker
-            render={effectLayers[layerIndex]?.render}
-            takeUri={maskTake?.uri}
-            takeDurationSeconds={maskTake?.durationSeconds}
-            onSelectMode={setRenderMode}
-            onPatch={patchRender}
-          />
-          {/* Layer stack: bottom first, tap to edit that layer in
-              the picker above. Add duplicates the selected layer
-              (then change its mode); reorder/remove/opacity/blend
-              act on the selected layer. */}
-          <Text style={styles.label}>
-            Effect layers{effectLayers.length ? ` · ${effectLayers.length}/3` : ''}
+          <Text style={styles.caption}>
+            Turn Mask on, then pick a poster, an ambient background, or your own video or photo.
           </Text>
-          {effectLayers.map((layer, index) => {
-            const meta = PERSON_RENDER_MODE_META.find((m) => m.mode === layer.render.mode);
-            const selected = index === layerIndex;
-            return (
-              <View key={index} style={styles.layerRow}>
-                <Pressable
-                  onPress={() => {
-                    hapticSelection();
-                    setSelectedLayer(index);
-                  }}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Edit layer ${index + 1}, ${meta?.label ?? layer.render.mode}`}
-                  accessibilityState={{ selected }}
-                  style={[styles.layerMain, selected && styles.layerMainSelected]}>
-                  <Text style={styles.pickLabel}>
-                    {index + 1}. {meta?.label ?? layer.render.mode}
-                    {layer.blend !== 'normal' ? ` · ${layer.blend}` : ''}
-                    {layer.opacity < 1 ? ` · ${Math.round(layer.opacity * 100)}%` : ''}
-                  </Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => {
-                    hapticSelection();
-                    commitLayers(withMovedPersonEffectLayer(effectLayers, index, 1));
-                    setSelectedLayer(Math.min(effectLayers.length - 1, index + 1));
-                  }}
-                  disabled={index >= effectLayers.length - 1}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Move layer ${index + 1} up`}
-                  hitSlop={6}>
-                  <Ionicons
-                    name="chevron-up"
-                    size={18}
-                    color={index >= effectLayers.length - 1 ? colors.hairline : colors.labelSecondary}
-                  />
-                </Pressable>
-                <Pressable
-                  onPress={() => {
-                    hapticSelection();
-                    commitLayers(withMovedPersonEffectLayer(effectLayers, index, -1));
-                    setSelectedLayer(Math.max(0, index - 1));
-                  }}
-                  disabled={index === 0}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Move layer ${index + 1} down`}
-                  hitSlop={6}>
-                  <Ionicons
-                    name="chevron-down"
-                    size={18}
-                    color={index === 0 ? colors.hairline : colors.labelSecondary}
-                  />
-                </Pressable>
-                <Pressable
-                  onPress={() => {
-                    hapticSelection();
-                    commitLayers(withoutPersonEffectLayer(effectLayers, index));
-                    setSelectedLayer(0);
-                  }}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Remove layer ${index + 1}`}
-                  hitSlop={6}>
-                  <Ionicons name="trash-outline" size={17} color={colors.labelSecondary} />
-                </Pressable>
-              </View>
-            );
-          })}
-          {effectLayers.length < MAX_PERSON_EFFECT_LAYERS ? (
-            <Pressable
-              onPress={addLayer}
-              accessibilityRole="button"
-              accessibilityLabel="Add effect layer"
-              style={styles.addLayerRow}>
-              <Ionicons name="add-circle-outline" size={18} color={colors.accent} />
-              <Text style={styles.resetLabel}>Add layer</Text>
-            </Pressable>
-          ) : null}
-          {effectLayers[layerIndex] && current.renderLayers ? (
-            <>
-              <PanelSlider
-                label={`Layer ${layerIndex + 1} opacity`}
-                value={effectLayers[layerIndex].opacity}
-                defaultValue={1}
-                onCommit={(opacity) =>
-                  commitLayers(
-                    withPatchedPersonEffectLayer(effectLayers, layerIndex, { opacity }),
-                  )
-                }
-              />
-              <SegmentedControl<PersonEffectBlend>
-                options={PERSON_EFFECT_BLENDS.map((blend) => ({
-                  value: blend,
-                  label: blend[0].toUpperCase() + blend.slice(1),
-                }))}
-                value={effectLayers[layerIndex].blend}
-                onChange={(blend) => {
-                  hapticSelection();
-                  commitLayers(
-                    withPatchedPersonEffectLayer(effectLayers, layerIndex, { blend }),
-                  );
-                }}
-                accessibilityLabel={`Layer ${layerIndex + 1} blend mode`}
-              />
-            </>
-          ) : null}
-            </>
-          ) : null}
+          {cutSection}
         </>
-      ) : null}
-
-      {current?.kind === 'poster' ? (
-        <>
-          {sectionHeader('animation', 'Animated poster')}
-          {openSections.animation ? (
-            <>
-          {/* Own section: animate
-              switch, speed slider (snaps to 1.00x) and the beat
-              toggle — beat-sync on loop plates, beat pulse on
-              still posters — plus the still-poster drift controls. */}
-          {(() => {
-            const poster = current.poster ?? DEFAULT_POSTER_ANIMATION;
-            const loopSeconds = posterLoopSeconds(current);
-            const isLoopPlate = loopSeconds !== undefined;
-            const animateOn = pendingAnimate ?? posterAnimationOn(poster);
-            const beatSync = poster.beatSync === true && isLoopPlate;
-            return (
-              <>
-                <AnimateSwitch
-                    value={animateOn}
-                    captionOn={
-                      isLoopPlate
-                        ? 'Loop playing — speed controls it. Ambient video unaffected.'
-                        : undefined
-                    }
-                    captionOff={
-                      isLoopPlate
-                        ? 'Loop frozen on its poster frame. Ambient video unaffected.'
-                        : undefined
-                    }
-                    onChange={(next) => {
-                      // Preview morph (still AND loop plates):
-                      // live amount 0->1 / 1->0 over the bloom at
-                      // rAF rate, scoped to this panel's takes;
-                      // export omits the amount and plays the
-                      // native per-run bloom from the bool.
-                      // Reduce Motion: instant, bool only.
-                      const bloom =
-                        clampBloomSeconds(poster.bloomSeconds) ??
-                        POSTER_BLOOM_DEFAULT_SECONDS;
-                      const takeIds = applyToAll ? null : [selectedTake!.id];
-                      if (reducedMotion) {
-                        pendingOffPatchRef.current = null;
-                        setPendingAnimate(null);
-                        cancelPosterAnimationMorph();
-                        patchPoster({ animate: next });
-                      } else if (next) {
-                        // On patches immediately (payload gains
-                        // the loop video / shader layer) and the
-                        // amount ramps from the held 0. Reversing
-                        // a pending off needs no patch — stored
-                        // config never flipped.
-                        const reversingPendingOff = pendingOffPatchRef.current !== null;
-                        pendingOffPatchRef.current = null;
-                        setPendingAnimate(null);
-                        if (!reversingPendingOff) patchPoster({ animate: true });
-                        startPosterAnimationMorph(true, bloom, { takeIds });
-                      } else {
-                        // Off defers the patch until the amount
-                        // lands at 0 (see pendingAnimate above).
-                        setPendingAnimate(false);
-                        pendingOffPatchRef.current = () =>
-                          patchPoster({ animate: false });
-                        startPosterAnimationMorph(false, bloom, {
-                          takeIds,
-                          onComplete: () => {
-                            pendingOffPatchRef.current?.();
-                            pendingOffPatchRef.current = null;
-                            setPendingAnimate(null);
-                          },
-                        });
-                      }
-                    }}
-                  />
-                {animateOn ? (
-                  <PanelSlider
-                    label="Animation speed"
-                    value={poster.speed ?? 1}
-                    minimumValue={LOOP_SPEED_MIN}
-                    maximumValue={LOOP_SPEED_MAX}
-                    step={0.01}
-                    defaultValue={1}
-                    snapValue={1}
-                    format={(v) => {
-                      if (!beatSync || loopSeconds === undefined) return `${v.toFixed(2)}x`;
-                      const effective = loopSpeedForPoster(
-                        { speed: v, beatSync: true },
-                        loopSeconds,
-                      );
-                      return `${effective.toFixed(2)}x · ${Math.round(loopBeats(effective, loopSeconds))} beats`;
-                    }}
-                    // PanelSlider's snapValue magnet commits
-                    // exactly 1 inside its snap radius — one
-                    // threshold, owned by the slider.
-                    onCommit={(speed) => patchPoster({ speed })}
-                  />
-                ) : null}
-                {isLoopPlate && animateOn ? (
-                  <>
-                    <ToggleRow
-                      label={`Beat-sync loop · assumed ${ASSUMED_BEAT_BPM} BPM`}
-                      value={beatSync}
-                      onChange={(next) => patchPoster({ beatSync: next })}
-                    />
-                    {beatSync ? (
-                      <Text style={styles.caption}>
-                        Loop spans a whole number of beats on the assumed grid — effective
-                        speed shown above.
-                      </Text>
-                    ) : null}
-                  </>
-                ) : null}
-                {!isLoopPlate && animateOn ? (
-                  <>
-                    <PanelSlider
-                      label="Drift"
-                      value={poster.drift}
-                      defaultValue={DEFAULT_POSTER_ANIMATION.drift}
-                      onCommit={(drift) => patchPoster({ drift })}
-                    />
-                    <PanelSlider
-                      label="Element drift"
-                      value={poster.elementDrift}
-                      defaultValue={DEFAULT_POSTER_ANIMATION.elementDrift}
-                      onCommit={(elementDrift) => patchPoster({ elementDrift })}
-                    />
-                    <ToggleRow
-                      label="Grain + light sweep"
-                      value={poster.grainLightSweep}
-                      onChange={(grainLightSweep) => patchPoster({ grainLightSweep })}
-                    />
-                  </>
-                ) : null}
-                {animateOn ? (
-                  <>
-                    {/* Beat pulse on still AND loop plates alike:
-                        native pulses any poster plate once the
-                        payload carries bpm/beatOffsetSeconds
-                        (backgrounds.ts beatPulseTiming). */}
-                    <ToggleRow
-                      label={`Beat pulse · assumed ${ASSUMED_BEAT_BPM} BPM`}
-                      value={poster.beatPulse}
-                      onChange={(beatPulse) => patchPoster({ beatPulse })}
-                    />
-                    {poster.beatPulse ? (
-                      <>
-                        <Text style={styles.caption}>
-                          Pulses from the start of the cut on the assumed grid — your
-                          song&apos;s tempo isn&apos;t measured yet.
-                        </Text>
-                        <PanelSlider
-                          label="Pulse amount"
-                          value={poster.beatPulseAmount}
-                          defaultValue={DEFAULT_POSTER_ANIMATION.beatPulseAmount}
-                          onCommit={(beatPulseAmount) => patchPoster({ beatPulseAmount })}
-                        />
-                      </>
-                    ) : null}
-                  </>
-                ) : null}
-              </>
-            );
-          })()}
-            </>
-          ) : null}
-        </>
-      ) : null}
+      )}
     </View>
   );
 }
@@ -1936,7 +1907,7 @@ function ToggleRow({
 const styles = StyleSheet.create({
   caption: { fontSize: 13, color: colors.labelSecondary, marginTop: spacing.sm },
   warning: { fontSize: 13, color: colors.danger, marginTop: spacing.sm, lineHeight: 17 },
-  compareRow: { flexDirection: 'row', gap: spacing.sm },
+  compareRow: { flexDirection: 'row', gap: spacing.sm, marginTop: spacing.lg },
   compareChip: {
     flex: 1,
     minHeight: 36,
@@ -1965,7 +1936,7 @@ const styles = StyleSheet.create({
     marginTop: spacing.lg,
     marginBottom: spacing.sm,
   },
-  grid: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
+  grid: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm, marginTop: spacing.md },
   tileWrap: { width: '31.5%' },
   tile: {
     aspectRatio: 3 / 4,
@@ -2047,7 +2018,16 @@ const styles = StyleSheet.create({
   pickButtonSelected: { borderColor: colors.accent },
   pickThumb: { width: 22, height: 22, borderRadius: 6 },
   pickLabel: { fontSize: 13, fontWeight: '600', color: colors.label, flexShrink: 1 },
-  keyDot: { width: 16, height: 16, borderRadius: 8 },
+  enableRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.md,
+    minHeight: 44,
+  },
+  enableText: { flex: 1 },
+  enableLabel: { fontSize: 17, fontWeight: '600', color: colors.label },
+  categoryRow: { marginTop: spacing.md },
   sliderBlock: { marginTop: spacing.md },
   disclosureRow: {
     flexDirection: 'row',

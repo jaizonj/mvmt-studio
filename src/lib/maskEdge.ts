@@ -191,7 +191,7 @@ export function edgeFromLegacyFeather(feather: unknown): number {
 export const MASK_LEVELS = { black: 0.08, white: 0.82, coreWhite: 0.55 } as const;
 
 /**
- * AI subject isolation quality mode (docs/audits/ai-isolation-
+ * Person isolation quality mode (docs/audits/ai-isolation-
  * segmentation.md). The recipe itself (fps/quality) lives in
  * matteCache.ts PERSON_MASK_RECIPE — personMasks.ts prepares
  * with it, backgrounds.ts emits it as maskFps/maskQuality on

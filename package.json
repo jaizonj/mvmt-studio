@@ -67,7 +67,6 @@
     "test:matte-cache": "tsc --ignoreConfig src/lib/matteCache.ts --outDir tests/.build-matte-cache --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/matte-cache.test.cjs",
     "test:mask-temporal": "tsc --ignoreConfig src/lib/maskTemporal.ts --outDir tests/.build-mask-temporal --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/mask-temporal.test.cjs",
     "test:poster-stencil": "tsc --ignoreConfig src/lib/posterStencil.ts --outDir tests/.build-poster-stencil --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/poster-stencil.test.cjs",
-    "test:chroma-key": "tsc --ignoreConfig src/lib/chromaKey.ts --outDir tests/.build-chroma-key --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/chroma-key.test.cjs",
     "test:framing": "tsc --ignoreConfig src/lib/framing.ts --outDir tests/.build-framing --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/framing.test.cjs",
     "test:audioregion": "tsc --ignoreConfig src/lib/audioRegion.ts --outDir tests/.build-audioregion --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/audio-region.test.cjs",
     "test:background-kinds": "tsc --ignoreConfig src/lib/backgroundKinds.ts --outDir tests/.build-background-kinds --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/background-kinds.test.cjs",

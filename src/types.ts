@@ -1,14 +1,12 @@
 import type { CameraType } from 'expo-camera';
 
 import type { BackgroundCompositeConfig } from './lib/compositeMatch';
-import type { KeyingConfig } from './lib/chromaKey';
 import type { EdgeDetail } from './lib/maskEdge';
 import type { MixMasterStageSettings } from './lib/mixMasterCurve';
 import type { KeyframeTracks } from './lib/keyframes';
 import type { PersonEffectLayer, PersonRenderConfig } from './lib/posterStencil';
 
 export type { BackgroundCompositeConfig } from './lib/compositeMatch';
-export type { KeyingConfig, KeyingMode } from './lib/chromaKey';
 export type { EdgeDetail } from './lib/maskEdge';
 export type { Keyframe, KeyframeEasing, KeyframeParam, KeyframeTracks } from './lib/keyframes';
 export type {
@@ -130,7 +128,7 @@ export interface TakeBackground {
   name?: string;
   /** Solid colour (#RRGGBB) for kind 'solid'; for 'transparent' the
    *  solid colour exports fall back to (MP4 carries no alpha — the
-   *  checkerboard is preview-only, chosen in BackgroundPanel). */
+   *  checkerboard is preview-only, chosen in MaskPanel). */
   color?: string;
   /** Two-colour gradient plate (kind 'gradient'), #RRGGBB pair. */
   gradientStart?: string;
@@ -158,7 +156,7 @@ export interface TakeBackground {
   /** Pro edge overrides (contract/soften/decontaminate/snap/wrap,
    *  src/lib/maskEdge.ts EdgeDetail), SPARSE: absent field =
    *  spec default, absent object = untouched edge (byte-identical
-   *  stored config + payload). Set from BackgroundPanel's
+   *  stored config + payload). Set from MaskPanel's
    *  "Edge detail" disclosure; sanitized in sanitizeTakeBackground. */
   edgeDetail?: EdgeDetail;
   /** Pro compositing match (contact/ambient shadow + shadow
@@ -167,7 +165,7 @@ export interface TakeBackground {
    *  stored backgrounds keep their look. PRESENT = opted in
    *  (new backgrounds stamp the defaults explicitly; absent
    *  fields inside resolve to shadow 0.35 / offset 0.35 /
-   *  colorMatch 0.3). Set from BackgroundPanel's "Composite"
+   *  colorMatch 0.3). Set from MaskPanel's "Composite"
    *  disclosure; sanitized in sanitizeTakeBackground. Light
    *  wrap stays in edgeDetail.wrap / lightMatch. */
   composite?: BackgroundCompositeConfig;
@@ -186,11 +184,6 @@ export interface TakeBackground {
    *  layer for older builds; the payload builder collapses an
    *  equivalent one-layer stack back to the legacy `render` block. */
   renderLayers?: PersonEffectLayer[];
-  /** Matte engine for this background (src/lib/chromaKey.ts):
-   *  absent = AI person segmentation; 'chroma' = colour key
-   *  only (no AI mask prepared/read); 'combined' = chroma
-   *  intersect/union AI. Sparse — only non-default fields. */
-  keying?: KeyingConfig;
 }
 
 /**
@@ -198,7 +191,7 @@ export interface TakeBackground {
  * background plate happens to be selected. Switching plates (or
  * clearing the plate to None) must never reset them; they are
  * mirrored into TakeBackground's edge/lightMatch/edgeDetail/
- * composite/keying fields on write so the existing panel and
+ * composite fields on write so the existing panel and
  * payload keep reading one shape, and resolveTakeEffects
  * (src/lib/backgrounds.ts) prefers this object when present.
  * Absent on a take = the background's embedded values (legacy
@@ -214,8 +207,6 @@ export interface TakeMaskSettings {
   /** Compositing match; absent = OFF (legacy look), present
    *  = defaults fill absent fields. See compositeMatch.ts. */
   composite?: BackgroundCompositeConfig;
-  /** Matte engine; absent = AI person segmentation. */
-  keying?: KeyingConfig;
 }
 
 /**
@@ -379,7 +370,7 @@ export interface Take {
   /**
    * This take's own mask settings (see TakeMaskSettings).
    * Undefined = read the background's embedded edge/lightMatch/
-   * edgeDetail/composite/keying (every pre-stack take), or the
+   * edgeDetail/composite (every pre-stack take), or the
    * defaults with no background. Written by the store alongside
    * the background mirror; survives plate switches and None.
    */

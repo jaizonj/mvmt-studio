@@ -1050,25 +1050,18 @@ test('maskRequiredTakeIds: background, masked mode/kind, plain, hard-cut mode', 
     maskRequiredTakeIds([clip('a'), clip('b', { transitionBackgroundMode: 'continuity' })]),
     [],
   );
-  // Chroma-only keying reads no AI mask (colour-derived matte,
-  // also serves split/occlusion): no prepare, no export gate.
-  // Combined still needs it; a background-less neighbour in a
-  // masked window still needs its own.
-  const chromaBg = { background: { keying: { mode: 'chroma' } } };
-  assert.deepEqual(maskRequiredTakeIds([clip('a', chromaBg), clip('b')]), []);
+  // Migration: a legacy background carrying the removed
+  // `keying` field still reads the person-isolation mask —
+  // the field is ignored, never suppresses prepare/gate, on
+  // the clip itself or either side of a masked window.
+  const legacyBg = { background: { keying: { mode: 'chroma', keyColor: '#00FF00' } } };
+  assert.deepEqual(maskRequiredTakeIds([clip('a', legacyBg), clip('b')]), ['a']);
   assert.deepEqual(
     maskRequiredTakeIds([
-      clip('a', { background: { keying: { mode: 'combined' } } }),
-      clip('b'),
-    ]),
-    ['a'],
-  );
-  assert.deepEqual(
-    maskRequiredTakeIds([
-      clip('a', chromaBg),
+      clip('a', legacyBg),
       clip('b', { ...win, transitionInStyleKind: 'occlusion-wipe' }),
     ]),
-    ['b'],
+    ['a', 'b'],
   );
   // Deduped, clip order, missing takeId skipped.
   assert.deepEqual(

@@ -36,7 +36,9 @@ const {
   hasDormantPersonEffect,
   lookParamsForTake,
   resolveTakeEffects,
+  sanitizeTakeBackground,
   sanitizeTakeEffectsFields,
+  sanitizeTakeMask,
   sanitizeTakeLook,
   takeEffectsPatchFromTake,
   takeNeedsPersonMask,
@@ -232,4 +234,43 @@ test('payload mask owner wins over a diverged embedded mirror', () => {
   const payload = backgroundRequestForTake(diverged);
   assert.equal(payload.edge, 0.9);
   assert.equal(payload.lightMatch, 0.6);
+});
+
+test('migration: legacy background/mask keying is ignored and dropped, mask still required', () => {
+  // Old project shape: the removed colour-key config rode both
+  // the plate and the take mask. Person isolation is the only
+  // matte path now — the field must load, be dropped on
+  // sanitize, and never suppress mask preparation or the payload.
+  const legacyKeying = { mode: 'chroma', keyColor: '#00FF00', tolerance: 0.5 };
+  const old = take('old', {
+    background: plate({ edge: 0.6, lightMatch: 0.3, keying: legacyKeying }),
+    mask: { edge: 0.6, lightMatch: 0.3, keying: { mode: 'combined', combine: 'union' } },
+  });
+
+  const bg = sanitizeTakeBackground(old.background);
+  assert.ok(bg, 'legacy background still loads');
+  assert.equal('keying' in bg, false);
+  assert.equal(bg.edge, 0.6);
+
+  const mask = sanitizeTakeMask(old.mask);
+  assert.equal('keying' in mask, false);
+  const fields = sanitizeTakeEffectsFields(old);
+  assert.equal('keying' in fields.mask, false);
+
+  const effects = resolveTakeEffects(old);
+  assert.equal('keying' in effects.background, false);
+  assert.equal('keying' in effects.mask, false);
+  assert.equal(takeNeedsPersonMask(old), true);
+
+  const payload = backgroundRequestForTake(old);
+  assert.ok(payload, 'payload still built for legacy take');
+  assert.equal('keying' in payload, false);
+  assert.equal(payload.edge, 0.6);
+  assert.ok(payload.maskFps > 0, 'person-isolation recipe rides the payload');
+
+  // An edit round-trip must not resurrect/re-save the field.
+  const edited = applyTakeEffectsToTake(old, { background: plate() });
+  assert.equal('keying' in edited.background, false);
+  assert.equal('keying' in edited.mask, false);
+  assert.equal(takeNeedsPersonMask(edited), true);
 });
