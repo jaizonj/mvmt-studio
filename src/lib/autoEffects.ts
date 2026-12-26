@@ -1,4 +1,6 @@
 import {
+  sanitizeBackgroundOpacity,
+  sanitizeCloneTakeId,
   sanitizeMaskEffect,
   sanitizeOutlineOnly,
   sanitizeTransitionIn,
@@ -56,7 +58,8 @@ export type AutoEffectPresetId =
   | 'doodle-pop'
   | 'freeze-frame'
   | 'sparkle'
-  | 'inset-flash';
+  | 'inset-flash'
+  | 'clone-pop';
 
 /** One step of a preset's transition combo (cycled by boundary). */
 export interface AutoEffectTransitionStep {
@@ -255,6 +258,24 @@ export const AUTO_EFFECT_PRESETS: readonly AutoEffectPreset[] = [
     ],
     outlinePattern: ['recursive-inset', 'halftone', 'duotone', 'inset-clone'],
   },
+  {
+    // Clone vibe: the person multiplies per cut over the
+    // original room — twin, triple, flipped mirror, then the
+    // offset echo trail — with flash/split/mirror boundaries.
+    id: 'clone-pop',
+    label: 'Clone Pop',
+    blurb: 'Twin, triple and mirror clones of you, cut to cut',
+    shuffleFrequency: 'fast',
+    lookId: 'vivid',
+    rhythmModeId: 'fast-cuts',
+    transitionPattern: [
+      { kind: 'flash-burst', durationFrames: 6, intensity: 0.85, easing: 'snap' },
+      { kind: 'split-wipe', durationFrames: 12, intensity: 0.8, direction: 'left' },
+      { kind: 'mirror-flip', durationFrames: 10, intensity: 0.75 },
+      { kind: 'echo-ghost', durationFrames: 15, intensity: 0.7 },
+    ],
+    outlinePattern: ['twin-clone', 'triple-clone', 'mirror-clone', 'echo-clone'],
+  },
 ];
 
 export function isAutoEffectPresetId(value: unknown): value is AutoEffectPresetId {
@@ -373,6 +394,16 @@ export function applyAutoEffectPreset(
       if (existingOutlineOnly) next.outlineOnly = true;
       else delete next.outlineOnly;
     }
+
+    // Plate opacity override + clone source are the user's
+    // per-cut choices: presets never write them, but junk must
+    // not ride through an apply either.
+    const backgroundOpacity = sanitizeBackgroundOpacity(segment.backgroundOpacity);
+    if (backgroundOpacity !== undefined) next.backgroundOpacity = backgroundOpacity;
+    else delete next.backgroundOpacity;
+    const cloneTakeId = sanitizeCloneTakeId(segment.cloneTakeId);
+    if (cloneTakeId) next.cloneTakeId = cloneTakeId;
+    else delete next.cloneTakeId;
 
     return next;
   });

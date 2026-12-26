@@ -379,6 +379,36 @@ struct CompositeClipBackgroundRecord: Record {
   @Field
   var backgroundFit: String? = nil
 
+  /// Background plate opacity 0..1 (2026-12-26 clone+opacity
+  /// contract): the plate blends over the clip's original
+  /// frame at this alpha BEFORE the person composite, so a
+  /// faded plate lets the room show through behind the sharp
+  /// masked person. Absent = 1 (JS omits it at 1, untouched
+  /// payloads byte-identical). Per-clip subject setting, not
+  /// background identity — but the shared continuity plate is
+  /// only used when both sides are opaque (renderTransition).
+  @Field
+  var backgroundOpacity: Double? = nil
+
+  /// Clone-from-another-take (clone person modes): the take
+  /// whose masked person fills the extra copies + its current
+  /// file URI, resolved JS-side. Absent = copies of the
+  /// clip's own person. Native samples the clone at this
+  /// clip's source time (cloneSubject below) and reads its
+  /// precomputed mask under cloneTakeId; any failure drops
+  /// back to own-person copies.
+  @Field
+  var cloneTakeId: String? = nil
+
+  @Field
+  var cloneUri: String? = nil
+
+  /// Clamped plate opacity; absent/non-finite = opaque.
+  var resolvedBackgroundOpacity: Double {
+    guard let backgroundOpacity, backgroundOpacity.isFinite else { return 1 }
+    return max(0, min(1, backgroundOpacity))
+  }
+
   /// Mask Edge slider, -2 (tight) .. +2 (soft), default 0. The
   /// poster/stencil stage resolves it to choke/feather radii via
   /// MaskEdgeResolved (MaskEdgeQuality.swift); the legacy feather
@@ -1081,6 +1111,11 @@ final class MvmtTransitionRenderer {
     if plateMisses.count > 512 { plateMisses.removeAll() }
     plateMisses[key] = Date()
   }
+  /// Clone-take asset metadata (duration + natural size +
+  /// preferred transform) by URI: sandbox take files are
+  /// immutable, so this never invalidates; capped like the
+  /// negative cache. Guarded by cacheLock.
+  private var cloneMetaCache: [String: (duration: Double, naturalSize: CGSize, preferredTransform: CGAffineTransform)] = [:]
 
   // Weak registry so a memory warning can purge every live
   // renderer's retained graphs (AdaptivePreviewQuality observer).
@@ -1103,6 +1138,9 @@ final class MvmtTransitionRenderer {
     maskCache.purge()
     backgroundImageCache.purge()
     videoFrameCache.purge()
+    cacheLock.lock()
+    cloneMetaCache.removeAll()
+    cacheLock.unlock()
   }
 
   static func purgeAllCaches() {
@@ -1426,9 +1464,24 @@ final class MvmtTransitionRenderer {
       ? max(0, seconds - clip.posterRunStartSeconds)
       : clip.backgroundClockContinuous || (background.loopSeconds ?? 0) > 0
         ? seconds : max(0, seconds - clip.clipStartSeconds)
-    let plate = backgroundImage(
+    var plate = backgroundImage(
       background, clockSeconds: clock, extent: extent, slotSide: slot,
       sourceFrame: frame, forExport: forExport, tier: tier)
+    // Background opacity: plate over the ORIGINAL frame,
+    // before shadow/colour-match/person composite — everything
+    // downstream (plate stats, contact shadow, light wrap,
+    // StagedClip.background for continuity) reads the blended
+    // plate the viewer actually sees. Premultiplied alpha
+    // scale + over is the exact mix; opacity 1 (absent) adds
+    // no graph node, untouched clips render byte-identically.
+    // On the exact-original outline plate this is the identity
+    // (plate == frame), so outline/clone cuts are unaffected.
+    let backgroundOpacity = background.resolvedBackgroundOpacity
+    if backgroundOpacity < 0.999 {
+      plate = alphaScaled(
+        plate, factor: backgroundOpacity, slot: "bgOpacity|\(slot)")
+        .composited(over: frame).cropped(to: extent)
+    }
     // Pro compositing match (CompositeMatch.swift): plate
     // statistics (16x16 downsample, cached per plate identity
     // + 0.5s plate-clock bucket) drive the person's colour-
@@ -1444,6 +1497,7 @@ final class MvmtTransitionRenderer {
       ? proCompositor.plateStats(
         plate: plate,
         cacheKey: background.continuityIdentity
+          + "|op\(Int((backgroundOpacity * 20).rounded()))"
           + "|\(clock.isFinite ? Int(floor(min(86_400, max(0, clock)) * 2)) : 0)"
           + "|\(Int(extent.width))x\(Int(extent.height))"
           + "|\(background.transparentPreview ?? false)|\(forExport)",
@@ -1464,10 +1518,16 @@ final class MvmtTransitionRenderer {
     // recovered head/feet.
     var subject = placementRecovers ? fullFrame : frame
     var placedMask = mask
+    // Placement + counter-parallax transforms, replayed onto a
+    // clone-from-another-take subject below so both persons
+    // ride the same framing (the clone layout then anchors
+    // copies by centroid, PosterStencil stagedClone).
+    var subjectTransforms: [CGAffineTransform] = []
     if personScale != 1 || personDX != 0 || personDY != 0 {
       let transform = Self.aboutCenter(
         extent: extent, scale: personScale,
         translation: CGPoint(x: personDX, y: personDY))
+      subjectTransforms.append(transform)
       subject = subject.transformed(by: transform)
       placedMask = placedMask?.transformed(by: transform).cropped(to: extent)
     }
@@ -1498,6 +1558,7 @@ final class MvmtTransitionRenderer {
           extent: extent,
           scale: anim.legacy ? 1.02 : CGFloat(1 + 0.02 * anim.amount),
           translation: CGPoint(x: -drift.width * 0.35, y: -drift.height * 0.35))
+        subjectTransforms.append(counter)
         subject = subject.transformed(by: counter)
         placedMask = placedMask?.transformed(by: counter).cropped(to: extent)
       }
@@ -1582,6 +1643,29 @@ final class MvmtTransitionRenderer {
       var accumulated = groundedPlate
       var topForeground: CIImage?
       var stagedAny = false
+      // Clone-from-another-take: sampled once per staged clip
+      // (only when a clone mode is in the stack and JS sent a
+      // clone source), replaying the subject placement /
+      // counter-parallax transforms. Nil = own-person copies.
+      // Colour match is not applied to the clone (the plate
+      // stats describe the main subject's match); the clone
+      // renders as filmed.
+      var cloneSubject: (foreground: CIImage, mask: CIImage)?
+      if effectLayers.contains(where: {
+        ["twin-clone", "triple-clone", "mirror-clone"]
+          .contains($0.render.mode)
+      }), let sampled = cloneTakeSubject(
+        clip: clip, background: background, seconds: seconds,
+        extent: extent)
+      {
+        var cloneFg = sampled.foreground
+        var cloneMask = sampled.mask
+        for transform in subjectTransforms {
+          cloneFg = cloneFg.transformed(by: transform).cropped(to: extent)
+          cloneMask = cloneMask.transformed(by: transform).cropped(to: extent)
+        }
+        cloneSubject = (cloneFg, cloneMask)
+      }
       for (index, layer) in effectLayers.enumerated() {
         guard let styled = posterStencil.staged(
           foreground: subject, mask: finalMask, background: accumulated,
@@ -1593,6 +1677,8 @@ final class MvmtTransitionRenderer {
           // beat grid's offset is expressed in) + bpm if sent.
           timeSeconds: clock, bpm: background.poster?.bpm,
           beatOffsetSeconds: background.poster?.beatOffsetSeconds ?? 0,
+          cloneForeground: cloneSubject?.foreground,
+          cloneMask: cloneSubject?.mask,
           extent: extent)
         else { continue }
         stagedAny = true
@@ -1849,6 +1935,183 @@ final class MvmtTransitionRenderer {
         y: sourceExtent.height / rawMask.extent.height))
     let placedMask = atSource.transformed(by: ciTransform)
     return (cropToExtent ? placedMask.cropped(to: extent) : placedMask, true)
+  }
+
+  /// Clone-from-another-take subject (clone person modes):
+  /// the other take's frame + raw matte in canvas space,
+  /// sampled at THIS clip's source time — takes share the
+  /// song region, so the clone performs the same song moment
+  /// (the clone take's own sync calibration is not applied;
+  /// JS contract in src/lib/edl.ts). Frame and matte sample
+  /// the same 1/30s bucket (floor, pure function of source
+  /// time — preview and export request the identical pair),
+  /// wrapping modulo the clone asset's duration like a user
+  /// video plate when the clone take is shorter. Placement
+  /// is the builder's aspect-fill (AspectFraming.clipTransform
+  /// over the clone track's preferred transform), so the raw
+  /// matte rides the same ciTransform as the raw frame and
+  /// the two stay registered at any orientation. Decoded
+  /// frames cache per bucket in videoFrameCache; asset
+  /// metadata caches per URI. Any failure — missing/self
+  /// reference, undecodable file, no mask cache, no-person
+  /// guard — returns nil and the clone modes duplicate the
+  /// clip's own person instead. Never black, never a hole.
+  private func cloneTakeSubject(
+    clip: MvmtClipLayerDescriptor,
+    background: CompositeClipBackgroundRecord,
+    seconds: Double,
+    extent: CGRect
+  ) -> (foreground: CIImage, mask: CIImage)? {
+    guard let cloneTakeId = background.cloneTakeId,
+      !cloneTakeId.isEmpty, cloneTakeId != clip.takeId,
+      let cloneUri = background.cloneUri, !cloneUri.isEmpty,
+      extent.width > 0, extent.height > 0
+    else { return nil }
+    if plateMissed("clone|\(cloneUri)") { return nil }
+
+    // Asset metadata, cached per URI (immutable sandbox file).
+    let meta: (duration: Double, naturalSize: CGSize, preferredTransform: CGAffineTransform)
+    cacheLock.lock()
+    let cachedMeta = cloneMetaCache[cloneUri]
+    cacheLock.unlock()
+    if let cachedMeta {
+      meta = cachedMeta
+    } else {
+      let asset = AVURLAsset(url: Self.resolveURL(cloneUri))
+      var loaded: (duration: Double, naturalSize: CGSize, preferredTransform: CGAffineTransform)?
+      let loadException = MvmtExceptionGuard.catching {
+        if let track = asset.tracks(withMediaType: .video).first {
+          loaded = (
+            asset.duration.seconds, track.naturalSize,
+            track.preferredTransform)
+        }
+      }
+      guard loadException == nil, let loaded,
+        loaded.naturalSize.width.isFinite,
+        loaded.naturalSize.height.isFinite,
+        loaded.naturalSize.width > 0, loaded.naturalSize.height > 0,
+        loaded.naturalSize.width <= 8192,
+        loaded.naturalSize.height <= 8192
+      else {
+        notePlateMiss("clone|\(cloneUri)")
+        return nil
+      }
+      meta = loaded
+      cacheLock.lock()
+      if cloneMetaCache.count > 64 { cloneMetaCache.removeAll() }
+      cloneMetaCache[cloneUri] = meta
+      cacheLock.unlock()
+    }
+
+    let sourceTime = PersonMaskEngine.sourceTime(
+      segmentSourceStart: clip.sourceStartSeconds,
+      compositionTime: seconds,
+      segmentCompStart: clip.clipStartSeconds,
+      speed: clip.speed)
+    guard sourceTime.isFinite else { return nil }
+    let bucket = Int(
+      max(-3_600_000, min(3_600_000, (max(0, sourceTime) * 30).rounded(.down))))
+    var sample = Double(bucket) / 30
+    if meta.duration.isFinite, meta.duration > 0.2, sample >= meta.duration {
+      sample = sample.truncatingRemainder(dividingBy: meta.duration)
+    }
+
+    // Matte first (cheap cache read): no usable clone matte
+    // means own-person copies, so don't decode a frame either.
+    guard
+      let provider = PersonMaskEngine.provider(
+        takeUri: cloneUri, takeId: cloneTakeId,
+        fps: background.maskFps, quality: background.maskQuality,
+        maskShortEdge: background.maskShortEdge),
+      let rawMask = provider.maskImage(atSourceTime: sample),
+      rawMask.extent.width.isFinite, rawMask.extent.height.isFinite,
+      rawMask.extent.width > 0, rawMask.extent.height > 0,
+      rawMask.extent.width <= 8192, rawMask.extent.height <= 8192
+    else { return nil }
+    let coverage = provider.coverage(atSourceTime: sample)
+    if coverage.current < Self.maskCoverageFloor,
+      coverage.smoothed < Self.maskCoverageSmoothedFloor
+    {
+      return nil
+    }
+
+    // Placed frame, cached per bucket + canvas size. Decode
+    // RAW (no preferred transform) so frame and matte share
+    // raw-source coordinates; placement applies orientation.
+    let frameKey = "clone|\(cloneUri)|\(bucket)|\(Int(extent.width))x\(Int(extent.height))"
+    let placedFrame: CIImage
+    if let cached = videoFrameCache.get(frameKey) {
+      placedFrame = cached
+    } else {
+      let asset = AVURLAsset(url: Self.resolveURL(cloneUri))
+      let generator = AVAssetImageGenerator(asset: asset)
+      generator.appliesPreferredTrackTransform = false
+      // Fit-inside box at the canvas long edge: covers the
+      // aspect-fill placement without decoding full 4K.
+      let longEdge = max(extent.width, extent.height)
+      generator.maximumSize = CGSize(width: longEdge, height: longEdge)
+      generator.requestedTimeToleranceBefore = CMTime(
+        seconds: 0.02, preferredTimescale: 600)
+      generator.requestedTimeToleranceAfter = CMTime(
+        seconds: 0.02, preferredTimescale: 600)
+      var decoded: CGImage?
+      let decodeException = MvmtExceptionGuard.catching {
+        decoded = try? generator.copyCGImage(
+          at: CMTime(seconds: sample, preferredTimescale: 600),
+          actualTime: nil)
+      }
+      guard decodeException == nil, let cgImage = decoded,
+        cgImage.width > 0, cgImage.height > 0,
+        cgImage.width <= 8192, cgImage.height <= 8192
+      else { return nil }
+      // Scale the decode back to natural extent (affine, lazy)
+      // so the builder transform below sees natural coords.
+      let naturalExtent = CGRect(origin: .zero, size: meta.naturalSize)
+      let atNatural = CIImage(cgImage: cgImage).transformed(
+        by: CGAffineTransform(
+          scaleX: naturalExtent.width / CGFloat(cgImage.width),
+          y: naturalExtent.height / CGFloat(cgImage.height)))
+      let displayRect = naturalExtent.applying(meta.preferredTransform)
+      let displaySize = CGSize(
+        width: abs(displayRect.width), height: abs(displayRect.height))
+      guard displaySize.width > 0, displaySize.height > 0 else { return nil }
+      let avTransform = AspectFraming.clipTransform(
+        preferredTransform: meta.preferredTransform,
+        displayRect: displayRect, displaySize: displaySize,
+        canvasSize: extent.size, person: AspectFraming.PersonTransform())
+      let ciTransform = Self.ciTransform(
+        avTransform: avTransform, sourceExtent: naturalExtent,
+        renderSize: extent.size)
+      placedFrame = atNatural.transformed(by: ciTransform)
+        .cropped(to: extent)
+      videoFrameCache.set(
+        frameKey, placedFrame,
+        estimatedBytes: MvmtByteCache<CIImage>.rgbaBytes(
+          width: Double(cgImage.width), height: Double(cgImage.height)))
+    }
+
+    // Matte: stored raw-source coordinates at stored size —
+    // scale onto the natural extent, ride the same placement.
+    let naturalExtent = CGRect(origin: .zero, size: meta.naturalSize)
+    let displayRect = naturalExtent.applying(meta.preferredTransform)
+    let displaySize = CGSize(
+      width: abs(displayRect.width), height: abs(displayRect.height))
+    guard displaySize.width > 0, displaySize.height > 0 else { return nil }
+    let avTransform = AspectFraming.clipTransform(
+      preferredTransform: meta.preferredTransform,
+      displayRect: displayRect, displaySize: displaySize,
+      canvasSize: extent.size, person: AspectFraming.PersonTransform())
+    let ciTransform = Self.ciTransform(
+      avTransform: avTransform, sourceExtent: naturalExtent,
+      renderSize: extent.size)
+    let placedMask = rawMask
+      .transformed(
+        by: CGAffineTransform(
+          scaleX: naturalExtent.width / rawMask.extent.width,
+          y: naturalExtent.height / rawMask.extent.height))
+      .transformed(by: ciTransform)
+      .cropped(to: extent)
+    return (placedFrame, placedMask)
   }
 
   /// Moving-poster parallax drift vector at a plate-clock time
@@ -2789,9 +3052,14 @@ final class MvmtTransitionRenderer {
         // plate would drop it for the window and pop at the
         // edges: crossfade the grounded backgrounds instead
         // (same plate identity + composition clock, so only
-        // the shadow morphs between performers).
+        // the shadow morphs between performers). Same for a
+        // faded plate (backgroundOpacity < 1): the blend is
+        // over each side's own original frame, which a single
+        // shared plate cannot reproduce.
         CompositeMatchResolved(record: outBg.composite).shadow <= 0.001
           && CompositeMatchResolved(record: inBg.composite).shadow <= 0.001
+          && outBg.resolvedBackgroundOpacity >= 0.999
+          && inBg.resolvedBackgroundOpacity >= 0.999
       {
         // Same run-local poster clock + live morph override the
         // body spans read, so the shared plate agrees with both

@@ -135,6 +135,25 @@ export interface CompositeClipBackground {
   personOffsetY?: number;
   /** Background plate fit: 'fill' (crop, default) | 'fit' (letterbox). */
   backgroundFit?: 'fill' | 'fit';
+  /** Background plate opacity 0..1; absent = 1 (fully opaque).
+   *  Native blends the plate over the clip's original frame at
+   *  this alpha BEFORE the person composite (Transitions.swift
+   *  stageClip), so the room shows through behind the sharp
+   *  masked person; on the exact-original outline plate it is
+   *  the identity. Resolved JS-side (segment override > take
+   *  plate), emitted only when < 1 so untouched requests stay
+   *  byte-identical. Preview and export carry it identically
+   *  (one builder, one native stage). */
+  backgroundOpacity?: number;
+  /** Clone-from-another-take (clone person modes): the take whose
+   *  masked person fills the extra copies, + its current file URI
+   *  resolved JS-side. Absent = copies of the clip's own person.
+   *  Native samples the clone at the same clip-local source time
+   *  as the main clip (takes share the song region) and reads its
+   *  precomputed mask under cloneTakeId; any failure (missing
+   *  file/mask, no person) falls back to own-person copies. */
+  cloneTakeId?: string;
+  cloneUri?: string;
   /** Seamless-loop period (seconds) for bundled animated
    *  backgrounds (kind 'poster' + bundled mp4 `uri`, catalog
    *  animated-* in src/lib/backgrounds.ts). Native reads the
@@ -315,6 +334,14 @@ export interface CompositeKeyframe {
  * (near-black becomes white) at `outlineWidth` px with the
  * glow fields as border glow; `opacity` = subject opacity
  * in the base composite.
+ * 'twin-clone'/'triple-clone'/'mirror-clone' = the filmed masked
+ * person duplicated side-by-side (2 / 3 / flipped pair; aliases:
+ * `echoCount` = copies, `splatterAmount` = centre spacing as a
+ * fraction of canvas width, `splatterScale` px = 18 x per-copy
+ * scale, `echoOffset`/`echoAngle` = group offset, `echoOpacity`
+ * = copy opacity, `color`/`outlineWidth`/glow = per-copy
+ * outline, `filmedSubject` true; geometry clonePersonLayers in
+ * src/lib/posterStencil.ts).
  * Every field is required: app payloads always send the uniform
  * fully-resolved block (native record defaults exist only for
  * hand-built/legacy requests, where absent fields default).
@@ -348,7 +375,10 @@ export interface CompositePersonRender {
     | 'outline-pulse'
     | 'silhouette-flash'
     | 'recursive-inset'
-    | 'inset-clone';
+    | 'inset-clone'
+    | 'twin-clone'
+    | 'triple-clone'
+    | 'mirror-clone';
   /** Primary effect colour (#RRGGBB): silhouette fill, halftone
    *  ink, neon line/glow, splatter droplets, sticker outline,
    *  echo clones. */
@@ -1029,8 +1059,14 @@ export interface CapturePreviewProps {
 
 export interface ExportProgressEvent {
   exportId: string;
-  /** 0..1 */
+  /** Overall 0..1, stage-weighted by the engine. */
   progress: number;
+  /** 'rendering' | 'finishing' | 'repairing' | 'preparing'. */
+  stage?: string;
+  /** Frames done in the current stage (real appended buffers in
+   * the transcode; session fraction x total in the render pass). */
+  framesDone?: number;
+  framesTotal?: number;
 }
 
 export type PreviewStatus = 'loading' | 'ready' | 'playing' | 'paused' | 'ended' | 'error';

@@ -136,3 +136,33 @@ sequence; they are independent and now run via `Promise.all`.
   TikTok+lyrics export (flatten and transcode stages), cancel
   during High+look, and confirm the bar never goes backwards on
   a target-size export that triggers the corrective pass.
+
+
+## Follow-up: flatten removed, frame progress (2026-12-26)
+
+The 3-encode controlled-tier + lyrics path is gone without
+transcoding a lyric-layer master directly (the measured
+corruption): when a post-render transcode is guaranteed (size
+control or a grade), Standard now defers lyrics/watermark to
+that transcode — the same burn-in seat HQ/Max, the repair
+ladder and the custom-compositor path already used — so the
+stage master is a vanilla file and no flatten encode is needed.
+2 encodes, and lyrics burn after the grade, matching the
+preview overlay order. If the transcode fails or is
+guard-rejected, the export re-renders once with overlays in the
+master (historical fallback semantics) or fails visibly when
+even that build must defer (custom compositor) — a clean stage
+is never delivered silently. `flattenRenderedFile` remains as a
+safety net for any path that still produces a lyric master.
+
+Also: transcode GOP is 2s at any frame rate (was 60 frames =
+1s at 60fps) with explicit B-frame reordering; the person-mask
+provider's decoded-frame cache is byte-budgeted (~24MB) instead
+of 6 frames, so transition/body re-requests stop re-decoding
+mattes during export; progress events carry stage + frame
+counts (real appended buffers in the transcode pump) and the
+Export screen shows stage · frame x / y · ETA from the observed
+rate. Device timing unverified — needs the next device build:
+controlled-tier + lyrics export (lyrics present, order over
+grade), High + look + lyrics, transcode-failure fallback, and
+cancel during the finishing pass.

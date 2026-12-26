@@ -87,6 +87,31 @@
  *   'inset-clone'     — one (or `echoCount`) bordered inset clone
  *                       box of the same clip, offset from centre
  *
+ * Clone effects (2026-12-26, clone+opacity contract): the masked
+ * person AS FILMED duplicated side-by-side over the plate (per-cut
+ * maskEffect renders over the exact original room, like the
+ * outline/inset effects — they join OUTLINE_EFFECT_MODES; as a
+ * take effect they render over the take's plate). Native mode
+ * strings are the SAME ids. No new config/payload fields — the
+ * existing fields alias as: `echoCount` = total copies (fixed by
+ * the mode: twin/mirror 2, triple 3 — sanitize pins it),
+ * `splatterAmount` = centre-to-centre spacing between adjacent
+ * copies as a fraction of canvas width (0..1), `splatterScale` =
+ * per-copy scale multiplier (payload splatterScale px = 18 x
+ * scale, native divides by 18), `echoOffsetX/Y` = whole-group
+ * offset px at 1080w, `echoOpacity` = copy opacity (multiplies
+ * `opacity`), and `neonColor`/`neonOutlineWidth`/glow = an
+ * optional outline ring around each copy. Geometry spec:
+ * clonePersonLayers below (mirrored natively). The copies are the
+ * SAME take's person unless the segment carries `cloneTakeId`
+ * (src/lib/edl.ts) — then the extra copies are that take's masked
+ * person (payload background.cloneTakeId/cloneUri), sampled at the
+ * same clip-local source time as the main clip.
+ *   'twin-clone'      — two copies side-by-side, centred as a pair
+ *   'triple-clone'    — three copies in a row, centre copy centred
+ *   'mirror-clone'    — a pair, the right copy horizontally flipped
+ * ('echo-clone' above is the offset silhouette trail.)
+
  * This file is the shared spec: config shape, defaults, hydration
  * guard, colour presets for the picker, and the exact tone math.
  * The native record uses different mode ids / field names —
@@ -139,7 +164,10 @@ export type PersonRenderMode =
   | 'outline-pulse'
   | 'silhouette-flash'
   | 'recursive-inset'
-  | 'inset-clone';
+  | 'inset-clone'
+  | 'twin-clone'
+  | 'triple-clone'
+  | 'mirror-clone';
 
 /** Every mode that actually restyles the person ('normal' = off). */
 export type PersonEffectMode = Exclude<PersonRenderMode, 'normal'>;
@@ -241,6 +269,9 @@ export const PERSON_RENDER_MODES: readonly PersonRenderMode[] = [
   'silhouette-flash',
   'recursive-inset',
   'inset-clone',
+  'twin-clone',
+  'triple-clone',
+  'mirror-clone',
 ];
 
 export const PERSON_EFFECT_MODES: readonly PersonEffectMode[] = [
@@ -268,6 +299,9 @@ export const PERSON_EFFECT_MODES: readonly PersonEffectMode[] = [
   'silhouette-flash',
   'recursive-inset',
   'inset-clone',
+  'twin-clone',
+  'triple-clone',
+  'mirror-clone',
 ];
 
 export function isPersonEffectMode(value: unknown): value is PersonEffectMode {
@@ -312,9 +346,35 @@ export const INSET_EFFECT_MODES: readonly PersonEffectMode[] = [
   'inset-clone',
 ];
 
+/** The three side-by-side clone effects added 2026-12-26 (native
+ *  mode strings are these same ids; alias fields in the file
+ *  header). 'echo-clone' is the older offset-trail clone. */
+export type CloneEffectMode = 'twin-clone' | 'triple-clone' | 'mirror-clone';
+
+export const CLONE_EFFECT_MODES: readonly CloneEffectMode[] = [
+  'twin-clone',
+  'triple-clone',
+  'mirror-clone',
+];
+
+export function isCloneEffectMode(value: unknown): value is CloneEffectMode {
+  return (
+    typeof value === 'string' &&
+    (CLONE_EFFECT_MODES as readonly string[]).includes(value)
+  );
+}
+
+/** Total person copies a clone mode renders (mode-fixed). */
+export const CLONE_COPY_COUNT: Readonly<Record<CloneEffectMode, number>> = {
+  'twin-clone': 2,
+  'triple-clone': 3,
+  'mirror-clone': 2,
+};
+
 export const OUTLINE_EFFECT_MODES: readonly PersonEffectMode[] = [
   ...NEW_OUTLINE_EFFECT_MODES,
   ...INSET_EFFECT_MODES,
+  ...CLONE_EFFECT_MODES,
   'neon-outline',
   'sticker',
   'halftone',
@@ -362,6 +422,9 @@ export const PERSON_RENDER_MODE_META: readonly PersonRenderModeMeta[] = [
   { mode: 'silhouette-flash', label: 'Silhouette Flash', blurb: 'Silhouette flashing over you' },
   { mode: 'recursive-inset', label: 'Recursive Inset', blurb: 'You, smaller inside yourself, zooming' },
   { mode: 'inset-clone', label: 'Inset Clone', blurb: 'A bordered clone box of the same clip' },
+  { mode: 'twin-clone', label: 'Twin Clone', blurb: 'You, duplicated side by side' },
+  { mode: 'triple-clone', label: 'Triple Clone', blurb: 'Three of you in a row' },
+  { mode: 'mirror-clone', label: 'Mirror Clone', blurb: 'A flipped twin beside you' },
 ];
 
 /** Default posterize palette — black/red/orange/cream poster ramp. */
@@ -536,6 +599,32 @@ export const PERSON_RENDER_DEFAULTS: Record<PersonRenderMode, PersonRenderConfig
     neonOutlineWidth: 8, neonGlowRadius: 12, neonGlowIntensity: 0.3,
     echoCount: 1, echoOffsetX: 96, echoOffsetY: -72, echoOpacity: 1,
     splatterAmount: 0.42, splatterScale: 1,
+  }),
+  // Clone effects: alias fields per the file header — echoCount
+  // total copies (mode-fixed), splatterAmount centre spacing as
+  // a fraction of canvas width, splatterScale per-copy scale,
+  // echoOffset group offset (centred), echoOpacity copy opacity,
+  // neon fields the optional per-copy outline (white, subtle).
+  'twin-clone': withMode('twin-clone', {
+    color: '#FFFFFF', neonColor: '#FFFFFF', echoColor: '#FFFFFF',
+    stickerOutlineColor: '#FFFFFF',
+    neonOutlineWidth: 4, neonGlowRadius: 12, neonGlowIntensity: 0.3,
+    echoCount: 2, echoOffsetX: 0, echoOffsetY: 0, echoOpacity: 1,
+    splatterAmount: 0.42, splatterScale: 0.9,
+  }),
+  'triple-clone': withMode('triple-clone', {
+    color: '#FFFFFF', neonColor: '#FFFFFF', echoColor: '#FFFFFF',
+    stickerOutlineColor: '#FFFFFF',
+    neonOutlineWidth: 4, neonGlowRadius: 12, neonGlowIntensity: 0.3,
+    echoCount: 3, echoOffsetX: 0, echoOffsetY: 0, echoOpacity: 1,
+    splatterAmount: 0.3, splatterScale: 0.8,
+  }),
+  'mirror-clone': withMode('mirror-clone', {
+    color: '#FFFFFF', neonColor: '#FFFFFF', echoColor: '#FFFFFF',
+    stickerOutlineColor: '#FFFFFF',
+    neonOutlineWidth: 4, neonGlowRadius: 12, neonGlowIntensity: 0.3,
+    echoCount: 2, echoOffsetX: 0, echoOffsetY: 0, echoOpacity: 1,
+    splatterAmount: 0.42, splatterScale: 0.9,
   }),
 };
 
@@ -797,7 +886,11 @@ export function sanitizePersonRender(raw: unknown): PersonRenderConfig | undefin
     splatterScale: clamp(r.splatterScale, d.splatterScale, 0.25, 3),
     stickerOutlineColor: hexOr(r.stickerOutlineColor, d.stickerOutlineColor),
     stickerOutlineWidth: clamp(r.stickerOutlineWidth, d.stickerOutlineWidth, 0, 48),
-    echoCount: clampInt(r.echoCount, d.echoCount, 1, 6),
+    // Clone modes pin the copy count (twin/mirror 2, triple 3)
+    // so a stale echo tweak can never turn a twin into a crowd.
+    echoCount: isCloneEffectMode(mode)
+      ? CLONE_COPY_COUNT[mode]
+      : clampInt(r.echoCount, d.echoCount, 1, 6),
     echoOffsetX: clamp(r.echoOffsetX, d.echoOffsetX, -120, 120),
     echoOffsetY: clamp(r.echoOffsetY, d.echoOffsetY, -120, 120),
     echoOpacity: clamp(r.echoOpacity, d.echoOpacity, 0, 1),
@@ -894,7 +987,11 @@ export type NativePersonRenderMode =
   | 'silhouette-flash'
   // Inset effects (2026-12-26): same ids natively, no alias.
   | 'recursive-inset'
-  | 'inset-clone';
+  | 'inset-clone'
+  // Clone effects (2026-12-26): same ids natively, no alias.
+  | 'twin-clone'
+  | 'triple-clone'
+  | 'mirror-clone';
 
 /** JS effect mode → native mode id. Identity except the three
  *  descriptive JS ids (neon-outline/ink-splatter/echo-clone);
@@ -928,6 +1025,9 @@ export const NATIVE_PERSON_RENDER_MODE: Record<
   'silhouette-flash': 'silhouette-flash',
   'recursive-inset': 'recursive-inset',
   'inset-clone': 'inset-clone',
+  'twin-clone': 'twin-clone',
+  'triple-clone': 'triple-clone',
+  'mirror-clone': 'mirror-clone',
 };
 
 /**
@@ -1034,8 +1134,9 @@ export function personRenderPayload(
       ? c.halftoneInkColor
       : c.mode === 'neon-outline' ||
           (NEW_OUTLINE_EFFECT_MODES as readonly string[]).includes(c.mode) ||
-          (INSET_EFFECT_MODES as readonly string[]).includes(c.mode)
-        ? c.neonColor // outline graphic / inset border colour
+          (INSET_EFFECT_MODES as readonly string[]).includes(c.mode) ||
+          isCloneEffectMode(c.mode)
+        ? c.neonColor // outline graphic / inset border / clone outline colour
         : c.mode === 'ink-splatter'
           ? c.splatterColor
           : c.mode === 'sticker'
@@ -1079,7 +1180,8 @@ export function personRenderPayload(
       c.mode === 'neon-outline' ||
       c.mode === 'ink-splatter' ||
       (NEW_OUTLINE_EFFECT_MODES as readonly string[]).includes(c.mode) ||
-      (INSET_EFFECT_MODES as readonly string[]).includes(c.mode),
+      (INSET_EFFECT_MODES as readonly string[]).includes(c.mode) ||
+      isCloneEffectMode(c.mode),
     splitAmount: c.rgbOffset,
     splitAngle: c.rgbAngle,
     splatterScale: Math.min(
@@ -1310,6 +1412,49 @@ export function echoCloneLayers(config: PersonRenderConfig): EchoCloneLayer[] {
     });
   }
   return layers;
+}
+
+export interface ClonePersonLayer {
+  /** 0 = leftmost copy, count-1 = rightmost (paint order). */
+  index: number;
+  /** Copy centre offset from the subject centre, fraction of
+   *  canvas width (+right). Adjacent copies are `splatterAmount`
+   *  apart; the group is centred, then shifted by echoOffsetX. */
+  offsetXFraction: number;
+  /** Group vertical offset, px at 1080w (= echoOffsetY). */
+  offsetYPx: number;
+  /** Per-copy scale multiplier (= splatterScale). */
+  scale: number;
+  /** Horizontally flipped copy (mirror-clone's right copy). */
+  flipped: boolean;
+  /** Copy opacity: opacity x echoOpacity, both clamped 0..1. */
+  opacity: number;
+}
+
+/**
+ * Clone geometry spec — mirrored in PosterStencil.swift. Twin =
+ * two copies at -/+ spacing/2; triple = three at -spacing/0/
+ * +spacing; mirror = twin with the right copy flipped. Spacing
+ * is splatterAmount (fraction of canvas width); the whole group
+ * additionally shifts by echoOffsetX px at 1080w (converted to a
+ * width fraction here) and echoOffsetY px vertically. Non-clone
+ * modes return [].
+ */
+export function clonePersonLayers(config: PersonRenderConfig): ClonePersonLayer[] {
+  if (!isCloneEffectMode(config.mode)) return [];
+  const count = CLONE_COPY_COUNT[config.mode];
+  const spacing = clamp01(config.splatterAmount);
+  const groupShiftFraction = config.echoOffsetX / 1080;
+  const opacity = clamp01(config.opacity) * clamp01(config.echoOpacity);
+  return Array.from({ length: count }, (_, index) => ({
+    index,
+    offsetXFraction:
+      (index - (count - 1) / 2) * spacing + groupShiftFraction,
+    offsetYPx: config.echoOffsetY,
+    scale: config.splatterScale,
+    flipped: config.mode === 'mirror-clone' && index === count - 1,
+    opacity,
+  }));
 }
 
 /**

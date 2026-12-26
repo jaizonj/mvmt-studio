@@ -45,9 +45,12 @@ const {
   edlToCompositeRequest,
   sanitizeMaskEffect,
   sanitizeOutlineOnly,
+  sanitizeBackgroundOpacity,
+  sanitizeCloneTakeId,
+  maskRequiredTakeIds,
   outlinePlateBackground,
 } = require(`${BUILD}/edl.js`);
-const { backgroundRequestForTake } = require(`${BUILD}/backgrounds.js`);
+const { backgroundRequestForTake, sanitizeTakeBackground } = require(`${BUILD}/backgrounds.js`);
 const { sanitizePersistedProjects } = require(`${BUILD}/persistence.js`);
 const {
   PERSON_RENDER_DEFAULTS,
@@ -501,4 +504,203 @@ test('apply: outline pattern lifts maskEnabled:false, reapply is idempotent', ()
   // for the same preset) returns the identical segments.
   const twice = applyAutoEffectPreset(once, 'hype').segments;
   assert.deepEqual(twice, once);
+});
+
+test('clone-pop preset: twin/triple/mirror/echo pattern per cut', () => {
+  const preset = getAutoEffectPreset('clone-pop');
+  assert.ok(preset, 'clone-pop preset exists');
+  assert.ok(isAutoEffectPresetId('clone-pop'));
+  assert.deepEqual(preset.outlinePattern, [
+    'twin-clone', 'triple-clone', 'mirror-clone', 'echo-clone',
+  ]);
+  const { segments: out } = applyAutoEffectPreset(segments(8), 'clone-pop');
+  out.forEach((seg, i) => {
+    const mode = preset.outlinePattern[i % preset.outlinePattern.length];
+    assert.equal(seg.maskEffect.mode, mode, `cut ${i}`);
+    assert.deepEqual(seg.maskEffect, PERSON_RENDER_DEFAULTS[mode], `cut ${i}`);
+    assert.equal(seg.outlineOnly, true, `cut ${i}`);
+  });
+  // Deterministic + idempotent like every preset.
+  assert.deepEqual(applyAutoEffectPreset(out, 'clone-pop').segments, out);
+  // User opacity/clone-source choices survive a preset apply;
+  // junk values are normalised away.
+  const input = segments(3);
+  input[0].backgroundOpacity = 0.5;
+  input[0].cloneTakeId = 'b';
+  input[1].backgroundOpacity = 'junk';
+  input[1].cloneTakeId = 42;
+  input[2].backgroundOpacity = 2;
+  const applied = applyAutoEffectPreset(input, 'clone-pop').segments;
+  assert.equal(applied[0].backgroundOpacity, 0.5);
+  assert.equal(applied[0].cloneTakeId, 'b');
+  assert.equal('backgroundOpacity' in applied[1], false);
+  assert.equal('cloneTakeId' in applied[1], false);
+  assert.equal(applied[2].backgroundOpacity, 1, 'clamped, explicit 1 kept');
+});
+
+test('background opacity: sanitize, take plate, segment override, payload absent=1', () => {
+  assert.equal(sanitizeBackgroundOpacity(undefined), undefined);
+  assert.equal(sanitizeBackgroundOpacity('0.5'), undefined);
+  assert.equal(sanitizeBackgroundOpacity(NaN), undefined);
+  assert.equal(sanitizeBackgroundOpacity(-1), 0);
+  assert.equal(sanitizeBackgroundOpacity(2), 1);
+  assert.equal(sanitizeBackgroundOpacity(0.35), 0.35);
+  assert.equal(sanitizeCloneTakeId('b'), 'b');
+  assert.equal(sanitizeCloneTakeId(''), undefined);
+  assert.equal(sanitizeCloneTakeId(7), undefined);
+
+  // Take plate field: sparse, clamped, junk dropped.
+  const plateBg = { kind: 'solid', color: '#112233', edge: 0, lightMatch: 0.5 };
+  assert.equal('backgroundOpacity' in sanitizeTakeBackground(plateBg), false);
+  assert.equal(
+    sanitizeTakeBackground({ ...plateBg, backgroundOpacity: 0.4 }).backgroundOpacity,
+    0.4,
+  );
+  assert.equal(
+    sanitizeTakeBackground({ ...plateBg, backgroundOpacity: 9 }).backgroundOpacity,
+    1,
+  );
+  assert.equal(
+    'backgroundOpacity' in sanitizeTakeBackground({ ...plateBg, backgroundOpacity: 'x' }),
+    false,
+  );
+
+  // Resolver: take opacity rides; segment override wins; 1 omits.
+  const faded = take('a', { background: { ...plateBg, backgroundOpacity: 0.4 } });
+  assert.equal(backgroundRequestForTake(faded).backgroundOpacity, 0.4);
+  assert.equal(
+    backgroundRequestForTake(faded, undefined, { backgroundOpacity: 0.7 })
+      .backgroundOpacity,
+    0.7,
+  );
+  assert.equal(
+    'backgroundOpacity' in
+      backgroundRequestForTake(faded, undefined, { backgroundOpacity: 1 }),
+    false,
+    'explicit 1 forces opaque, payload absent=1',
+  );
+  assert.equal(
+    'backgroundOpacity' in backgroundRequestForTake(take('a', { background: plateBg })),
+    false,
+    'untouched plate payload byte-identical',
+  );
+  // Outline/clone plate fades the original room too.
+  const cloneCut = backgroundRequestForTake(faded, undefined, {
+    maskEffect: { mode: 'twin-clone' },
+    outlineOnly: true,
+  });
+  assert.equal(cloneCut.kind, 'blurred');
+  assert.equal(cloneCut.render.mode, 'twin-clone');
+  assert.equal(cloneCut.backgroundOpacity, 0.4);
+
+  // Request builder enforces authoritatively even when the
+  // resolver ignores the forwarded override.
+  const req = requestFor(
+    [
+      { id: 'a', takeId: 'a', sourceStartFrame: 0, durationFrames: 60, backgroundOpacity: 0.25 },
+      { id: 'b', takeId: 'a', sourceStartFrame: 60, durationFrames: 60, backgroundOpacity: 1 },
+      { id: 'c', takeId: 'a', sourceStartFrame: 120, durationFrames: 60 },
+      { id: 'd', takeId: 'a', sourceStartFrame: 180, durationFrames: 60, maskEffect: { mode: 'mirror-clone' }, outlineOnly: true, backgroundOpacity: 0.6 },
+    ],
+    () => ({ ...plate(), backgroundOpacity: 0.4 }),
+  );
+  assert.equal(req.clips[0].background.backgroundOpacity, 0.25, 'segment wins');
+  assert.equal('backgroundOpacity' in req.clips[1].background, false, 'explicit 1 omits');
+  assert.equal(req.clips[2].background.backgroundOpacity, 0.4, 'take plate inherits');
+  assert.equal(req.clips[3].background.kind, 'blurred');
+  assert.equal(req.clips[3].background.render.mode, 'mirror-clone');
+  assert.equal(req.clips[3].background.backgroundOpacity, 0.6);
+});
+
+test('cloneTakeId: request payload, mask gate, layout/validate/persistence carry', () => {
+  const takes = [take('a'), take('b')];
+  // Resolver resolves cloneUri from its takes list.
+  const faded = take('a', {
+    background: { kind: 'solid', color: '#112233', edge: 0, lightMatch: 0.5 },
+  });
+  const resolved = backgroundRequestForTake(faded, undefined, {
+    takes,
+    maskEffect: { mode: 'twin-clone' },
+    outlineOnly: true,
+    cloneTakeId: 'b',
+  });
+  assert.equal(resolved.cloneTakeId, 'b');
+  assert.equal(resolved.cloneUri, 'file:///takes/b.mov');
+  // Missing / self clone source drops both fields.
+  for (const cloneTakeId of ['gone', 'a', '']) {
+    const out = backgroundRequestForTake(faded, undefined, {
+      takes, maskEffect: { mode: 'twin-clone' }, outlineOnly: true, cloneTakeId,
+    });
+    assert.equal('cloneTakeId' in out, false, cloneTakeId);
+    assert.equal('cloneUri' in out, false, cloneTakeId);
+  }
+
+  // Builder enforces from segment + takeUri even if the resolver
+  // returns stale clone fields; mask gate includes the clone take.
+  const cloneEdl = layoutSegments(
+    [
+      { id: 'a', takeId: 'a', sourceStartFrame: 0, durationFrames: 60, maskEffect: { mode: 'triple-clone' }, outlineOnly: true, cloneTakeId: 'b' },
+      { id: 'b', takeId: 'a', sourceStartFrame: 60, durationFrames: 60, maskEffect: { mode: 'twin-clone' }, outlineOnly: true, cloneTakeId: 'gone' },
+      { id: 'c', takeId: 'a', sourceStartFrame: 120, durationFrames: 60 },
+    ],
+    emptyEdl(FPS),
+  );
+  const req = edlToCompositeRequest(
+    cloneEdl,
+    (id) => ({ a: 'file:///a.mov', b: 'file:///b.mov' })[id],
+    { takeBackground: () => ({ ...plate(), cloneTakeId: 'stale', cloneUri: 'file:///stale.mov' }) },
+  );
+  assert.equal(req.clips[0].background.cloneTakeId, 'b');
+  assert.equal(req.clips[0].background.cloneUri, 'file:///b.mov');
+  assert.equal(req.clips[0].background.render.mode, 'triple-clone');
+  assert.equal('cloneTakeId' in req.clips[1].background, false, 'missing clone take');
+  assert.equal('cloneTakeId' in req.clips[2].background, false, 'resolver stale dropped');
+  assert.deepEqual(maskRequiredTakeIds(req.clips), ['a', 'b']);
+
+  // Layout + validate carry both fields; junk stores nothing.
+  const laid = layoutSegments(
+    [
+      { id: 'a', takeId: 'a', sourceStartFrame: 0, durationFrames: 60, backgroundOpacity: 0.5, cloneTakeId: 'b' },
+      { id: 'b', takeId: 'a', sourceStartFrame: 60, durationFrames: 60, backgroundOpacity: 'x', cloneTakeId: 9 },
+    ],
+    emptyEdl(FPS),
+  );
+  assert.equal(laid.segments[0].backgroundOpacity, 0.5);
+  assert.equal(laid.segments[0].cloneTakeId, 'b');
+  assert.equal('backgroundOpacity' in laid.segments[1], false);
+  assert.equal('cloneTakeId' in laid.segments[1], false);
+  const validated = validateEdl(laid, [{ takeId: 'a', durationFrames: 600 }]);
+  assert.equal(validated.edl.segments[0].backgroundOpacity, 0.5);
+  assert.equal(validated.edl.segments[0].cloneTakeId, 'b');
+
+  // Persistence: valid round-trips, junk drops, absent untouched.
+  const project = {
+    id: 'p1', name: 'Clone', createdAt: 1, updatedAt: 2, track: null,
+    trackRegion: { startSeconds: 0, durationSeconds: null },
+    takes: [
+      take('a', { background: { kind: 'solid', color: '#112233', edge: 0, lightMatch: 0.5, backgroundOpacity: 0.4 } }),
+      take('b'),
+    ],
+    edl: {
+      version: 1, fps: 30, canvas: { width: 1080, height: 1920 }, totalFrames: 180,
+      audio: { uri: 'file:///song.mp3', regionStartFrame: 0, volume: 1 },
+      segments: [
+        { id: 's1', takeId: 'a', timelineStartFrame: 0, sourceStartFrame: 0, durationFrames: 60, maskEffect: { mode: 'twin-clone' }, outlineOnly: true, backgroundOpacity: 0.5, cloneTakeId: 'b' },
+        { id: 's2', takeId: 'a', timelineStartFrame: 60, sourceStartFrame: 60, durationFrames: 60, backgroundOpacity: 'junk', cloneTakeId: 42 },
+        { id: 's3', takeId: 'a', timelineStartFrame: 120, sourceStartFrame: 120, durationFrames: 60 },
+      ],
+    },
+    lastShuffleSequence: null, shuffleFrequency: 'normal',
+  };
+  const loaded = sanitizePersistedProjects(
+    JSON.parse(JSON.stringify({ version: 1, projects: [project], activeProjectId: 'p1' })),
+  );
+  const segs = loaded.projects[0].edl.segments;
+  assert.equal(segs[0].maskEffect.mode, 'twin-clone');
+  assert.equal(segs[0].backgroundOpacity, 0.5);
+  assert.equal(segs[0].cloneTakeId, 'b');
+  assert.equal('backgroundOpacity' in segs[1], false);
+  assert.equal('cloneTakeId' in segs[1], false);
+  assert.equal('backgroundOpacity' in segs[2], false);
+  assert.equal(loaded.projects[0].takes[0].background.backgroundOpacity, 0.4);
 });

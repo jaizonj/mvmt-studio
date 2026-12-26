@@ -318,6 +318,8 @@ function partialOf(s: EdlSegment): {
   maskEnabled?: boolean;
   maskEffect?: EdlSegment['maskEffect'];
   outlineOnly?: boolean;
+  backgroundOpacity?: number;
+  cloneTakeId?: string;
 } {
   return {
     id: s.id,
@@ -334,6 +336,11 @@ function partialOf(s: EdlSegment): {
     // outline effects the moment any edit committed.
     ...(s.maskEffect !== undefined ? { maskEffect: s.maskEffect } : {}),
     ...(s.outlineOnly !== undefined ? { outlineOnly: s.outlineOnly } : {}),
+    // Per-cut plate opacity + clone source ride re-layouts too.
+    ...(s.backgroundOpacity !== undefined
+      ? { backgroundOpacity: s.backgroundOpacity }
+      : {}),
+    ...(s.cloneTakeId !== undefined ? { cloneTakeId: s.cloneTakeId } : {}),
   };
 }
 
@@ -1268,6 +1275,12 @@ function EditorWorkspace() {
           ...(selected.outlineOnly !== undefined
             ? { outlineOnly: selected.outlineOnly }
             : {}),
+          ...(selected.backgroundOpacity !== undefined
+            ? { backgroundOpacity: selected.backgroundOpacity }
+            : {}),
+          ...(selected.cloneTakeId !== undefined
+            ? { cloneTakeId: selected.cloneTakeId }
+            : {}),
         };
         sourceCursor += part.durationFrames;
         return withMaskEnabled(seg, part.maskEnabled);
@@ -1365,6 +1378,38 @@ function EditorWorkspace() {
       );
       setPreviewNonce((n) => n + 1);
       announce('Outline override cleared — cuts inherit their take.');
+    },
+    [edl, selected, commitEdl],
+  );
+
+  /** Per-cut background-opacity override (Mask tab slider):
+   *  writes EdlSegment.backgroundOpacity on the selected cut;
+   *  undefined clears it back to the take plate's value. An
+   *  explicit 1 survives (forces opaque over a faded take) —
+   *  layout/validation sanitise, the request builder resolves
+   *  segment > take and omits at 1. Timing/sync untouched. */
+  const handleCutBackgroundOpacity = useCallback(
+    (value: number | undefined) => {
+      if (!edl || !selected) return;
+      commitEdl(
+        {
+          ...edl,
+          segments: edl.segments.map((seg) => {
+            if (seg.id !== selected.id) return seg;
+            const next = { ...seg };
+            if (value === undefined) delete next.backgroundOpacity;
+            else next.backgroundOpacity = value;
+            return next;
+          }),
+        },
+        { skipReanchor: true },
+      );
+      setPreviewNonce((n) => n + 1);
+      announce(
+        value === undefined
+          ? 'This cut uses the take background opacity.'
+          : `Background opacity ${Math.round(value * 100)}% on this cut.`,
+      );
     },
     [edl, selected, commitEdl],
   );
@@ -1975,6 +2020,8 @@ function EditorWorkspace() {
           maskEnabled,
           maskEffect: cutMask?.maskEffect,
           outlineOnly: cutMask?.outlineOnly,
+          backgroundOpacity: cutMask?.backgroundOpacity,
+          cloneTakeId: cutMask?.cloneTakeId,
         }),
       // Keyframe tracks: same option Export passes, one builder.
       keyframes: studio.keyframes,
@@ -3298,6 +3345,8 @@ function EditorWorkspace() {
                   cutLabel={selected ? `Cut ${selectedIndex + 1}` : undefined}
                   onApplyOutlineEffect={handleApplyOutlineEffect}
                   onClearOutlineEffect={handleClearOutlineEffect}
+                  cutBackgroundOpacity={selected?.backgroundOpacity}
+                  onCutBackgroundOpacityChange={handleCutBackgroundOpacity}
                   cutControls={cutMaskControls}
                   cutMaskValue={
                     selected ? (selectedMasked ? 'Masked' : 'Original') : undefined

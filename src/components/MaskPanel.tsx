@@ -187,6 +187,9 @@ const OUTLINE_ICONS: Record<string, keyof typeof Ionicons.glyphMap> = {
   'rgb-split': 'git-branch-outline',
   'recursive-inset': 'contract-outline',
   'inset-clone': 'copy-outline',
+  'twin-clone': 'people-outline',
+  'triple-clone': 'people-outline',
+  'mirror-clone': 'swap-horizontal-outline',
 };
 
 function outlineConfigFor(mode: string): PersonRenderConfig {
@@ -225,6 +228,8 @@ export function MaskPanel({
   cutLabel,
   onApplyOutlineEffect,
   onClearOutlineEffect,
+  cutBackgroundOpacity,
+  onCutBackgroundOpacityChange,
 }: {
   selectedTakeId: string | null;
   /** Mask-tab before/after compare (preview-only, local editor
@@ -260,6 +265,14 @@ export function MaskPanel({
   ) => void;
   /** Drop the override entirely — back to inheriting the take. */
   onClearOutlineEffect?: (scope: 'cut' | 'all') => void;
+  /** Selected cut's background-opacity override 0..1;
+   *  undefined = inherit the take plate's opacity. The editor
+   *  owns the EDL field (EdlSegment.backgroundOpacity). */
+  cutBackgroundOpacity?: number;
+  /** Write the cut override; undefined clears it back to
+   *  inheriting the take. An explicit 1 is kept (forces an
+   *  opaque plate over a faded take). */
+  onCutBackgroundOpacityChange?: (value: number | undefined) => void;
 }) {
   const studio = useStudio();
   const [scope, setScope] = useState<'selected' | 'all'>('selected');
@@ -431,6 +444,24 @@ export function MaskPanel({
       return { ...bg, ...patch };
     });
 
+  /** Background-opacity slider: patch each target take's own
+   *  plate fade (TakeBackground.backgroundOpacity). Sparse —
+   *  sliding back to 100% drops the field, so an untouched
+   *  take stores and requests exactly what it always did.
+   *  Plate-less takes have nothing to fade and are left
+   *  alone. A per-cut override (editor prop below) wins over
+   *  this value for that cut. */
+  const patchBackgroundOpacity = (value: number) =>
+    studio.applyTakeBackground(applyToAll ? 'all' : [selectedTake!.id], (take) => {
+      const bg = sanitizeTakeBackground(take.background);
+      if (!bg) return null;
+      const next = { ...bg };
+      const rounded = Math.round(Math.min(1, Math.max(0, value)) * 100) / 100;
+      if (rounded >= 1) delete next.backgroundOpacity;
+      else next.backgroundOpacity = rounded;
+      return next;
+    });
+
   /** Edge-detail slider: patch each target take's OWN sparse
    *  detail (sliding back to a default drops the field; Reset
    *  clears the whole object back to absent = spec defaults). */
@@ -477,6 +508,10 @@ export function MaskPanel({
         ? { composite: current.composite }
         : {}
       : { composite: newBackgroundComposite() }),
+    // Switching plates keeps the plate fade.
+    ...(current?.backgroundOpacity !== undefined
+      ? { backgroundOpacity: current.backgroundOpacity }
+      : {}),
     // Switching plates keeps the Poster Mode person style.
     ...(current?.render ? { render: current.render } : {}),
     ...(current?.renderLayers ? { renderLayers: current.renderLayers } : {}),
@@ -1170,6 +1205,52 @@ export function MaskPanel({
           </Text>
         </>
       ) : null}
+          {/* Background opacity: fade the plate over your room.
+              Take value (scope above); a selected cut can carry
+              its own override below it. */}
+          <PanelSlider
+            label="Background opacity"
+            value={current.backgroundOpacity ?? 1}
+            defaultValue={1}
+            format={(v) => (v >= 1 ? '100% · solid' : `${Math.round(v * 100)}%`)}
+            onCommit={patchBackgroundOpacity}
+          />
+          <Text style={styles.caption}>
+            Lower blends your room back in behind you — you stay sharp.
+          </Text>
+          {hasSelectedCut && onCutBackgroundOpacityChange ? (
+            <>
+              <PanelSlider
+                label={cutLabel ? `Background · ${cutLabel} only` : 'Background · this cut only'}
+                value={cutBackgroundOpacity ?? current.backgroundOpacity ?? 1}
+                defaultValue={current.backgroundOpacity ?? 1}
+                format={(v) =>
+                  cutBackgroundOpacity === undefined
+                    ? `${Math.round(v * 100)}% · take`
+                    : `${Math.round(v * 100)}% · this cut`
+                }
+                onCommit={(v) =>
+                  onCutBackgroundOpacityChange(
+                    Math.round(Math.min(1, Math.max(0, v)) * 100) / 100,
+                  )
+                }
+              />
+              {cutBackgroundOpacity !== undefined ? (
+                <Pressable
+                  onPress={() => {
+                    hapticSelection();
+                    onCutBackgroundOpacityChange(undefined);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel="Clear background opacity override, this cut uses the take value"
+                  style={styles.resetRow}>
+                  <Text style={styles.resetLabel}>
+                    Use take value for this cut
+                  </Text>
+                </Pressable>
+              ) : null}
+            </>
+          ) : null}
           {/* Secondary: collapsible sections, one tap in. */}
           {cutSection}
           {sectionHeader(

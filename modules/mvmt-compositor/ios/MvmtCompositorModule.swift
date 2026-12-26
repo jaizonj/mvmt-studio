@@ -6503,9 +6503,21 @@ private enum MvmtCompositorEngine {
     }
   }
 
+  /// One export-progress report: overall stage-weighted progress
+  /// plus the honest stage + frame counts behind it. Frames are
+  /// real appended buffers in the transcode pump; in an export
+  /// session (which exposes only a fraction) they are that
+  /// fraction of the composition's total frame count.
+  struct ExportProgress {
+    var progress: Double
+    var stage: String
+    var framesDone: Int?
+    var framesTotal: Int?
+  }
+
   static func render(
     _ request: CompositeRequestRecord,
-    onProgress: ((Double) -> Void)? = nil
+    onProgress: ((ExportProgress) -> Void)? = nil
   ) async throws -> CompositeResultRecord {
     // Registered before the composition build so a Cancel during
     // the build (no session exists yet) is recorded, not lost.
@@ -6537,8 +6549,35 @@ private enum MvmtCompositorEngine {
       stageRequest.canvasWidth = even(Double(w) * supersample)
       stageRequest.canvasHeight = even(Double(h) * supersample)
     }
+    // Speed (export audit): when a post-render transcode is
+    // GUARANTEED — size control set, or a grade that will ride it
+    // as pendingGradeSpans — defer lyrics/watermark to that
+    // transcode even on Standard, exactly as HQ/Max and the
+    // custom-compositor path already do. The stage master then
+    // carries no animation-tool lyric layers, so the transcode
+    // reads a vanilla file and the extra HighestQuality flatten
+    // encode (the old 3-encode controlled-tier + lyrics path) is
+    // gone. Grade detection mirrors buildComposition's
+    // effectiveLook; if the transcode later fails, render()
+    // re-renders with overlays burned in rather than delivering
+    // the clean stage (see the fallback below), so no export
+    // silently loses its lyrics. Burn order also improves:
+    // grade first, lyrics over it — matching the preview, where
+    // the JS lyric overlay sits over the graded video.
+    let hasGradePreBuild = request.clips.contains { clip in
+      let raw = clip.lookIsOverride == true ? clip.look : request.look
+      guard let raw else { return false }
+      return !lookIsIdentity(raw)
+    }
+    let transcodeGuaranteed = multiPass
+      || request.exportVideoBitrate != nil || request.exportTargetSizeMB != nil
+      || hasGradePreBuild
+    let hasOverlays = request.watermarkEnabled == true
+      || !(request.lyrics?.lines.isEmpty ?? true)
+    let deferOverlaysForSpeed = !multiPass && transcodeGuaranteed && hasOverlays
     let built = try await buildComposition(
-      stageRequest, forExport: true, deferOverlays: multiPass)
+      stageRequest, forExport: true,
+      deferOverlays: multiPass || deferOverlaysForSpeed)
     try throwIfExportCancelled(exportId)
 
     guard
@@ -6593,9 +6632,15 @@ private enum MvmtCompositorEngine {
     // only the first 80% of the progress bar — the transcode
     // reports the rest, so the bar never sits at 100% mid-work.
     let pendingGradeSpans = built.pendingGradeSpans
+    // overlaysDeferred also forces the burn-in transcode below
+    // (custom-compositor / deferred-overlay exports with no size
+    // or grade work) — it must own its slice of the bar too, or
+    // progress sits at 100% through a whole extra encode.
     let transcodePlanned = multiPass
       || request.exportVideoBitrate != nil || request.exportTargetSizeMB != nil
-      || !pendingGradeSpans.isEmpty
+      || !pendingGradeSpans.isEmpty || built.overlaysDeferred
+    let totalFrames = max(
+      1, Int((built.duration.seconds * (request.frameRate ?? 30)).rounded()))
     // Honest progress split (mirrors EXPORT_TIERS in
     // src/lib/exportTiers.ts): multi-pass stage/pass-2 weights
     // reflect the pixel work of each pass; standard keeps 0.8/0.2.
@@ -6616,7 +6661,10 @@ private enum MvmtCompositorEngine {
             let value = Double(exporter.progress) * progressCeiling
             if value - lastEmitted >= 0.005 {
               lastEmitted = value
-              onProgress?(value)
+              onProgress?(ExportProgress(
+                progress: value, stage: "rendering",
+                framesDone: Int((Double(exporter.progress) * Double(totalFrames)).rounded()),
+                framesTotal: totalFrames))
             }
             try? await Task.sleep(nanoseconds: 100_000_000)
           }
@@ -6651,7 +6699,10 @@ private enum MvmtCompositorEngine {
     progressTask?.cancel()
     try throwIfExportCancelled(exportId, removing: [outputURL])
     if exportId != nil {
-      onProgress?(progressCeiling)
+      onProgress?(ExportProgress(
+        progress: progressCeiling,
+        stage: transcodePlanned ? "finishing" : "rendering",
+        framesDone: totalFrames, framesTotal: totalFrames))
     }
 
     // MEASURE the written file — the result reports the rendered asset's
@@ -6697,6 +6748,11 @@ private enum MvmtCompositorEngine {
     if audioExpected, renderSeconds > 0 {
       let masterAudio = await trackDurationSeconds(outputURL, mediaType: .audio)
       if (masterAudio ?? 0) < renderSeconds * 0.85 {
+        if exportId != nil {
+          onProgress?(ExportProgress(
+            progress: progressCeiling, stage: "repairing",
+            framesDone: nil, framesTotal: totalFrames))
+        }
         var bestURL: URL? = nil
         var bestAudio = masterAudio ?? 0
         var bestGainDb: Double? = acceptedGainDb
@@ -6709,7 +6765,7 @@ private enum MvmtCompositorEngine {
             let repairBuilt = try await buildComposition(
               stageRequest, forExport: true,
               includeAnimationTool: withTool, includeAudioMix: withMix,
-              deferOverlays: multiPass
+              deferOverlays: multiPass || deferOverlaysForSpeed
             )
             try await runRepairSession(
               built: repairBuilt, outputURL: repairURL, exportId: exportId)
@@ -6815,10 +6871,24 @@ private enum MvmtCompositorEngine {
     if let targetBitrate {
       let canvasSize = transcodeCanvasSize
       let codec = transcodeCodec
-      let transcodeProgress: ((Double) -> Void)? =
+      let transcodeProgress: ((Double, Int, Int) -> Void)? =
         (exportId != nil && onProgress != nil)
-        ? { fraction in
-            onProgress?(stageProgressWeight + (1 - stageProgressWeight) * fraction)
+        ? { fraction, framesDone, framesTotal in
+            onProgress?(ExportProgress(
+              progress: stageProgressWeight + (1 - stageProgressWeight) * fraction,
+              stage: "finishing",
+              framesDone: framesDone, framesTotal: framesTotal))
+          }
+        : nil
+      // Corrective target-size pass restarts its frame count;
+      // report stage + overall only so the label never runs
+      // backwards (JS clamps the bar monotonic regardless).
+      let correctiveProgress: ((Double, Int, Int) -> Void)? =
+        (exportId != nil && onProgress != nil)
+        ? { fraction, _, _ in
+            onProgress?(ExportProgress(
+              progress: stageProgressWeight + (1 - stageProgressWeight) * fraction,
+              stage: "finishing", framesDone: nil, framesTotal: nil))
           }
         : nil
       // A master whose animation tool carried lyric layers is a
@@ -6870,7 +6940,7 @@ private enum MvmtCompositorEngine {
               gradeSpans: pendingGradeSpans,
               animationTool: burnTool,
               lanczosDownscale: supersample > 1.0,
-                    onProgress: transcodeProgress
+                    onProgress: correctiveProgress
             )
           {
             try? FileManager.default.removeItem(at: first)
@@ -6935,7 +7005,61 @@ private enum MvmtCompositorEngine {
         try? FileManager.default.removeItem(at: flattenedURL)
       }
       if exportId != nil {
-        onProgress?(1.0)
+        onProgress?(ExportProgress(
+          progress: 1.0, stage: "finishing",
+          framesDone: totalFrames, framesTotal: totalFrames))
+      }
+    }
+
+    // Deferred-overlay honesty (Standard): lyrics/watermark were
+    // deferred to the transcode (for speed, or by the custom
+    // compositor / repair ladder). If that transcode failed or
+    // was guard-rejected, the clean stage at outputURL is NOT
+    // the previewed video — never deliver it silently. Re-render
+    // once with overlays burned into the master (the historical
+    // path; ungraded/oversized, like every transcode-failure
+    // fallback) and deliver that. When even that build defers
+    // (custom compositor: the animation tool cannot ride it) or
+    // the re-render fails, fail visibly instead of saving a
+    // lyric-less file.
+    if !multiPass, overlaysPending, finalURL == outputURL, targetBitrate != nil {
+      try throwIfExportCancelled(exportId, removing: [outputURL])
+      if exportId != nil {
+        onProgress?(ExportProgress(
+          progress: progressCeiling, stage: "repairing",
+          framesDone: nil, framesTotal: totalFrames))
+      }
+      let fallbackURL = cachesDirectory.appendingPathComponent(
+        "mvmt-export-repair-\(UUID().uuidString).mp4")
+      var fallbackDelivered = false
+      do {
+        let fallbackBuilt = try await buildComposition(
+          stageRequest, forExport: true, deferOverlays: false)
+        if !fallbackBuilt.overlaysDeferred {
+          try await runRepairSession(
+            built: fallbackBuilt, outputURL: fallbackURL, exportId: exportId)
+          fallbackDelivered = FileManager.default.fileExists(atPath: fallbackURL.path)
+        }
+      } catch {
+        try? FileManager.default.removeItem(at: fallbackURL)
+        if ExportSessionStore.shared.isCancelled(exportId) {
+          try throwIfExportCancelled(exportId, removing: [outputURL])
+        }
+      }
+      guard fallbackDelivered else {
+        try? FileManager.default.removeItem(at: fallbackURL)
+        try? FileManager.default.removeItem(at: outputURL)
+        throw compositorError(
+          "The finishing pass couldn't complete, so nothing was saved "
+            + "rather than delivering the video without its lyrics. Try again.")
+      }
+      try? FileManager.default.removeItem(at: outputURL)
+      finalURL = fallbackURL
+      appliedBitrate = nil
+      if exportId != nil {
+        onProgress?(ExportProgress(
+          progress: 1.0, stage: "finishing",
+          framesDone: totalFrames, framesTotal: totalFrames))
       }
     }
 
@@ -7194,7 +7318,7 @@ private enum MvmtCompositorEngine {
     gradeSpans: [MvmtGradeSpan] = [],
     animationTool: AVVideoCompositionCoreAnimationTool? = nil,
     lanczosDownscale: Bool = false,
-    onProgress: ((Double) -> Void)? = nil
+    onProgress: ((Double, Int, Int) -> Void)? = nil
   ) async -> URL? {
     let asset = AVURLAsset(url: sourceURL)
     guard
@@ -7267,7 +7391,7 @@ private enum MvmtCompositorEngine {
     animationTool: AVVideoCompositionCoreAnimationTool?,
     lanczosDownscale: Bool = false,
     passthroughAudio: Bool,
-    onProgress: ((Double) -> Void)?
+    onProgress: ((Double, Int, Int) -> Void)?
   ) async -> URL? {
     // Install a graded attempt's params BEFORE any reader using
     // the composition below can start, and uninstall them when
@@ -7441,9 +7565,17 @@ private enum MvmtCompositorEngine {
         // discipline from the capture writer applies here too. An
         // ungraded attempt takes cadence from the source samples;
         // a graded attempt's composition carries the frameDuration.
+        // 2-second GOP at any frame rate (the old fixed 60 frames
+        // forced a keyframe every second at 60fps — keyframes are
+        // the encoder's most expensive frames and the least
+        // bit-efficient), plus explicit frame reordering so the
+        // hardware encoder uses B-frames for quality-per-bit.
+        // expectsMediaDataInRealTime=false (below) already lets
+        // VideoToolbox run at full offline speed.
         var compressionProperties: [String: Any] = [
           AVVideoAverageBitRateKey: videoBitrateBps,
-          AVVideoMaxKeyFrameIntervalKey: 60,
+          AVVideoMaxKeyFrameIntervalKey: max(30, Int((frameRate * 2).rounded())),
+          AVVideoAllowFrameReorderingKey: true,
         ]
         let codecType: AVVideoCodecType = codec == "hevc" ? .hevc : .h264
         if codecType == .h264 {
@@ -7560,6 +7692,10 @@ private enum MvmtCompositorEngine {
       // up to 60 bridge events + Export-screen re-renders a second
       // for a whole-percent bar; >=2% of the stage is plenty.
       var lastEmittedProgress = -1.0
+      // Real frames appended to the writer (this serial queue
+      // only), against the file's expected frame count.
+      var framesAppended = 0
+      let framesTotal = max(1, Int((durationSeconds * frameRate).rounded()))
       // Each pump leaves the group EXACTLY once (OnceFlag): the
       // handler can be invoked again after markAsFinished, and an
       // over-leave aborts the process. markAsFinished itself is
@@ -7598,13 +7734,14 @@ private enum MvmtCompositorEngine {
               finishVideoPump()
               return true
             }
+            framesAppended += 1
             let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
             let seconds = CMTimeGetSeconds(pts)
             if seconds.isFinite, durationSeconds > 0 {
               let fraction = min(1, max(0, seconds / durationSeconds))
-              if fraction - lastEmittedProgress >= 0.02 {
+              if fraction - lastEmittedProgress >= 0.01 {
                 lastEmittedProgress = fraction
-                onProgress?(fraction)
+                onProgress?(fraction, min(framesAppended, framesTotal), framesTotal)
               }
             }
             return false
@@ -10742,12 +10879,16 @@ public class MvmtCompositorModule: Module {
 
     AsyncFunction("renderVideo") { (request: CompositeRequestRecord) -> CompositeResultRecord in
       let exportId = request.exportId
-      return try await MvmtCompositorEngine.render(request) { progress in
+      return try await MvmtCompositorEngine.render(request) { report in
         if let exportId {
-          self.sendEvent("onExportProgress", [
+          var body: [String: Any] = [
             "exportId": exportId,
-            "progress": progress,
-          ])
+            "progress": report.progress,
+            "stage": report.stage,
+          ]
+          if let framesDone = report.framesDone { body["framesDone"] = framesDone }
+          if let framesTotal = report.framesTotal { body["framesTotal"] = framesTotal }
+          self.sendEvent("onExportProgress", body)
         }
       }
     }

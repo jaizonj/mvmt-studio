@@ -978,6 +978,16 @@ export function sanitizeTakeBackground(raw: unknown): TakeBackground | undefined
       ? { name: r.name }
       : {}),
     ...kindFields,
+    // Plate opacity 0..1, sparse: absent/junk stays absent
+    // (= 1 opaque, legacy plates byte-identical); a finite
+    // value clamps and round-trips (explicit 1 included — the
+    // payload omits it, the stored choice is the user's).
+    ...(() => {
+      const v = r.backgroundOpacity;
+      return typeof v === 'number' && Number.isFinite(v)
+        ? { backgroundOpacity: Math.min(1, Math.max(0, v)) }
+        : {};
+    })(),
     // One Edge slider (-2 tight .. +2 soft); legacy stored
     // `feather` 0..1 converts so old projects keep their edge.
     edge: typeof r.edge === 'number' ? clampEdge(r.edge) : edgeFromLegacyFeather(r.feather),
@@ -1756,6 +1766,37 @@ export function defaultMaskPosterBackground(mask: TakeMaskSettings): TakeBackgro
   };
 }
 
+/** Resolved plate-opacity payload fields: segment override
+ *  wins over the take plate's backgroundOpacity; absent = 1.
+ *  Emitted only when < 1 so untouched payloads stay
+ *  byte-identical (payload absent = 1). Junk reads as absent. */
+function backgroundOpacityPayload(
+  override: unknown,
+  plateOpacity: unknown,
+): { backgroundOpacity?: number } {
+  const clean = (v: unknown): number | undefined =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? Math.min(1, Math.max(0, v))
+      : undefined;
+  const resolved = clean(override) ?? clean(plateOpacity) ?? 1;
+  return resolved < 1 ? { backgroundOpacity: resolved } : {};
+}
+
+/** Clone-source payload fields: segment cloneTakeId resolved to
+ *  that take's CURRENT uri from options.takes (the clip-plate
+ *  pattern). Missing/self/junk drops both fields — the clone
+ *  modes then copy the cut's own person, never a stale file. */
+function cloneSourcePayload(
+  cloneTakeId: unknown,
+  selfTakeId: string | undefined,
+  takes: readonly Take[] | undefined,
+): { cloneTakeId?: string; cloneUri?: string } {
+  if (typeof cloneTakeId !== 'string' || !cloneTakeId) return {};
+  if (cloneTakeId === selfTakeId) return {};
+  const uri = takes?.find((t) => t.id === cloneTakeId)?.uri;
+  return uri ? { cloneTakeId, cloneUri: uri } : {};
+}
+
 /** Stored config → per-clip request payload (undefined = None).
  *  Project framing (person scale/offset, background fit) rides the
  *  same payload — omitted at defaults so untouched projects send
@@ -1781,7 +1822,19 @@ export function defaultMaskPosterBackground(mask: TakeMaskSettings): TakeBackgro
  *  clean original room when outlineOnly). maskEnabled false
  *  suppresses everything, cut effect included. A cut effect
  *  renders even when the take has no plate — outline effects
- *  never need a replacement background. */
+ *  never need a replacement background.
+ *
+ *  `options.backgroundOpacity` is the segment's per-cut plate
+ *  opacity override (EdlSegment.backgroundOpacity): it wins
+ *  over the take plate's TakeBackground.backgroundOpacity, and
+ *  the resolved value rides the payload only when < 1 (absent
+ *  = 1) — on the outline original-room plate too, so a clone /
+ *  outline cut can fade the room behind the person.
+ *  `options.cloneTakeId` is the segment's clone source take:
+ *  resolved to payload cloneTakeId/cloneUri from options.takes
+ *  (missing/self drops both = own-person clones). Preview and
+ *  export build through edlToCompositeRequest, which forwards
+ *  both and re-enforces them authoritatively. */
 export function backgroundRequestForTake(
   take: Take | undefined,
   framing?: ProjectFraming,
@@ -1790,6 +1843,8 @@ export function backgroundRequestForTake(
     maskEnabled?: MaskEnabledOverride;
     maskEffect?: PersonRenderConfig | null;
     outlineOnly?: boolean;
+    backgroundOpacity?: number;
+    cloneTakeId?: string;
   } = {},
 ): CompositeClipBackground | undefined {
   if (options.maskEnabled === false) return undefined;
@@ -1845,6 +1900,14 @@ export function backgroundRequestForTake(
       maskQuality: PERSON_MASK_RECIPE.quality,
       ...(mask.edgeDetail ? { edgeDetail: { ...mask.edgeDetail } } : {}),
       ...(mask.composite ? { composite: { ...mask.composite } } : {}),
+      // Plate opacity (segment override > take plate) + clone
+      // source ride the outline plate too — fading the original
+      // room behind a clone/outline cut is the point.
+      ...backgroundOpacityPayload(
+        options.backgroundOpacity,
+        effects.background?.backgroundOpacity,
+      ),
+      ...cloneSourcePayload(options.cloneTakeId, take?.id, options.takes),
       ...effect,
     };
   }
@@ -1917,6 +1980,11 @@ export function backgroundRequestForTake(
     ...(bg.blurAmount !== undefined ? { blurAmount: bg.blurAmount } : {}),
     ...(bg.dimAmount !== undefined ? { dimAmount: bg.dimAmount } : {}),
     ...(bg.sourceTakeId ? { sourceTakeId: bg.sourceTakeId } : {}),
+    // Plate opacity (segment override > this plate) emitted
+    // only when < 1; clone source resolved from options.takes.
+    // Both ride preview + export identically (one builder).
+    ...backgroundOpacityPayload(options.backgroundOpacity, bg.backgroundOpacity),
+    ...cloneSourcePayload(options.cloneTakeId, take?.id, options.takes),
     ...(bg.kind === 'transparent' ? { transparentPreview: true } : {}),
     edge: mask.edge,
     lightMatch: mask.lightMatch,

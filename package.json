@@ -77,6 +77,7 @@
     "test:composite-match": "tsc --ignoreConfig src/lib/compositeMatch.ts --outDir tests/.build-composite-match --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/composite-match.test.cjs",
     "test:loop-speed": "tsc --ignoreConfig src/lib/loopSpeed.ts --outDir tests/.build-loop-speed --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/loop-speed.test.cjs",
     "test:export-tiers": "tsc --ignoreConfig src/lib/exportTiers.ts src/lib/exportSize.ts src/lib/stageCache.ts --outDir tests/.build-export-tiers --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/export-tiers.test.cjs",
+    "test:export-progress": "tsc --ignoreConfig src/lib/exportProgress.ts --outDir tests/.build-export-progress --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/export-progress.test.cjs",
     "test:background-beat-artwork": "tsc --ignoreConfig src/lib/backgrounds.ts --outDir tests/.build-background-beat-artwork --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/background-beat-artwork.test.cjs",
     "test:editor-panel": "node --test tests/editorPanel.test.cjs",
     "test:core-flow": "node --test tests/core-flow.test.cjs",

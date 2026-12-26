@@ -81,6 +81,30 @@ import Foundation
 //   contain plate pixels, the staged foreground is the opaque
 //   finished frame (continuity blends cover the shared plate
 //   rather than dropping the insets).
+//   clone modes (2026-12-26, clone+opacity contract): the
+//   masked person as filmed duplicated side-by-side over the
+//   plate (the exact-original room on the outline-only route)
+//   — 'twin-clone' two copies, 'triple-clone' three,
+//   'mirror-clone' a pair with the right copy flipped
+//   horizontally. Geometry mirrors clonePersonLayers in
+//   src/lib/posterStencil.ts exactly: copies centred as a
+//   group on the subject centre, adjacent centres
+//   splatterAmount (fraction of canvas width) apart, per-copy
+//   scale splatterScale (payload px = 18 x scale), group
+//   offset echoOffset/echoAngle, copy opacity
+//   opacity x echoOpacity, optional per-copy outline ring +
+//   glow in `color` at outlineWidth. Defaults (spacing
+//   0.42/0.30, scale 0.9/0.8) scale copies to fit side by
+//   side. When the caller passes a clone subject (another
+//   take's frame + matte, background.cloneTakeId/cloneUri)
+//   the extra copies are that person — twin/mirror right
+//   copy, triple both side copies, centre stays the clip's
+//   own — each copy anchored by its own matte centroid onto
+//   the group slot. Staged foreground is the clone union
+//   premultiplied over transparency, so continuity blends
+//   carry every copy. Layout is a pure function of mode +
+//   config + quantised matte centroid: deterministic,
+//   preview = export.
 //   Animation time arrives as a resolved param from the EDL
 //   clock (staged timeSeconds/bpm) — deterministic, preview =
 //   export, never wall clock. Near-black `color` is replaced by
@@ -282,7 +306,8 @@ struct PersonRenderRecord: Record {
   /// 'freeze-ghost' | 'scribble' | 'doodle' | 'rgb-outline' |
   /// 'dotted-contour' | 'flame-outline' | 'electric-outline' |
   /// 'sparkle-trail' | 'outline-pulse' | 'silhouette-flash' |
-  /// 'recursive-inset' | 'inset-clone' ('normal' = absent).
+  /// 'recursive-inset' | 'inset-clone' | 'twin-clone' |
+  /// 'triple-clone' | 'mirror-clone' ('normal' = absent).
   @Field
   var mode: String = "normal"
 
@@ -435,7 +460,7 @@ struct PersonRenderRecord: Record {
       "scribble", "doodle", "rgb-outline", "dotted-contour",
       "flame-outline", "electric-outline", "sparkle-trail",
       "outline-pulse", "silhouette-flash", "recursive-inset",
-      "inset-clone":
+      "inset-clone", "twin-clone", "triple-clone", "mirror-clone":
       return true
     default:
       return false
@@ -476,6 +501,9 @@ struct PersonRenderResolved {
     case silhouetteFlash = 21
     case recursiveInset = 22
     case insetClone = 23
+    case twinClone = 24
+    case tripleClone = 25
+    case mirrorClone = 26
   }
 
   var mode: Mode
@@ -552,6 +580,9 @@ struct PersonRenderResolved {
     case "silhouette-flash": mode = .silhouetteFlash
     case "recursive-inset": mode = .recursiveInset
     case "inset-clone": mode = .insetClone
+    case "twin-clone": mode = .twinClone
+    case "triple-clone": mode = .tripleClone
+    case "mirror-clone": mode = .mirrorClone
     default: mode = .duotone
     }
     // Per-mode fallbacks match the header's recommended JS
@@ -562,7 +593,8 @@ struct PersonRenderResolved {
     case .neon, .splatter, .hearts, .doodle, .outlinePulse:
       primaryFallback = "#FF2E88"
     case .sticker, .chalkOutline, .scribble, .dottedContour,
-      .recursiveInset, .insetClone:
+      .recursiveInset, .insetClone, .twinClone, .tripleClone,
+      .mirrorClone:
       primaryFallback = "#FFFFFF"
     case .flameOutline: primaryFallback = "#FF6A00"
     case .electricOutline, .freezeGhost: primaryFallback = "#33CCFF"
@@ -708,6 +740,11 @@ struct PersonRenderResolved {
 /// the same frame.
 final class PosterStencilRenderer {
   private let refiner = MaskEdgeRefiner()
+  /// Second refiner for a clone-from-another-take matte: the
+  /// refiner's purpose slots are fixed, so refining two mattes
+  /// through one instance in a single graph would share filter
+  /// instances across nodes (slot discipline, header).
+  private let cloneRefiner = MaskEdgeRefiner()
   private var filters: [String: CIFilter] = [:]
   /// Downsample render for the inset-clone matte centroid
   /// (same synchronous-small-render pattern as ProCompositor's
@@ -754,6 +791,13 @@ final class PosterStencilRenderer {
     timeSeconds: Double = 0,
     bpm: Double? = nil,
     beatOffsetSeconds: Double = 0,
+    // Clone-from-another-take subject (clone modes only): the
+    // other take's canvas-space frame + raw matte, sampled by
+    // the caller at this clip's source time. Nil (or a matte
+    // that fails refinement) = extra copies of the clip's own
+    // person — graceful, never a hole.
+    cloneForeground: CIImage? = nil,
+    cloneMask: CIImage? = nil,
     extent: CGRect
   ) -> Staged? {
     guard let config = PersonRenderResolved(
@@ -803,6 +847,21 @@ final class PosterStencilRenderer {
       return stagedInset(
         fg: fg, alpha: alpha, bg: bg, config: config, slot: slot,
         timeSeconds: timeSeconds, extent: extent)
+    case .twinClone, .tripleClone, .mirrorClone:
+      // Clone matte through the SAME edge params (switching
+      // the clone source never moves the edge), on the second
+      // refiner. Failure drops to own-person copies.
+      var cloneAlpha: CIImage?
+      if let cloneForeground, let cloneMask {
+        cloneAlpha = cloneRefiner.refinedAlpha(
+          mask: cloneMask, guide: cloneForeground.cropped(to: extent),
+          params: params, resolved: resolved, extent: extent)
+      }
+      return stagedClone(
+        fg: fg, alpha: alpha,
+        cloneFg: cloneAlpha != nil ? cloneForeground?.cropped(to: extent) : nil,
+        cloneAlpha: cloneAlpha,
+        bg: bg, config: config, slot: slot, extent: extent)
     case .halftone, .neon, .rgbSplit, .splatter, .sticker, .echo,
       .hearts, .chalkOutline, .freezeGhost, .scribble, .doodle,
       .rgbOutline, .dottedContour, .flameOutline, .electricOutline,
@@ -1017,6 +1076,183 @@ final class PosterStencilRenderer {
     }
     let composited = result.cropped(to: extent)
     return Staged(foreground: composited, composited: composited)
+  }
+
+  /// Clone modes: the masked person as filmed, duplicated
+  /// side-by-side over the plate. Geometry mirrors
+  /// clonePersonLayers (src/lib/posterStencil.ts): group
+  /// centred on the subject centre (quantised matte centroid,
+  /// frame centre when the matte has no usable coverage),
+  /// adjacent centres splatterAmount x canvas width apart,
+  /// per-copy scale splatterScale (payload px / 18), group
+  /// offset echoDX/echoDY, copy opacity opacity x echoOpacity
+  /// (echoOpacity absent = 1), mirror-clone's right copy
+  /// flipped. Alias values outside the designed ranges (a
+  /// generic payload carrying another mode's tweaks) fall back
+  /// to the mode defaults, like the inset aliases. With a
+  /// clone subject the extra copies are that person (twin /
+  /// mirror: right; triple: both sides, centre stays own),
+  /// each anchored by its own centroid onto the slot centre.
+  /// Copies composite left-to-right over the plate; the
+  /// foreground is the same union over transparency.
+  private func stagedClone(
+    fg: CIImage, alpha: CIImage,
+    cloneFg: CIImage?, cloneAlpha: CIImage?,
+    bg: CIImage, config: PersonRenderResolved, slot: Int,
+    extent: CGRect
+  ) -> Staged? {
+    let count = config.mode == .tripleClone ? 3 : 2
+    // JS defaults: twin/mirror spacing 0.42 scale 0.9, triple
+    // spacing 0.30 scale 0.8. SplatterAmount is already 0..1
+    // clamped in the resolved config; a near-zero spacing is
+    // another mode's tweak, not a designed clone layout.
+    let spacing = (0.08...0.9).contains(Double(config.splatterAmount))
+      ? Double(config.splatterAmount)
+      : (count == 3 ? 0.30 : 0.42)
+    let rawScale = Double(config.splatterCellPx) / (18 * config.scale)
+    let copyScale = (0.25...1.5).contains(rawScale)
+      ? rawScale : (count == 3 ? 0.8 : 0.9)
+    let copyOpacity = config.opacity
+      * (config.echoOpacity >= 0 ? min(1, config.echoOpacity) : 1)
+
+    guard
+      let ownLayer = cloneSubjectLayer(
+        fg: fg, alpha: alpha, config: config,
+        purpose: "clone|\(slot)|own", extent: extent)
+    else { return nil }
+    // Clone layer is optional: any failure (kernel, matte)
+    // drops the extra copies back to the clip's own person.
+    let cloneLayer = cloneFg.flatMap { cloneImage in
+      cloneAlpha.flatMap { cloneMatte in
+        cloneSubjectLayer(
+          fg: cloneImage, alpha: cloneMatte, config: config,
+          purpose: "clone|\(slot)|clone", extent: extent)
+      }
+    }
+
+    let ownCenter = matteCentroid(alpha: alpha, extent: extent)
+      ?? CGPoint(x: extent.midX, y: extent.midY)
+    let cloneCenter = cloneAlpha.flatMap {
+      matteCentroid(alpha: $0, extent: extent)
+    } ?? ownCenter
+    // Group offset (echoOffset/echoAngle aliases), capped so
+    // a stale echo trail offset cannot throw the group out of
+    // frame; JS defaults send 0.
+    let groupDX = min(
+      extent.width * 0.25, max(-extent.width * 0.25, config.echoDX))
+    let groupDY = min(
+      extent.height * 0.25, max(-extent.height * 0.25, config.echoDY))
+
+    var foreground = CIImage(color: .clear).cropped(to: extent)
+    var composited = bg
+    for index in 0..<count {
+      let isCloneCopy = cloneLayer != nil
+        && (count == 3 ? index != 1 : index == count - 1)
+      let layer = isCloneCopy ? cloneLayer! : ownLayer
+      let anchor = isCloneCopy ? cloneCenter : ownCenter
+      let offsetX = (Double(index) - Double(count - 1) / 2)
+        * spacing * Double(extent.width)
+      let target = CGPoint(
+        x: ownCenter.x + CGFloat(offsetX) + groupDX,
+        y: ownCenter.y + groupDY)
+      let flipped = config.mode == .mirrorClone && index == count - 1
+      // Scale (and flip) about the copy's own centroid, then
+      // land that centroid on the slot centre.
+      let transform = CGAffineTransform(
+        translationX: -anchor.x, y: -anchor.y)
+        .concatenating(CGAffineTransform(
+          scaleX: CGFloat(copyScale) * (flipped ? -1 : 1),
+          y: CGFloat(copyScale)))
+        .concatenating(CGAffineTransform(
+          translationX: target.x, y: target.y))
+      var copy = layer.transformed(by: transform).cropped(to: extent)
+      if copyOpacity < 0.999 {
+        guard
+          let faded = PosterStencilKernels.scaleOpacity?.apply(
+            extent: extent,
+            roiCallback: { _, rect in rect },
+            arguments: [copy, NSNumber(value: copyOpacity)])
+        else { return nil }
+        copy = faded.cropped(to: extent)
+      }
+      foreground = copy.composited(over: foreground).cropped(to: extent)
+      composited = copy.composited(over: composited).cropped(to: extent)
+    }
+    return Staged(foreground: foreground, composited: composited)
+  }
+
+  /// One clone copy's premultiplied subject: filmed person
+  /// through the matte, plus the optional outline ring + glow
+  /// (neon alias fields) built once at source scale so every
+  /// copy of the same person shares the layer graph. Ring =
+  /// dilated matte minus matte in `color` (sticker kernel,
+  /// no shadow); glow = blurred ring band under the subject,
+  /// capped like the inset border glow. A near-black primary
+  /// is the generic payload colour, not a designed ring —
+  /// white instead (inset border rule). Outline failure drops
+  /// the ring only; kernel failure drops the layer (nil).
+  private func cloneSubjectLayer(
+    fg: CIImage, alpha: CIImage, config: PersonRenderResolved,
+    purpose: String, extent: CGRect
+  ) -> CIImage? {
+    let ringPx = config.outlinePx
+    guard ringPx >= 1.5 * config.scale, ringPx <= 32 * config.scale else {
+      return PosterStencilKernels.premultiply?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: [fg, alpha, NSNumber(value: Float(1))])?
+        .cropped(to: extent)
+    }
+    let primaryLuma = 0.2126 * config.primary.x
+      + 0.7152 * config.primary.y + 0.0722 * config.primary.z
+    let ringColor = primaryLuma < 0.08
+      ? CIVector(x: 1, y: 1, z: 1) : config.primary
+    guard
+      let dilated = morphology(
+        purpose: "\(purpose)|dilate", alpha, radius: ringPx,
+        dilate: true, extent: extent),
+      let shadow = blur(
+        purpose: "\(purpose)|shadow", dilated,
+        sigma: max(2, ringPx * 0.8), extent: extent),
+      let subject = PosterStencilKernels.sticker?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: [
+          fg, alpha, dilated, shadow, ringColor,
+          NSNumber(value: Float(0)),
+        ])?.cropped(to: extent)
+    else { return nil }
+    guard config.glowStrength > 0.01, config.glowSigmaPx > 0.5,
+      let band = PosterStencilKernels.band?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: [dilated, alpha])?.cropped(to: extent),
+      let glowBlur = blur(
+        purpose: "\(purpose)|glow", band, sigma: config.glowSigmaPx,
+        extent: extent)
+    else { return subject }
+    // Glow colour: ring colour at band alpha, blurred, capped
+    // strength — built with the premultiply kernel over a
+    // solid colour frame, then scaled like the inset glow.
+    let glowColorFrame = CIImage(
+      color: CIColor(
+        red: ringColor.x, green: ringColor.y, blue: ringColor.z))
+      .cropped(to: extent)
+    guard
+      let glowLayer = PosterStencilKernels.premultiply?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: [glowColorFrame, glowBlur, NSNumber(value: Float(1))])?
+        .cropped(to: extent),
+      let glow = PosterStencilKernels.scaleOpacity?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: [
+          glowLayer,
+          NSNumber(value: min(0.6, config.glowStrength * 0.6)),
+        ])?.cropped(to: extent)
+    else { return subject }
+    return subject.composited(over: glow).cropped(to: extent)
   }
 
   /// One bordered inset: border glow (the neon glow fields),
@@ -1330,9 +1566,11 @@ final class PosterStencilRenderer {
         beatOffsetSeconds: beatOffsetSeconds, extent: extent)
 
     case .silhouette, .stencil, .duotone, .posterize,
-      .recursiveInset, .insetClone:
-      // Ramp modes stage via stagedRamp, inset modes via
-      // stagedInset (both need the plate); never reached here.
+      .recursiveInset, .insetClone, .twinClone, .tripleClone,
+      .mirrorClone:
+      // Ramp modes stage via stagedRamp, inset/clone modes via
+      // stagedInset/stagedClone (all need the plate); never
+      // reached here.
       return nil
     }
   }

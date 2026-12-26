@@ -184,6 +184,13 @@ export interface TakeBackground {
    *  disclosure; sanitized in sanitizeTakeBackground. Light
    *  wrap stays in edgeDetail.wrap / lightMatch. */
   composite?: BackgroundCompositeConfig;
+  /** Background plate opacity 0..1 (2026-12-26 clone+opacity
+   *  contract): the plate blends over black/original at this
+   *  alpha, person unaffected. Absent = 1 (fully opaque, every
+   *  pre-existing project byte-identical); the request payload
+   *  omits it at 1. A per-cut EdlSegment.backgroundOpacity
+   *  overrides it. Sanitized in sanitizeTakeBackground. */
+  backgroundOpacity?: number;
   /** Animation settings; only meaningful when kind is 'poster'. */
   poster?: PosterAnimation;
   /** Person render effect over this background (silhouette /

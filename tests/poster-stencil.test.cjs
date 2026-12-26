@@ -16,6 +16,10 @@ const {
   PERSON_RENDER_MODE_META,
   NEW_OUTLINE_EFFECT_MODES,
   INSET_EFFECT_MODES,
+  CLONE_EFFECT_MODES,
+  CLONE_COPY_COUNT,
+  isCloneEffectMode,
+  clonePersonLayers,
   OUTLINE_EFFECT_MODES,
   isOutlineEffectMode,
   HALFTONE_PRESETS,
@@ -166,6 +170,8 @@ test('mode list: normal + exactly the effect modes, meta covers all', () => {
     'sparkle-trail', 'outline-pulse', 'silhouette-flash',
     // Inset effects (2026-12-26 reference-video contract).
     'recursive-inset', 'inset-clone',
+    // Clone effects (2026-12-26 clone+opacity contract).
+    'twin-clone', 'triple-clone', 'mirror-clone',
   ]);
   assert.deepEqual(PERSON_RENDER_MODES, ['normal', ...PERSON_EFFECT_MODES]);
   assert.deepEqual(
@@ -201,12 +207,14 @@ test('outline effects: 12 new modes + 2 insets + 5 older outline-capable, native
     'sparkle-trail', 'outline-pulse', 'silhouette-flash',
   ]);
   assert.deepEqual(INSET_EFFECT_MODES, ['recursive-inset', 'inset-clone']);
+  assert.deepEqual(CLONE_EFFECT_MODES, ['twin-clone', 'triple-clone', 'mirror-clone']);
   assert.deepEqual(OUTLINE_EFFECT_MODES, [
     ...NEW_OUTLINE_EFFECT_MODES,
     ...INSET_EFFECT_MODES,
+    ...CLONE_EFFECT_MODES,
     'neon-outline', 'sticker', 'halftone', 'echo-clone', 'rgb-split',
   ]);
-  assert.equal(OUTLINE_EFFECT_MODES.length, 19);
+  assert.equal(OUTLINE_EFFECT_MODES.length, 22);
   for (const mode of OUTLINE_EFFECT_MODES) assert.ok(isOutlineEffectMode(mode), mode);
   assert.equal(isOutlineEffectMode('silhouette'), false);
   assert.equal(isOutlineEffectMode('normal'), false);
@@ -636,6 +644,7 @@ test('bridge contract: payload keys/modes == Swift record == bridge type', () =>
     'rgb-split', 'posterize', 'splatter', 'sticker', 'echo',
     ...NEW_OUTLINE_EFFECT_MODES,
     ...INSET_EFFECT_MODES,
+    ...CLONE_EFFECT_MODES,
   ].sort();
   assert.deepEqual(payloadModes.sort(), expectedPayloadModes, 'payload mode ids');
   for (const mode of swiftModes) {
@@ -827,4 +836,62 @@ test('renderLayers: real stack emits layers AND native reads them (masking P1-7)
   assert.ok(transitions.includes('blendLayer('), 'stage blends each layer');
   assert.ok(stencil.includes('func blendLayer('), 'blend implementation');
   assert.ok(stencil.includes('layerBlend'), 'blend kernel');
+});
+
+test('clone effects: defaults, pinned copy count, geometry, payload aliases', () => {
+  assert.deepEqual(CLONE_COPY_COUNT, {
+    'twin-clone': 2, 'triple-clone': 3, 'mirror-clone': 2,
+  });
+  for (const mode of CLONE_EFFECT_MODES) {
+    assert.ok(isCloneEffectMode(mode), mode);
+    assert.ok(isOutlineEffectMode(mode), `${mode} per-cut over original plate`);
+    const d = PERSON_RENDER_DEFAULTS[mode];
+    assert.equal(d.echoCount, CLONE_COPY_COUNT[mode], mode);
+    assert.equal(d.echoOffsetX, 0, 'group centred');
+    assert.equal(d.echoOffsetY, 0, mode);
+    assert.equal(d.echoOpacity, 1, 'copies fully opaque');
+    assert.ok(d.splatterAmount > 0 && d.splatterAmount < 1, 'spacing fraction');
+    assert.ok(d.splatterScale > 0 && d.splatterScale <= 1, 'per-copy scale');
+    // Copy count is mode-fixed: a stale echo tweak cannot crowd it.
+    assert.equal(sanitizePersonRender({ mode, echoCount: 6 }).echoCount,
+      CLONE_COPY_COUNT[mode], mode);
+    // Payload: native id = JS id, filmed person, alias fields ride.
+    const payload = personRenderPayload({ mode });
+    assert.equal(payload.mode, mode);
+    assert.equal(NATIVE_PERSON_RENDER_MODE[mode], mode);
+    assert.equal(payload.filmedSubject, true, mode);
+    assert.equal(payload.hollow, false, mode);
+    assert.equal(payload.echoCount, CLONE_COPY_COUNT[mode], mode);
+    assert.equal(payload.splatterAmount, d.splatterAmount, 'spacing');
+    assert.equal(payload.splatterScale, 18 * d.splatterScale, 'scale px');
+    assert.equal(payload.echoOpacity, 1, mode);
+    assert.equal(payload.color, d.neonColor, 'per-copy outline colour');
+    const meta = PERSON_RENDER_MODE_META.find((m) => m.mode === mode);
+    assert.ok(meta && meta.label && meta.blurb, mode);
+  }
+  assert.equal(isCloneEffectMode('echo-clone'), false);
+  assert.equal(isCloneEffectMode('normal'), false);
+
+  // Geometry: twin pair centred at -/+ spacing/2, triple row,
+  // mirror right copy flipped, group shift + opacity multiply.
+  const twin = clonePersonLayers(PERSON_RENDER_DEFAULTS['twin-clone']);
+  assert.equal(twin.length, 2);
+  assert.ok(Math.abs(twin[0].offsetXFraction + 0.21) < 1e-9);
+  assert.ok(Math.abs(twin[1].offsetXFraction - 0.21) < 1e-9);
+  assert.deepEqual(twin.map((l) => l.flipped), [false, false]);
+  const triple = clonePersonLayers(PERSON_RENDER_DEFAULTS['triple-clone']);
+  assert.deepEqual(
+    triple.map((l) => Math.round(l.offsetXFraction * 100)),
+    [-30, 0, 30],
+  );
+  const mirror = clonePersonLayers({
+    ...PERSON_RENDER_DEFAULTS['mirror-clone'],
+    echoOffsetX: 108, echoOffsetY: -20, opacity: 0.5, echoOpacity: 0.4,
+  });
+  assert.deepEqual(mirror.map((l) => l.flipped), [false, true]);
+  assert.ok(Math.abs(mirror[0].offsetXFraction - (-0.21 + 0.1)) < 1e-9);
+  assert.equal(mirror[0].offsetYPx, -20);
+  assert.ok(Math.abs(mirror[0].opacity - 0.2) < 1e-9);
+  assert.deepEqual(clonePersonLayers(PERSON_RENDER_DEFAULTS['echo-clone']), []);
+  assert.deepEqual(clonePersonLayers(PERSON_RENDER_DEFAULTS.normal), []);
 });

@@ -3,6 +3,8 @@ import { Directory, File, Paths } from 'expo-file-system';
 import { sanitizeTakeBackground, sanitizeTakeEffectsFields } from './backgrounds';
 import { ASPECT_OPTIONS, sanitizeFraming, sanitizePersonTransform } from './framing';
 import {
+  sanitizeBackgroundOpacity,
+  sanitizeCloneTakeId,
   sanitizeMaskEffect,
   sanitizeOutlineOnly,
   sanitizeTransitionIn,
@@ -412,6 +414,17 @@ function sanitizeEdl(raw: unknown): Edl | null {
     else delete segment.maskEffect;
     if (sanitizeOutlineOnly(seg.outlineOnly)) segment.outlineOnly = true;
     else delete segment.outlineOnly;
+    // Per-cut plate opacity override: finite clamps 0..1 and
+    // round-trips (explicit 1 forces opaque over a faded take
+    // plate); junk/absent drops to absent = inherit the take.
+    // Clone source take id: non-empty string round-trips, junk
+    // drops to absent = own-person clones.
+    const backgroundOpacity = sanitizeBackgroundOpacity(seg.backgroundOpacity);
+    if (backgroundOpacity !== undefined) segment.backgroundOpacity = backgroundOpacity;
+    else delete segment.backgroundOpacity;
+    const cloneTakeId = sanitizeCloneTakeId(seg.cloneTakeId);
+    if (cloneTakeId) segment.cloneTakeId = cloneTakeId;
+    else delete segment.cloneTakeId;
     segments.push(segment);
   }
   const edl: Obj = { ...raw, segments };

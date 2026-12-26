@@ -2835,7 +2835,17 @@ final class PersonMaskProvider {
     if let coverage { measuredCoverage[index] = coverage }
     frameCache[index] = image
     frameOrder.append(index)
-    while frameOrder.count > 6, let oldest = frameOrder.first {
+    // Byte-budgeted decoded-frame cache (export speed): the old
+    // fixed 6 frames evicted constantly during an export, where
+    // transition windows + body spans re-request a take's matte
+    // frames after neighbouring frames pushed them out — each
+    // miss is an AVAssetImageGenerator seek+decode on the
+    // compositor queue. ~24 MB of gray frames per provider
+    // (540x960 standard matte -> 48 frames; 1080x1920 Max matte
+    // -> 12), floored at the old 6. Providers cap at 8, and
+    // purgeFrameCache still drops everything on memory warning.
+    let frameCacheLimit = max(6, min(48, 24_000_000 / max(1, width * height)))
+    while frameOrder.count > frameCacheLimit, let oldest = frameOrder.first {
       frameOrder.removeFirst()
       frameCache.removeValue(forKey: oldest)
       measuredCoverage.removeValue(forKey: oldest)
@@ -2844,10 +2854,9 @@ final class PersonMaskProvider {
     return image
   }
 
-  /// Drop decoded mask frames (memory warning). The 6-frame cap
-  /// bounds this cache at ~6 × 540×960 gray ≈ 3 MB per provider,
-  /// 8 providers ≈ 25 MB worst case; purging is still the
-  /// cheapest memory to hand back.
+  /// Drop decoded mask frames (memory warning). The byte budget
+  /// bounds this cache at ~24 MB gray per provider; purging is
+  /// still the cheapest memory to hand back.
   func purgeFrameCache() {
     lock.lock()
     frameCache.removeAll()

@@ -55,6 +55,13 @@ import {
 } from '../../lib/exportTiers';
 import { useEqSongUri } from '../../lib/autoEq';
 import {
+  EMPTY_EXPORT_PROGRESS,
+  estimateEtaSeconds,
+  exportProgressLabel,
+  sanitizeExportStage,
+  type ExportProgressDetail,
+} from '../../lib/exportProgress';
+import {
   backgroundRequestForTake,
   prepareBundledBackgroundAssets,
   requestNeedsBundledBackgroundArtwork,
@@ -376,9 +383,23 @@ function StageTransportProgress({
   );
 }
 
-function LiveExportProgressRing({ progressStore }: { progressStore: TickStore<number> }) {
-  const progress = useTickValue(progressStore);
-  return <ExportProgressRing progress={progress} />;
+function LiveExportProgressRing({
+  progressStore,
+}: {
+  progressStore: TickStore<ExportProgressDetail>;
+}) {
+  const detail = useTickValue(progressStore);
+  return <ExportProgressRing progress={detail.progress} />;
+}
+
+/** Stage + frame count + ETA line (native progress detail). */
+function LiveExportProgressLabel({
+  progressStore,
+}: {
+  progressStore: TickStore<ExportProgressDetail>;
+}) {
+  const detail = useTickValue(progressStore);
+  return <Text style={styles.progressLabel}>{exportProgressLabel(detail)}</Text>;
 }
 
 export default function ExportScreen() {
@@ -583,6 +604,8 @@ export default function ExportScreen() {
             maskEnabled,
             maskEffect: cutMask?.maskEffect,
             outlineOnly: cutMask?.outlineOnly,
+          backgroundOpacity: cutMask?.backgroundOpacity,
+          cloneTakeId: cutMask?.cloneTakeId,
           }),
         // Keyframe tracks: identical to the editor preview build.
         keyframes: studio.keyframes,
@@ -752,7 +775,10 @@ export default function ExportScreen() {
   const progressShownRef = useRef(0);
   const [cancelling, setCancelling] = useState(false);
   const [phase, setPhase] = useState<RenderPhase>('idle');
-  const [progressStore] = useState(() => new TickStore(0));
+  const [progressStore] = useState(() => new TickStore<ExportProgressDetail>(EMPTY_EXPORT_PROGRESS));
+  // First native progress event's timestamp: ETA rate is measured
+  // from there, so mask/artwork prep gates never inflate it.
+  const progressStartedAtRef = useRef<number | null>(null);
   const setProgress = progressStore.set;
   const [result, setResult] = useState<CompositeResult | null>(null);
   const [renderedKey, setRenderedKey] = useState<string | null>(null);
@@ -785,17 +811,27 @@ export default function ExportScreen() {
   useEffect(() => {
     const sub = addExportProgressListener((event) => {
       if (event.exportId !== exportIdRef.current) return;
-      // Monotonic, whole-percent only: later stages (repair,
-      // flatten, corrective pass) report on their own scale and
-      // must never move the bar backwards, and sub-percent
-      // updates only re-render this screen (preview included).
+      // Monotonic: later stages (repair, corrective pass) report
+      // on their own scale and must never move the bar backwards.
+      // Detail (stage/frames/ETA) rides the TickStore leaf.
       const next = Math.max(progressShownRef.current, Math.min(1, Math.max(0, event.progress)));
-      if (Math.round(next * 100) !== Math.round(progressShownRef.current * 100)) {
-        progressShownRef.current = next;
-        setProgress(next);
-      } else {
-        progressShownRef.current = next;
+      progressShownRef.current = next;
+      if (progressStartedAtRef.current === null && next > 0) {
+        progressStartedAtRef.current = Date.now();
       }
+      const elapsedSeconds =
+        progressStartedAtRef.current === null
+          ? 0
+          : (Date.now() - progressStartedAtRef.current) / 1000;
+      // Detail updates ride the TickStore leaf only (ring + label),
+      // so native emit rate never re-renders the whole screen.
+      setProgress({
+        progress: next,
+        stage: sanitizeExportStage(event.stage),
+        framesDone: typeof event.framesDone === 'number' ? event.framesDone : null,
+        framesTotal: typeof event.framesTotal === 'number' ? event.framesTotal : null,
+        etaSeconds: estimateEtaSeconds({ progress: next, elapsedSeconds }),
+      });
     });
     return () => sub.remove();
   }, [setProgress]);
@@ -871,7 +907,8 @@ export default function ExportScreen() {
     exportIdCounter += 1;
     exportIdRef.current = `export-${Date.now()}-${exportIdCounter}`;
     progressShownRef.current = 0;
-    setProgress(0);
+    progressStartedAtRef.current = null;
+    setProgress(EMPTY_EXPORT_PROGRESS);
     setCancelling(false);
     setErrorMessage(null);
     setSaveNote(null);
@@ -1549,9 +1586,11 @@ export default function ExportScreen() {
             <View>
               <View style={styles.progressRow}>
                 <LiveExportProgressRing progressStore={progressStore} />
-                <Text style={styles.progressLabel}>
-                  {prepNote ?? 'Rendering your video…'}
-                </Text>
+                {prepNote ? (
+                  <Text style={styles.progressLabel}>{prepNote}</Text>
+                ) : (
+                  <LiveExportProgressLabel progressStore={progressStore} />
+                )}
               </View>
               <Pressable
                 style={styles.cancelButton}

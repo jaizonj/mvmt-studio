@@ -168,6 +168,36 @@ export interface EdlSegment {
    * Only `true` is ever stored.
    */
   outlineOnly?: boolean;
+  /**
+   * Per-cut background plate opacity override 0..1 (2026-12-26
+   * clone+opacity contract). Absent = inherit the take plate's
+   * TakeBackground.backgroundOpacity (absent there = 1); a value
+   * — including an explicit 1 forcing opaque over a faded take
+   * plate — wins for this cut. Resolved in edlToCompositeRequest
+   * into payload background.backgroundOpacity (omitted at 1, so
+   * untouched cuts stay byte-identical), preview = export.
+   * Carried by layoutSegments / validateEdl / persistence.
+   */
+  backgroundOpacity?: number;
+  /**
+   * Clone-from-another-take (2026-12-26): with a clone person
+   * effect on this cut (maskEffect twin/triple/mirror/echo, or
+   * the take's clone effect), the extra copies are THIS take's
+   * masked person instead of copies of the cut's own. Absent =
+   * own-person clones. Resolved at request build to payload
+   * background.cloneTakeId + cloneUri (the take's current URI via
+   * the same takeUri lookup as clips; a missing/self reference
+   * drops to own-person clones, never a stale file). Native
+   * samples the clone at the same clip-local source time as the
+   * main clip — takes share the song region, so the clone
+   * performs the same song moment (per-take sync calibration of
+   * the clone take is NOT applied; that would need a sync lookup
+   * in the request builder). Inert without a masked plate/effect
+   * on the cut (maskEnabled false suppresses it with everything).
+   * Carried by layoutSegments / validateEdl / persistence;
+   * maskRequiredTakeIds includes it so its mask is prepared.
+   */
+  cloneTakeId?: string;
 }
 
 /** The per-cut mask fields forwarded to the take-background
@@ -179,6 +209,12 @@ export interface EdlSegment {
 export interface CutMaskOverride {
   maskEffect?: PersonRenderConfig | null;
   outlineOnly?: boolean;
+  /** Segment backgroundOpacity override (sanitised), forwarded so
+   *  the resolver can fold it over the take plate's opacity. */
+  backgroundOpacity?: number;
+  /** Segment cloneTakeId (sanitised), forwarded so the resolver
+   *  can resolve cloneUri from its takes list. */
+  cloneTakeId?: string;
 }
 
 /**
@@ -215,6 +251,29 @@ export function sanitizeMaskEffect(
  *  byte-identical). */
 export function sanitizeOutlineOnly(value: unknown): true | undefined {
   return value === true ? true : undefined;
+}
+
+/**
+ * Sanitised background opacity (segment override or take plate):
+ * a finite number clamps to 0..1 — an explicit 1 SURVIVES on a
+ * segment (it forces opaque over a faded take plate); anything
+ * else (absent, NaN, junk) reads as absent = inherit / opaque.
+ * The single sanitisation point for the segment field; the take
+ * plate field goes through backgrounds.ts with the same rule.
+ */
+export function sanitizeBackgroundOpacity(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.min(1, Math.max(0, value))
+    : undefined;
+}
+
+/**
+ * Sanitised cloneTakeId: a non-empty string survives verbatim
+ * (take ids are exact); anything else reads as absent =
+ * own-person clones.
+ */
+export function sanitizeCloneTakeId(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
 /**
@@ -924,6 +983,8 @@ export function layoutSegments(
     maskEnabled?: boolean;
     maskEffect?: PersonRenderConfig | null;
     outlineOnly?: boolean;
+    backgroundOpacity?: number;
+    cloneTakeId?: string;
   }[],
   base: Edl,
 ): Edl {
@@ -937,6 +998,8 @@ export function layoutSegments(
         maskEnabled: _rawMask,
         maskEffect: _rawMaskEffect,
         outlineOnly: _rawOutlineOnly,
+        backgroundOpacity: _rawBackgroundOpacity,
+        cloneTakeId: _rawCloneTakeId,
         ...rest
       } = p;
       // The first segment has no entry boundary — its transition
@@ -957,6 +1020,11 @@ export function layoutSegments(
       // ever stores `true`.
       const maskEffect = sanitizeMaskEffect(_rawMaskEffect);
       const outlineOnly = sanitizeOutlineOnly(_rawOutlineOnly);
+      // Background opacity override + clone source ride layout
+      // the same way: absent/junk store nothing, a clamped value
+      // (incl. explicit 1) and a take id round-trip.
+      const backgroundOpacity = sanitizeBackgroundOpacity(_rawBackgroundOpacity);
+      const cloneTakeId = sanitizeCloneTakeId(_rawCloneTakeId);
       const segment: EdlSegment = {
         ...rest,
         ...(transitionIn ? { transitionIn } : {}),
@@ -964,6 +1032,8 @@ export function layoutSegments(
         ...(maskEnabled !== undefined ? { maskEnabled } : {}),
         ...(maskEffect !== undefined ? { maskEffect } : {}),
         ...(outlineOnly ? { outlineOnly } : {}),
+        ...(backgroundOpacity !== undefined ? { backgroundOpacity } : {}),
+        ...(cloneTakeId ? { cloneTakeId } : {}),
         timelineStartFrame: cursor,
       };
       cursor += segmentTimelineDurationFrames(segment);
@@ -1001,6 +1071,8 @@ export function validateEdl(edl: Edl, assets: AssetMeasure[]): EdlValidation {
     maskEnabled?: boolean;
     maskEffect?: PersonRenderConfig | null;
     outlineOnly?: boolean;
+    backgroundOpacity?: number;
+    cloneTakeId?: string;
   }[] = [];
 
   for (const segment of edl.segments) {
@@ -1037,6 +1109,9 @@ export function validateEdl(edl: Edl, assets: AssetMeasure[]): EdlValidation {
     // clamping a source range never changes this cut's effect.
     const maskEffect = sanitizeMaskEffect(segment.maskEffect);
     const outlineOnly = sanitizeOutlineOnly(segment.outlineOnly);
+    // Opacity override + clone source ride validation too.
+    const backgroundOpacity = sanitizeBackgroundOpacity(segment.backgroundOpacity);
+    const cloneTakeId = sanitizeCloneTakeId(segment.cloneTakeId);
     kept.push({
       id: segment.id,
       takeId: segment.takeId,
@@ -1049,6 +1124,8 @@ export function validateEdl(edl: Edl, assets: AssetMeasure[]): EdlValidation {
       ...(maskEnabled !== undefined ? { maskEnabled } : {}),
       ...(maskEffect !== undefined ? { maskEffect } : {}),
       ...(outlineOnly ? { outlineOnly } : {}),
+      ...(backgroundOpacity !== undefined ? { backgroundOpacity } : {}),
+      ...(cloneTakeId ? { cloneTakeId } : {}),
     });
   }
 
@@ -1170,6 +1247,12 @@ export function edlWithKeyframeSpeeds(
         ? { maskEffect: sanitizeMaskEffect(segment.maskEffect) }
         : {}),
       ...(sanitizeOutlineOnly(segment.outlineOnly) ? { outlineOnly: true } : {}),
+      ...(sanitizeBackgroundOpacity(segment.backgroundOpacity) !== undefined
+        ? { backgroundOpacity: sanitizeBackgroundOpacity(segment.backgroundOpacity) }
+        : {}),
+      ...(sanitizeCloneTakeId(segment.cloneTakeId)
+        ? { cloneTakeId: sanitizeCloneTakeId(segment.cloneTakeId) }
+        : {}),
     };
   });
   return layoutSegments(partials, edl);
@@ -1240,6 +1323,13 @@ export function outlinePlateBackground(
       : {}),
     ...(base?.edgeDetail ? { edgeDetail: { ...base.edgeDetail } } : {}),
     ...(base?.composite ? { composite: { ...base.composite } } : {}),
+    // Plate opacity + clone source survive the outline forcing;
+    // edlToCompositeRequest re-resolves both authoritatively.
+    ...(base?.backgroundOpacity !== undefined
+      ? { backgroundOpacity: base.backgroundOpacity }
+      : {}),
+    ...(base?.cloneTakeId ? { cloneTakeId: base.cloneTakeId } : {}),
+    ...(base?.cloneUri ? { cloneUri: base.cloneUri } : {}),
     ...effect,
   };
 }
@@ -1311,6 +1401,14 @@ export function edlToCompositeRequest(
      * (outlinePlateBackground) whether or not the resolver
      * honours the third argument — backgroundRequestForTake
      * does, so the wired path and the fallback agree.
+     *
+     * The segment's backgroundOpacity override and cloneTakeId
+     * ride the same third argument, and the builder likewise
+     * enforces both itself: resolved opacity = segment override
+     * ?? resolver payload (the take plate) ?? 1, emitted only
+     * when < 1; cloneTakeId/cloneUri are set from the segment +
+     * takeUri lookup (missing/self drops both), never trusted
+     * from the resolver alone.
      */
     takeBackground?: (
       takeId: string,
@@ -1423,15 +1521,21 @@ export function edlToCompositeRequest(
     // its effect is stripped for this cut.
     const maskEffect = sanitizeMaskEffect(segment.maskEffect);
     const outlineOnly = sanitizeOutlineOnly(segment.outlineOnly);
+    // Per-cut plate opacity override + clone source, sanitised
+    // here like the mask fields and forwarded to the resolver.
+    const backgroundOpacity = sanitizeBackgroundOpacity(segment.backgroundOpacity);
+    const cloneTakeId = sanitizeCloneTakeId(segment.cloneTakeId);
     const resolvedBackground =
       maskEnabled === false
         ? undefined
         : (options.takeBackground?.(segment.takeId, maskEnabled, {
             ...(maskEffect !== undefined ? { maskEffect } : {}),
             ...(outlineOnly ? { outlineOnly } : {}),
+            ...(backgroundOpacity !== undefined ? { backgroundOpacity } : {}),
+            ...(cloneTakeId ? { cloneTakeId } : {}),
           }) ??
           (maskEnabled === true ? defaultMaskEnabledBackground() : undefined));
-    const clipBackground = ((): CompositeClipBackground | undefined => {
+    const rawClipBackground = ((): CompositeClipBackground | undefined => {
       if (maskEnabled === false) return undefined;
       if (maskEffect || outlineOnly) {
         // Cut config wins over the take stack (single render,
@@ -1464,6 +1568,35 @@ export function edlToCompositeRequest(
         return plate;
       }
       return resolvedBackground;
+    })();
+    // Enforce plate opacity + clone source authoritatively (the
+    // resolver folds the same values in the wired path; an
+    // unwired/legacy resolver cannot silently render the
+    // opposite of what the cut says). Opacity: segment override
+    // wins, else the resolver's (take plate) value sanitised,
+    // else 1 — emitted only when < 1 (absent = 1, byte-identical
+    // untouched payloads). Clone: segment cloneTakeId resolved
+    // through takeUri; missing/self/absent drops both fields
+    // (own-person clones). No plate = neither field exists.
+    const clipBackground = ((): CompositeClipBackground | undefined => {
+      if (!rawClipBackground) return undefined;
+      const {
+        backgroundOpacity: _resolverOpacity,
+        cloneTakeId: _resolverCloneTakeId,
+        cloneUri: _resolverCloneUri,
+        ...plate
+      } = rawClipBackground;
+      const resolvedOpacity =
+        backgroundOpacity ?? sanitizeBackgroundOpacity(_resolverOpacity) ?? 1;
+      const cloneUri =
+        cloneTakeId && cloneTakeId !== segment.takeId
+          ? takeUri(cloneTakeId)
+          : undefined;
+      return {
+        ...plate,
+        ...(resolvedOpacity < 1 ? { backgroundOpacity: resolvedOpacity } : {}),
+        ...(cloneTakeId && cloneUri ? { cloneTakeId, cloneUri } : {}),
+      };
     })();
     const jumpCut =
       boundary?.locationJumpCutOnBeat && !window
@@ -1669,6 +1802,10 @@ export function maskRequiredTakeIds(
   // background is ignored — it never suppresses the mask.)
   clips.forEach((clip, index) => {
     if (clip.background) add(clip.takeId);
+    // Clone-from-another-take: the clone person's precomputed
+    // mask is read under cloneTakeId — prepare/gate it too, or
+    // the extra copies silently fall back to live Vision.
+    if (clip.background?.cloneTakeId) add(clip.background.cloneTakeId);
     if (index === 0) return;
     const hasWindow = (clip.transitionInHalfSeconds ?? 0) > 0 && !!clip.transitionInStyleKind;
     if (!hasWindow) return;

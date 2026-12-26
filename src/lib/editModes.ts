@@ -134,6 +134,8 @@ type Partial = {
   maskEnabled?: boolean;
   maskEffect?: EdlSegment['maskEffect'];
   outlineOnly?: boolean;
+  backgroundOpacity?: number;
+  cloneTakeId?: string;
 };
 
 function partialOf(s: EdlSegment): Partial {
@@ -152,6 +154,8 @@ function partialOf(s: EdlSegment): Partial {
     ...(typeof s.maskEnabled === 'boolean' ? { maskEnabled: s.maskEnabled } : {}),
     ...(s.maskEffect !== undefined ? { maskEffect: s.maskEffect } : {}),
     ...(s.outlineOnly ? { outlineOnly: true } : {}),
+    ...(s.backgroundOpacity !== undefined ? { backgroundOpacity: s.backgroundOpacity } : {}),
+    ...(s.cloneTakeId ? { cloneTakeId: s.cloneTakeId } : {}),
   };
 }
 
