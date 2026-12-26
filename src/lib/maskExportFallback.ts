@@ -21,8 +21,12 @@ export interface MaskRecipeRung {
   options: MaskRecipeOptions;
 }
 
+function normalize(r: MaskRecipeOptions): Required<MaskRecipeOptions> {
+  return { fps: r.fps ?? 15, quality: r.quality ?? 'auto', maskShortEdge: r.maskShortEdge ?? 540 };
+}
 function sameRecipe(a: MaskRecipeOptions, b: MaskRecipeOptions): boolean {
-  return a.fps === b.fps && a.quality === b.quality && a.maskShortEdge === b.maskShortEdge;
+  const x = normalize(a); const y = normalize(b);
+  return x.fps === y.fps && x.quality === y.quality && x.maskShortEdge === y.maskShortEdge;
 }
 
 /** Best-first, deduplicated. `{}` = standard recipe (the one
@@ -30,7 +34,7 @@ function sameRecipe(a: MaskRecipeOptions, b: MaskRecipeOptions): boolean {
 export function maskRecipeLadder(tierOptions: MaskRecipeOptions): MaskRecipeRung[] {
   const rungs: MaskRecipeRung[] = [
     { label: 'tier', options: { ...tierOptions } },
-    { label: 'standard', options: {} },
+    { label: 'standard', options: { fps: 15, quality: 'auto', maskShortEdge: 540 } },
     { label: 'light', options: { fps: 8, quality: 'balanced', maskShortEdge: 360 } },
     { label: 'feather', options: { fps: 5, quality: 'fast', maskShortEdge: 360 } },
   ];

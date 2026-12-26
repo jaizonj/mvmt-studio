@@ -1077,9 +1077,12 @@ final class PosterStencilRenderer {
     // border-touching matte) must never become an outline: inset
     // the matte so alpha is zero in a border band; dilation then
     // only expands the PERSON toward the edge, never a rectangle.
-    let borderBand = max(6, extent.width * 0.012)
-    let alpha = refinedAlpha.cropped(
-      to: extent.insetBy(dx: borderBand, dy: borderBand))
+    let borderBand = max(3, extent.width * 0.004)
+    // Zero-fill (not bare crop): cropped extent would be
+    // edge-replicated by clamped morphology into a solid strip.
+    let alpha = refinedAlpha
+      .cropped(to: extent.insetBy(dx: borderBand, dy: borderBand))
+      .composited(over: CIImage(color: .black).cropped(to: extent))
 
     switch config.mode {
     case .silhouette, .stencil, .duotone, .posterize:
@@ -1100,6 +1103,7 @@ final class PosterStencilRenderer {
           guideKey: cloneForeground, params: params,
           resolved: resolved, clone: true, extent: extent)?
           .cropped(to: extent.insetBy(dx: borderBand, dy: borderBand))
+          .composited(over: CIImage(color: .black).cropped(to: extent))
       }
       return stagedClone(
         fg: fg, alpha: alpha,

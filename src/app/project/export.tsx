@@ -1026,7 +1026,7 @@ export default function ExportScreen() {
             }, 2000);
             const ready = await ensurePersonMasks(take, {
               priority: 'high',
-              verifyReady: rung.label === 'tier',
+              verifyReady: true,
               ...rung.options,
             }).finally(() => clearInterval(poll));
             if (exportCancelledRef.current) throw new Error('The export was cancelled.');
@@ -1042,6 +1042,8 @@ export default function ExportScreen() {
             preparedMaskOptions = rung.options as typeof tierMaskOptions;
             break;
           }
+          // Hot phone: lighter rungs would just reheat it.
+          if (failures.some((f) => f.includes('thermal-timeout'))) break;
         }
         setPrepNote(null);
         if (preparedMaskOptions) {
