@@ -890,40 +890,62 @@ enum PersonMaskEngine {
     let decodeWidth = min(1920, even(naturalW * decodeScale))
     let decodeHeight = min(1920, even(naturalH * decodeScale))
 
+    // Reader setup with fallback: the decode-cap size keys
+    // (197b4d0) are a prime suspect for whole-take prep failure
+    // (canAdd/startReading/short decode) while live preview
+    // works. Retry once format-only before failing.
     var reader: AVAssetReader?
     var output: AVAssetReaderTrackOutput?
-    var setupError: Error?
-    let setupException = personMaskAvTry {
-      do {
-        let createdReader = try AVAssetReader(asset: asset)
-        let createdOutput = AVAssetReaderTrackOutput(
-          track: track,
-          outputSettings: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            // Both documented key families for reader scaling
-            // (AVVideoSettings + CVPixelBuffer attributes), same
-            // values; whichever the reader honours caps decode.
-            AVVideoWidthKey: decodeWidth,
-            AVVideoHeightKey: decodeHeight,
-            kCVPixelBufferWidthKey as String: decodeWidth,
-            kCVPixelBufferHeightKey as String: decodeHeight,
-          ]
-        )
-        createdOutput.alwaysCopiesSampleData = false
-        guard createdReader.canAdd(createdOutput) else {
-          throw NSError(domain: "MVMTPersonMask", code: 1, userInfo: nil)
+    let settingsAttempts: [[String: Any]] = [
+      [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        AVVideoWidthKey: decodeWidth,
+        AVVideoHeightKey: decodeHeight,
+        kCVPixelBufferWidthKey as String: decodeWidth,
+        kCVPixelBufferHeightKey as String: decodeHeight,
+      ],
+      [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA],
+    ]
+    for settings in settingsAttempts {
+      var setupError: Error?
+      var candidateReader: AVAssetReader?
+      var candidateOutput: AVAssetReaderTrackOutput?
+      let setupException = personMaskAvTry {
+        do {
+          let createdReader = try AVAssetReader(asset: asset)
+          let createdOutput = AVAssetReaderTrackOutput(
+            track: track, outputSettings: settings)
+          createdOutput.alwaysCopiesSampleData = false
+          guard createdReader.canAdd(createdOutput) else {
+            throw NSError(domain: "MVMTPersonMask", code: 1, userInfo: nil)
+          }
+          createdReader.add(createdOutput)
+          candidateReader = createdReader
+          candidateOutput = createdOutput
+        } catch {
+          setupError = error
         }
-        createdReader.add(createdOutput)
-        reader = createdReader
-        output = createdOutput
-      } catch {
-        setupError = error
       }
+      guard setupException == nil, setupError == nil,
+        let candidateReader, let candidateOutput
+      else { continue }
+      var started = false
+      let startException = personMaskAvTry {
+        started = candidateReader.startReading()
+      }
+      if startException == nil, started {
+        reader = candidateReader
+        output = candidateOutput
+        break
+      }
+      NSLog(
+        "[MVMT] mask reader start failed, retrying format-only: %@",
+        candidateReader.error?.localizedDescription ?? "unknown")
     }
-    guard setupException == nil, setupError == nil, let reader, let output else { return false }
-    var started = false
-    let startException = personMaskAvTry { started = reader.startReading() }
-    guard startException == nil, started else { return false }
+    guard let reader, let output else {
+      recordFailure(takeId: takeId, reason: "reader-setup-or-start")
+      return false
+    }
     defer { _ = personMaskAvTry { reader.cancelReading() } }
 
     // Temp work files inside the cache dir; index.json last.
@@ -2475,7 +2497,7 @@ private final class MaskBlobWriter {
   func append(_ bytes: [UInt8]) -> (offset: Int, length: Int)? {
     // One matte frame, capped at the Max tier's pixel count; a
     // larger payload is a bug/corruption, not a frame to store.
-    guard bytes.count <= 1080 * 1920 else { return nil }
+    guard bytes.count <= 1920 * 1920 else { return nil }
     // Per-frame pool: NSData compression temporaries drain here
     // instead of accumulating across a long take's passes.
     let compressed = autoreleasepool {
@@ -2528,7 +2550,7 @@ private final class MaskBlobReader {
     }
     guard let decompressed,
       // Decompression-bomb bound: one matte frame max.
-      decompressed.count <= 1080 * 1920
+      decompressed.count <= 1920 * 1920
     else { return nil }
     if let expectedBytes, decompressed.count != expectedBytes { return nil }
     return [UInt8](decompressed)
@@ -2548,7 +2570,7 @@ private final class MaskFlowWriter {
   }
 
   func append(_ flow: [Int8]) -> Bool {
-    guard flow.count <= 1080 * 1920 else { return false }
+    guard flow.count <= 1920 * 1920 else { return false }
     let data = Data(flow.map { UInt8(bitPattern: $0) })
     do {
       try handle.write(contentsOf: data)
@@ -2568,7 +2590,7 @@ private final class MaskFlowReader {
   private let recordBytes: Int
 
   init?(url: URL, recordBytes: Int) {
-    guard recordBytes > 0, recordBytes <= 1080 * 1920,
+    guard recordBytes > 0, recordBytes <= 1920 * 1920,
       let data = try? Data(contentsOf: url, options: [.mappedIfSafe])
     else { return nil }
     self.data = data
