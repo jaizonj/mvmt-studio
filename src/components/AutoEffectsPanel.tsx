@@ -67,8 +67,7 @@ function presetChips(preset: AutoPresetView): string[] {
   const chips = ['Transitions every cut'];
   const pace = preset.shuffleFrequency ?? preset.frequency ?? preset.pace;
   if (pace) chips.push(`${humanize(pace)} pace`);
-  const look = preset.lookId ?? preset.look;
-  if (look) chips.push(`${humanize(look)} look`);
+  chips.push('Raw look');
   const mode = preset.rhythmModeId ?? preset.rhythmMode;
   if (mode) chips.push(humanize(mode));
   if (preset.outlinePattern || preset.outline || preset.maskEffect || preset.outlineModes) {
@@ -97,7 +96,7 @@ export function AutoEffectsPanel({
     <View style={styles.wrap}>
       <Text style={styles.caption}>
         {hasCut
-          ? 'One tap restyles the whole cut — transitions on every cut, plus pace and look. Your cuts and song sync stay put.'
+          ? 'One tap restyles the whole cut — transitions on every cut, plus pace — raw look, no grade. Your cuts and song sync stay put.'
           : 'Shuffle a cut first — then one tap here restyles the whole thing.'}
       </Text>
       <View style={styles.grid}>

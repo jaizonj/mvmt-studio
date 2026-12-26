@@ -491,6 +491,21 @@ enum PersonMaskEngine {
 
   private static let jobsLock = NSLock()
   private static var jobs: [String: JobBox] = [:]
+  /// Last preparation failure per take (diagnostics): JS used to
+  /// see only "failed". Bounded, cleared on success.
+  private static var lastFailureByTake: [String: String] = [:]
+  static func recordFailure(takeId: String, reason: String) {
+    guard !takeId.isEmpty else { return }
+    jobsLock.lock()
+    if lastFailureByTake.count > 64 { lastFailureByTake.removeAll() }
+    lastFailureByTake[takeId] = reason
+    jobsLock.unlock()
+    NSLog("[MVMT] person mask prep failed take=%@ reason=%@", takeId, reason)
+  }
+  static func lastFailure(takeId: String) -> String? {
+    jobsLock.lock(); defer { jobsLock.unlock() }
+    return lastFailureByTake[takeId]
+  }
   private static let gate = PersonMaskGate()
 
   private static func job(for key: String) -> JobBox? {
@@ -653,7 +668,9 @@ enum PersonMaskEngine {
         "status": "preparing", "progress": box.progress, "stage": box.stage,
       ])
     }
-    return personMaskJSONString(["status": "missing"])
+    var missing: [String: Any] = ["status": "missing"]
+    if let reason = lastFailure(takeId: takeId) { missing["failureReason"] = reason }
+    return personMaskJSONString(missing)
   }
 
   // -- Preparation --
@@ -681,6 +698,7 @@ enum PersonMaskEngine {
     guard let key = cacheKey(for: url, takeId: takeId, recipe: recipe),
       let directory = cacheDirectory(key: key, takeId: takeId, create: true)
     else {
+      recordFailure(takeId: takeId, reason: "cache-key-or-directory")
       progress(0, "failed")
       return nil
     }
@@ -735,6 +753,7 @@ enum PersonMaskEngine {
           // that never clears) must not pin this task forever.
           waitTicks += 1
           if waitTicks > 2400 {
+            recordFailure(takeId: takeId, reason: "wait-timeout")
             progress(0, "failed")
             return nil
           }
@@ -755,6 +774,7 @@ enum PersonMaskEngine {
       // instead of pinning unbounded job state.
       guard jobs.count < 16 else {
         jobsLock.unlock()
+        recordFailure(takeId: takeId, reason: "registry-full")
         progress(0, "failed")
         return nil
       }
@@ -785,6 +805,11 @@ enum PersonMaskEngine {
     }
     gate.release()
     guard ok else {
+      if !box.isCancelled {
+        recordFailure(
+          takeId: takeId,
+          reason: "compute-failed-at-\(box.stage)-\(Int(box.progress * 100))pct")
+      }
       progress(box.progress, box.isCancelled ? "cancelled" : "failed")
       return nil
     }

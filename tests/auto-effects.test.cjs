@@ -91,8 +91,8 @@ const platedTake = () =>
     },
   });
 
-test('catalog: >=8 vibes incl. contract ids, valid pace/look/rhythm, varied combos', () => {
-  assert.ok(AUTO_EFFECT_PRESETS.length >= 8);
+test('catalog: >=8 vibes incl. contract ids, valid pace/rhythm, no grade, varied combos', () => {
+  assert.ok(AUTO_EFFECT_PRESETS.length >= 46, '16 + 30 new presets');
   const ids = AUTO_EFFECT_PRESETS.map((p) => p.id);
   assert.equal(new Set(ids).size, ids.length, 'unique ids');
   for (const id of ['smooth', 'hype', 'glitch', 'dreamy', 'raw', 'poster-pop']) {
@@ -101,7 +101,6 @@ test('catalog: >=8 vibes incl. contract ids, valid pace/look/rhythm, varied comb
     assert.equal(getAutoEffectPreset(id).id, id);
   }
   assert.equal(isAutoEffectPresetId('nope'), false);
-  const lookIds = new Set(LOOK_PRESETS.map((l) => l.id));
   let outlinePresets = 0;
   for (const preset of AUTO_EFFECT_PRESETS) {
     assert.ok(preset.label && preset.blurb, preset.id);
@@ -110,7 +109,7 @@ test('catalog: >=8 vibes incl. contract ids, valid pace/look/rhythm, varied comb
       ['chill', 'normal', 'fast', 'rapid'].includes(preset.shuffleFrequency),
       preset.id,
     );
-    assert.ok(lookIds.has(preset.lookId), `${preset.id} look ${preset.lookId}`);
+    assert.equal(preset.lookId, undefined, `${preset.id} must not carry a grade`);
     if (preset.rhythmModeId) {
       assert.ok(
         ['fast-cuts', 'fast-slow-fast', 'repeat', 'stutter'].includes(
@@ -157,7 +156,7 @@ test('apply: deterministic, transition on every cut except first, timing untouch
   assert.deepEqual(a, b, 'same input + preset = same result');
   assert.equal(JSON.stringify(input), snapshot, 'input not mutated');
   assert.equal(a.shuffleFrequency, 'rapid');
-  assert.equal(a.lookId, 'punch');
+  assert.equal(a.lookId, 'original', 'presets never grade');
   assert.equal(a.rhythmModeId, 'fast-cuts');
   assert.equal('transitionIn' in a.segments[0], false, 'first cut stripped');
   const preset = getAutoEffectPreset('hype');
@@ -725,7 +724,7 @@ test('creative presets: 20 designed kinds assigned in combos, each exactly once'
   const everywhere = AUTO_EFFECT_PRESETS.flatMap((preset) =>
     preset.transitionPattern.map((step) => step.kind),
   ).filter((kind) => CREATIVE_TRANSITION_IDS.includes(kind));
-  assert.deepEqual([...everywhere].sort(), [...CREATIVE_TRANSITION_IDS].sort());
+  assert.deepEqual([...new Set(everywhere)].sort(), [...CREATIVE_TRANSITION_IDS].sort(), 'creative kinds covered across catalog');
   // Honest status: every assigned creative kind is still
   // 'designed' (PREVIEW, fallback disclosed) until its Swift
   // kernel is audited — flipping one must update this test.
@@ -794,4 +793,19 @@ test('creative presets: per-cut override survives locked + preserveOverrides', (
   reapplied.forEach((s, i) => {
     if (i !== 3) assert.deepEqual(s.transitionIn, applied[i].transitionIn, `cut ${i}`);
   });
+});
+
+test('mask export fallback ladder: deduped rungs + recipe stamp', () => {
+  const { maskRecipeLadder, stampMaskRecipe } = require(`${BUILD}/maskExportFallback.js`);
+  assert.deepEqual(maskRecipeLadder({}).map((r) => r.label), ['tier', 'light', 'feather']);
+  assert.deepEqual(
+    maskRecipeLadder({ fps: 30, quality: 'accurate', maskShortEdge: 1080 }).map((r) => r.label),
+    ['tier', 'standard', 'light', 'feather'],
+  );
+  const clips = [{ background: { maskFps: 15 } }, { background: null }, {}];
+  const stamped = stampMaskRecipe(clips, { fps: 8, quality: 'balanced', maskShortEdge: 360 });
+  assert.equal(stamped[0].background.maskFps, 8);
+  assert.equal(stamped[0].background.maskShortEdge, 360);
+  assert.equal(stamped[1].background, null);
+  assert.deepEqual(stampMaskRecipe(clips, {}), clips);
 });

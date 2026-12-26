@@ -1131,6 +1131,7 @@ export interface PersonMaskStatus {
   status: 'ready' | 'preparing' | 'missing';
   progress?: number;
   stage?: PersonMaskStage;
+  failureReason?: string;
   sampleCount?: number;
   frameCount?: number;
   /** Segmentation sample rate the cache was built with. */

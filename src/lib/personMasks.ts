@@ -136,6 +136,19 @@ function setState(takeId: string, next: PersonMaskState): void {
   notify();
 }
 
+export async function getPersonMaskFailureDetail(
+  take: Pick<Take, 'id' | 'uri'>,
+  options: PersonMaskPrepareOptions = {},
+): Promise<string | null> {
+  const merged = {
+    ...PERSON_MASK_DEFAULTS,
+    ...options,
+    quality: options.quality ?? resolvePersonMaskQuality(options.qualityMode),
+  };
+  const status = await personMaskStatusNative(take.id, take.uri, merged);
+  return status?.failureReason ?? null;
+}
+
 export function getPersonMaskState(takeId: string): PersonMaskState {
   return states.get(takeId) ?? IDLE;
 }

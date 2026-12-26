@@ -1067,10 +1067,19 @@ final class PosterStencilRenderer {
       softenScale: params.softenScale, fineDetail: fineDetail,
       canvasWidth: Double(extent.width))
     guard
-      let alpha = refinedAlphaMemoized(
+      let refinedAlpha = refinedAlphaMemoized(
         mask: mask, guide: fg, guideKey: foreground, params: params,
         resolved: resolved, clone: false, extent: extent)
     else { return nil }
+    // Frame-border suppression (2026-12-26 device screenshot):
+    // sticker/outline effects traced the whole screen rectangle.
+    // Matte alpha at the frame border (edge-replicated dilation /
+    // border-touching matte) must never become an outline: inset
+    // the matte so alpha is zero in a border band; dilation then
+    // only expands the PERSON toward the edge, never a rectangle.
+    let borderBand = max(6, extent.width * 0.012)
+    let alpha = refinedAlpha.cropped(
+      to: extent.insetBy(dx: borderBand, dy: borderBand))
 
     switch config.mode {
     case .silhouette, .stencil, .duotone, .posterize:
@@ -1089,7 +1098,8 @@ final class PosterStencilRenderer {
         cloneAlpha = refinedAlphaMemoized(
           mask: cloneMask, guide: cloneForeground.cropped(to: extent),
           guideKey: cloneForeground, params: params,
-          resolved: resolved, clone: true, extent: extent)
+          resolved: resolved, clone: true, extent: extent)?
+          .cropped(to: extent.insetBy(dx: borderBand, dy: borderBand))
       }
       return stagedClone(
         fg: fg, alpha: alpha,

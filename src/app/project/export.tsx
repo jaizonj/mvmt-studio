@@ -54,6 +54,7 @@ import {
   type ExportTierId,
 } from '../../lib/exportTiers';
 import { useEqSongUri } from '../../lib/autoEq';
+import { maskRecipeLadder, stampMaskRecipe } from '../../lib/maskExportFallback';
 import {
   EMPTY_EXPORT_PROGRESS,
   estimateEtaSeconds,
@@ -74,6 +75,7 @@ import {
 import {
   cancelPersonMasks,
   ensurePersonMasks,
+  getPersonMaskFailureDetail,
   getPersonMaskState,
   pinPersonMasksForExport,
   unpinPersonMasksForExport,
@@ -984,88 +986,87 @@ export default function ExportScreen() {
       // unmasked or live-masked file. Cancel during the wait
       // cancels the preparations the export is waiting on.
       const maskTakeIds = maskRequiredTakeIds(renderRequest.clips);
+      // Fallback ladder (2026-12-26 P0): preview showed the
+      // sticker outline (live segmentation) while offline prep
+      // failed and export dead-ended. Walk tier -> standard
+      // (preview cache) -> light -> feather; stamp whichever
+      // prepared onto the request and pin that recipe. If every
+      // rung fails, proceed anyway: native live per-frame
+      // segmentation renders the effect instead of no video.
+      let preparedMaskOptions: typeof tierMaskOptions | null = null;
       if (maskTakeIds.length > 0) {
         maskGateTakeIdsRef.current = maskTakeIds;
-        setPrepNote(
-          exportTier === 'max' ? 'Preparing hi-res person masks…' : 'Preparing person masks…',
-        );
         announce('Preparing person masks before export.');
-        const failed: string[] = [];
-        for (const takeId of maskTakeIds) {
-          const take = takes.find((t) => t.id === takeId);
-          // Thermal-pause timeout (QA P1-6): prepare pauses
-          // while the phone is hot and this gate used to wait
-          // indefinitely. Poll the stage: show the pause, and
-          // a continuous pause past the timeout stops the
-          // export with a visible error. The Cancel button
-          // stays live the whole wait either way.
-          let watchdog = THERMAL_WATCHDOG_IDLE;
-          let thermalTimedOut = false;
-          const poll = take
-            ? setInterval(() => {
-                const stage = getPersonMaskState(takeId).stage;
-                const step = thermalWatchdogStep(watchdog, stage, Date.now());
-                watchdog = step.state;
-                if (stage === 'paused-thermal') {
-                  setPrepNote('Preparing person masks — paused to let the phone cool…');
-                }
-                if (step.timedOut && !thermalTimedOut) {
-                  thermalTimedOut = true;
-                  cancelPersonMasks(takeId);
-                }
-              }, 2000)
-            : null;
-          const ready = take
-            ? await ensurePersonMasks(take, {
-                priority: 'high',
-                verifyReady: true,
-                ...tierMaskOptions,
-              }).finally(() => {
-                if (poll) clearInterval(poll);
-              })
-            : null;
-          if (thermalTimedOut) {
-            throw new Error(
-              'Person mask preparation stayed paused because the phone is hot, ' +
-                'so the export was stopped instead of waiting indefinitely. ' +
-                'Let the phone cool down, then export again.',
-            );
+        const failures: string[] = [];
+        for (const rung of maskRecipeLadder(tierMaskOptions)) {
+          setPrepNote(
+            rung.label === 'tier' && exportTier === 'max'
+              ? 'Preparing hi-res person masks…'
+              : rung.label === 'tier' || rung.label === 'standard'
+                ? 'Preparing person masks…'
+                : 'Retrying person masks at a lighter setting…',
+          );
+          let rungOk = true;
+          for (const takeId of maskTakeIds) {
+            const take = takes.find((t) => t.id === takeId);
+            if (!take) { rungOk = false; failures.push(`${rung.label}: missing take`); continue; }
+            let watchdog = THERMAL_WATCHDOG_IDLE;
+            let thermalTimedOut = false;
+            const poll = setInterval(() => {
+              const stage = getPersonMaskState(takeId).stage;
+              const step = thermalWatchdogStep(watchdog, stage, Date.now());
+              watchdog = step.state;
+              if (stage === 'paused-thermal') {
+                setPrepNote('Preparing person masks — paused to let the phone cool…');
+              }
+              if (step.timedOut && !thermalTimedOut) {
+                thermalTimedOut = true;
+                cancelPersonMasks(takeId);
+              }
+            }, 2000);
+            const ready = await ensurePersonMasks(take, {
+              priority: 'high',
+              verifyReady: rung.label === 'tier',
+              ...rung.options,
+            }).finally(() => clearInterval(poll));
+            if (exportCancelledRef.current) throw new Error('The export was cancelled.');
+            if (!ready) {
+              rungOk = false;
+              const detail = await getPersonMaskFailureDetail(take, rung.options);
+              failures.push(
+                `${rung.label}: ${thermalTimedOut ? 'thermal-timeout' : getPersonMaskState(takeId).status}${detail ? ` (${detail})` : ''}`,
+              );
+            }
           }
-          if (exportCancelledRef.current) {
-            throw new Error('The export was cancelled.');
-          }
-          if (!ready) {
-            failed.push(take ? getPersonMaskState(takeId).status : 'missing take');
+          if (rungOk) {
+            preparedMaskOptions = rung.options as typeof tierMaskOptions;
+            break;
           }
         }
         setPrepNote(null);
-        if (failed.length > 0) {
-          throw new Error(
-            `Person masks couldn't be prepared (${[...new Set(failed)].join(', ')}), ` +
-              'so the export was stopped instead of rendering your background or ' +
-              'masked transition without the prepared matte. ' +
-              'Try again, or remove the background / masked transition in the Editor.',
-          );
+        if (preparedMaskOptions) {
+          renderRequest = {
+            ...renderRequest,
+            clips: stampMaskRecipe(renderRequest.clips, preparedMaskOptions),
+          };
+        } else {
+          // Never dead-end: live segmentation fallback in native.
+          console.warn('[MVMT] mask prep failed all rungs, live fallback:', failures.join('; '));
+          setPrepNote('Mask preparation failed — rendering with live person detection…');
+          announce('Mask preparation failed. Rendering with live person detection.');
         }
       }
-      // Export lease (matte-cache audit P1): pin the gated mattes
-      // against LRU eviction for the whole render — a concurrent
-      // precompute sweep must not delete a matte between the gate
-      // and the last frame. Unpinned in the finally below.
       const maskTakes = maskTakeIds
         .map((takeId) => takes.find((t) => t.id === takeId))
         .filter((t): t is NonNullable<typeof t> => !!t);
-      if (maskTakes.length > 0) {
-        const unpinned = await pinPersonMasksForExport(maskTakes, tierMaskOptions);
-        if (unpinned.length > 0) {
-          throw new Error(
-            'Person masks were evicted before the export could start, ' +
-              'so the export was stopped instead of rendering without the prepared matte. ' +
-              'Try again, or remove the background / masked transition in the Editor.',
-          );
+      if (maskTakes.length > 0 && preparedMaskOptions) {
+        const unpinned = await pinPersonMasksForExport(maskTakes, preparedMaskOptions);
+        if (unpinned.length === 0) {
+          pinnedMaskTakesRef.current = maskTakes;
+          pinnedMaskOptionsRef.current = preparedMaskOptions;
         }
-        pinnedMaskTakesRef.current = maskTakes;
-        pinnedMaskOptionsRef.current = tierMaskOptions;
+        // Pin failure no longer dead-ends either: cache may be
+        // evicted mid-render, native then live-falls-back.
       }
       // A new render supersedes the previous delivered file —
       // deleted only once the artwork + mask gates have passed,
