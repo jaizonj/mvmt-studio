@@ -1716,3 +1716,68 @@ test('maskEnabled: a fresh shuffle carries no override (new cut inherits)', () =
   });
   assert.ok(single.segments.every((s) => !('maskEnabled' in s)));
 });
+
+// ---- Per-cut mask effect / outline (maskEffect / outlineOnly) ----
+
+test('maskEffect: layout/validate/request carry config, null and outlineOnly', () => {
+  const edl = maskEdl([
+    { id: 'a', takeId: 'wild', sourceStartFrame: 0, durationFrames: 60, maskEffect: { mode: 'hearts' }, outlineOnly: true },
+    { id: 'b', takeId: 'wild', sourceStartFrame: 60, durationFrames: 60, maskEffect: null, outlineOnly: true },
+    { id: 'c', takeId: 'wild', sourceStartFrame: 120, durationFrames: 60, maskEffect: 'junk', outlineOnly: false },
+  ]);
+  assert.equal(edl.segments[0].maskEffect.mode, 'hearts');
+  assert.equal(edl.segments[0].outlineOnly, true);
+  assert.equal(edl.segments[1].maskEffect, null);
+  assert.equal('maskEffect' in edl.segments[2], false, 'junk = inherit');
+  assert.equal('outlineOnly' in edl.segments[2], false, 'only true stored');
+  const validated = validateEdl(edl, [{ takeId: 'wild', durationFrames: 450 }]);
+  assert.deepEqual(
+    validated.edl.segments.map((s) => [s.maskEffect?.mode ?? s.maskEffect, s.outlineOnly]),
+    [['hearts', true], [null, true], [undefined, undefined]],
+  );
+  // Request: outline cuts render over the exact original room
+  // (blurred, blur 0, dim 0); explicit none has no render; the
+  // untouched cut keeps the take plate verbatim.
+  const req = edlToCompositeRequest(edl, uriOf, { takeBackground: () => plateOf() });
+  assert.equal(req.clips[0].background.kind, 'blurred');
+  assert.equal(req.clips[0].background.blurAmount, 0);
+  assert.equal(req.clips[0].background.dimAmount, 0);
+  assert.equal(req.clips[0].background.render.mode, 'hearts');
+  assert.equal(req.clips[1].background.kind, 'blurred');
+  assert.equal('render' in req.clips[1].background, false);
+  assert.equal(req.clips[2].background.kind, 'location');
+  assert.deepEqual(maskRequiredTakeIds(req.clips), ['wild']);
+  // maskEnabled false suppresses the cut effect too.
+  const suppressed = edlToCompositeRequest(
+    maskEdl([
+      { id: 'a', takeId: 'wild', sourceStartFrame: 0, durationFrames: 60, maskEffect: { mode: 'doodle' }, outlineOnly: true, maskEnabled: false },
+    ]),
+    uriOf,
+    { takeBackground: () => plateOf() },
+  );
+  assert.equal('background' in suppressed.clips[0], false);
+});
+
+test('maskEffect: rhythm modes carry per-cut outline (fast cuts + repeat)', () => {
+  const edl = layoutSegments(
+    [
+      { id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 120, maskEffect: { mode: 'hearts' }, outlineOnly: true },
+      { id: 'b', takeId: 'mid', sourceStartFrame: 120, durationFrames: 120, maskEffect: null, outlineOnly: true },
+    ],
+    emptyEdl(FPS),
+  );
+  const fast = applyFastCuts(edl, ['calm', 'mid']);
+  assert.ok(fast.segments.length > 2, 'fast cuts subdivided');
+  for (const s of fast.segments) {
+    assert.equal(s.outlineOnly, true, `${s.id} outlineOnly rides`);
+    assert.ok('maskEffect' in s, `${s.id} maskEffect rides (config or explicit none)`);
+  }
+  assert.ok(fast.segments.some((s) => s.maskEffect?.mode === 'hearts'));
+  const repeated = applyRepeat(edl, 'a', 0, REPEAT_MODE);
+  const copies = repeated.segments.filter((s) => s.id.startsWith('a'));
+  assert.ok(copies.length > 1, 'loop copies exist');
+  for (const s of copies) {
+    assert.equal(s.maskEffect?.mode, 'hearts', `${s.id} keeps outline`);
+    assert.equal(s.outlineOnly, true);
+  }
+});

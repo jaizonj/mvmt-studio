@@ -79,6 +79,7 @@ import {
 } from '../lib/previewCompare';
 import {
   MAX_PERSON_EFFECT_LAYERS,
+  OUTLINE_EFFECT_MODES,
   PERSON_EFFECT_BLENDS,
   PERSON_RENDER_DEFAULTS,
   PERSON_RENDER_MODE_META,
@@ -139,7 +140,71 @@ function BackgroundTile({
 }
 
 /**
- * Mask tab: cut the person out of the selected take (or every
+ * Outline effects (2026-12-26): the Mask tab's main value — an
+ * effect ringed around the person over the ORIGINAL room, no
+ * background replacement. The picker lists every outline-capable
+ * mode from the posterStencil meta (new modes appear as the core
+ * catalog grows), with contract labels as fallback so a mode is
+ * never blank. Applying writes the cut's maskEffect + outlineOnly
+ * through the editor callbacks — this panel never touches the EDL.
+ */
+const OUTLINE_MODE_IDS = OUTLINE_EFFECT_MODES;
+
+const OUTLINE_FALLBACK_META: Record<string, { label: string; blurb: string }> = {
+  hearts: { label: 'Hearts', blurb: 'Hearts floating off your outline' },
+  'chalk-outline': { label: 'Chalk', blurb: 'Hand-drawn chalk contour' },
+  'freeze-ghost': { label: 'Freeze Ghost', blurb: 'Frozen ghost trailing you' },
+  scribble: { label: 'Scribble', blurb: 'Scribbled line around you' },
+  doodle: { label: 'Doodle', blurb: 'Playful doodle outline' },
+  'rgb-outline': { label: 'RGB Outline', blurb: 'Colour-split outline ring' },
+  'dotted-contour': { label: 'Dotted', blurb: 'Dotted contour line' },
+  'flame-outline': { label: 'Flame', blurb: 'Flames licking your outline' },
+  'electric-outline': { label: 'Electric', blurb: 'Electric arcs around you' },
+  'sparkle-trail': { label: 'Sparkle Trail', blurb: 'Sparkles trailing your edge' },
+  'outline-pulse': { label: 'Pulse', blurb: 'Outline pulsing on the beat' },
+  'silhouette-flash': { label: 'Flash', blurb: 'Silhouette flashing over you' },
+};
+
+/** A fresh config for an outline mode, from that mode's defaults
+ *  (neon defaults as the base until a mode's own land). */
+const OUTLINE_ICONS: Record<string, keyof typeof Ionicons.glyphMap> = {
+  hearts: 'heart-outline',
+  'chalk-outline': 'pencil-outline',
+  'freeze-ghost': 'snow-outline',
+  scribble: 'create-outline',
+  doodle: 'brush-outline',
+  'rgb-outline': 'color-filter-outline',
+  'dotted-contour': 'ellipsis-horizontal-circle-outline',
+  'flame-outline': 'flame-outline',
+  'electric-outline': 'flash-outline',
+  'sparkle-trail': 'sparkles-outline',
+  'outline-pulse': 'pulse-outline',
+  'silhouette-flash': 'contrast-outline',
+  'neon-outline': 'bulb-outline',
+  sticker: 'pricetag-outline',
+  halftone: 'grid-outline',
+  'echo-clone': 'copy-outline',
+  'rgb-split': 'git-branch-outline',
+  'recursive-inset': 'contract-outline',
+  'inset-clone': 'copy-outline',
+};
+
+function outlineConfigFor(mode: string): PersonRenderConfig {
+  const defaults = (
+    PERSON_RENDER_DEFAULTS as Record<string, PersonRenderConfig | undefined>
+  )[mode];
+  const base = defaults ?? PERSON_RENDER_DEFAULTS['neon-outline'];
+  return {
+    ...base,
+    posterizePalette: [...base.posterizePalette],
+    mode: mode as PersonRenderMode,
+  };
+}
+
+/**
+ * Mask tab: outline effects first (per cut or every cut, over the
+ * original room); background replacement is a collapsed secondary
+ * section below — cut the person out of the selected take (or every
  * take) and composite them over a poster, an ambient background, or
  * the user's own media. Primary surface is deliberately small —
  * enable switch, take scope, background type, plate picker,
@@ -154,6 +219,12 @@ export function MaskPanel({
   compareEnabled = false,
   cutControls,
   cutMaskValue,
+  outlineEffect,
+  outlineOnly = false,
+  hasSelectedCut = false,
+  cutLabel,
+  onApplyOutlineEffect,
+  onClearOutlineEffect,
 }: {
   selectedTakeId: string | null;
   /** Mask-tab before/after compare (preview-only, local editor
@@ -170,6 +241,25 @@ export function MaskPanel({
   /** "Masked" / "Original" for the selected cut, shown on the
    *  This cut section row. */
   cutMaskValue?: string;
+  /** Selected cut's outline override: a config = this effect,
+   *  null = explicit none on this cut, undefined = inherit the
+   *  take. With no cut selected the editor passes the shared
+   *  effect when every cut agrees, so All-cuts state still reads. */
+  outlineEffect?: PersonRenderConfig | null;
+  /** True when the selected cut renders its effect over the
+   *  original room (background untouched). */
+  outlineOnly?: boolean;
+  hasSelectedCut?: boolean;
+  /** e.g. "Cut 3" — named in the outline scope row. */
+  cutLabel?: string;
+  /** Write maskEffect (+ outlineOnly) on this cut or every cut;
+   *  null config = explicit none. Editor commits + rebuilds. */
+  onApplyOutlineEffect?: (
+    config: PersonRenderConfig | null,
+    scope: 'cut' | 'all',
+  ) => void;
+  /** Drop the override entirely — back to inheriting the take. */
+  onClearOutlineEffect?: (scope: 'cut' | 'all') => void;
 }) {
   const studio = useStudio();
   const [scope, setScope] = useState<'selected' | 'all'>('selected');
@@ -189,6 +279,11 @@ export function MaskPanel({
     category: 'poster' | 'ambient' | 'yours';
   } | null>(null);
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({});
+  // Outline first (2026-12-26): background replacement starts
+  // collapsed below the outline picker; outline scope defaults to
+  // the selected cut, falling back to every cut.
+  const [backgroundOpen, setBackgroundOpen] = useState(false);
+  const [outlineScope, setOutlineScope] = useState<'cut' | 'all'>('cut');
   const toggleSection = (id: string) => {
     hapticSelection();
     setOpenSections((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -666,9 +761,142 @@ export function MaskPanel({
     </>
   ) : null;
 
+  const effectiveOutlineScope: 'cut' | 'all' = hasSelectedCut ? outlineScope : 'all';
+  const outlineMeta = OUTLINE_MODE_IDS.map((mode) => {
+    const meta = PERSON_RENDER_MODE_META.find((m) => m.mode === mode);
+    const fallback = OUTLINE_FALLBACK_META[mode];
+    return {
+      mode,
+      label: meta?.label ?? fallback?.label ?? mode,
+      blurb: meta?.blurb ?? fallback?.blurb ?? '',
+    };
+  });
+  const outlineStateLabel =
+    outlineEffect === null
+      ? 'None on this cut'
+      : outlineEffect
+        ? (outlineMeta.find((m) => m.mode === outlineEffect.mode)?.label ??
+          outlineEffect.mode)
+        : 'Inherits take';
+
   return (
     <View>
-      {/* Primary: enable, scope, background type, plates, compare. */}
+      {/* Primary: outline effects over the original room. */}
+      <Text style={styles.outlineTitle}>Outline effects</Text>
+      <Text style={styles.caption}>
+        An effect around you, room untouched — no background swap needed.
+        {outlineEffect && outlineOnly ? ` Now: ${outlineStateLabel}.` : ''}
+      </Text>
+      {hasSelectedCut ? (
+        <SegmentedControl<'cut' | 'all'>
+          options={[
+            { value: 'cut', label: cutLabel ? `This cut · ${cutLabel}` : 'This cut' },
+            { value: 'all', label: 'All cuts' },
+          ]}
+          value={outlineScope}
+          onChange={(v) => setOutlineScope(v === 'all' ? 'all' : 'cut')}
+          accessibilityLabel="Apply outline effect to"
+        />
+      ) : (
+        <Text style={styles.caption}>
+          Tap a cut to style just that one — picks apply to all cuts for now.
+        </Text>
+      )}
+      <View style={styles.outlineGrid}>
+        <Pressable
+          onPress={() => {
+            if (outlineEffect !== null) hapticSelection();
+            onApplyOutlineEffect?.(null, effectiveOutlineScope);
+          }}
+          accessibilityRole="button"
+          accessibilityLabel={`No outline effect, ${effectiveOutlineScope === 'all' ? 'all cuts' : 'this cut'}`}
+          accessibilityState={{ selected: outlineEffect === null }}
+          style={[
+            styles.outlineTile,
+            outlineEffect === null && styles.outlineTileSelected,
+          ]}>
+          <Ionicons
+            name="ban-outline"
+            size={20}
+            color={outlineEffect === null ? colors.accent : colors.labelSecondary}
+          />
+          <Text
+            style={[
+              styles.outlineTileLabel,
+              outlineEffect === null && styles.outlineTileLabelSelected,
+            ]}
+            numberOfLines={1}>
+            None
+          </Text>
+        </Pressable>
+        {outlineMeta.map(({ mode, label, blurb }) => {
+          const selected = outlineEffect?.mode === mode;
+          return (
+            <Pressable
+              key={mode}
+              onPress={() => {
+                if (!selected) hapticSelection();
+                onApplyOutlineEffect?.(outlineConfigFor(mode), effectiveOutlineScope);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={`${label} outline effect${blurb ? `. ${blurb}` : ''}, ${effectiveOutlineScope === 'all' ? 'all cuts' : 'this cut'}`}
+              accessibilityState={{ selected }}
+              style={[styles.outlineTile, selected && styles.outlineTileSelected]}>
+              <Ionicons
+                name={OUTLINE_ICONS[mode] ?? 'person-outline'}
+                size={20}
+                color={selected ? colors.accent : colors.labelSecondary}
+              />
+              <Text
+                style={[
+                  styles.outlineTileLabel,
+                  selected && styles.outlineTileLabelSelected,
+                ]}
+                numberOfLines={1}>
+                {label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+      {outlineEffect !== undefined && onClearOutlineEffect ? (
+        <Pressable
+          onPress={() => {
+            hapticSelection();
+            onClearOutlineEffect(effectiveOutlineScope);
+          }}
+          accessibilityRole="button"
+          accessibilityLabel={`Clear outline override, ${effectiveOutlineScope === 'all' ? 'all cuts' : 'this cut'} inherit the take`}
+          style={styles.resetRow}>
+          <Text style={styles.resetLabel}>
+            Clear override — inherit take ({outlineStateLabel})
+          </Text>
+        </Pressable>
+      ) : null}
+
+      {/* Secondary: background replacement, collapsed by default. */}
+      <Pressable
+        onPress={() => {
+          hapticSelection();
+          setBackgroundOpen((open) => !open);
+        }}
+        accessibilityRole="button"
+        accessibilityLabel="Background replacement"
+        accessibilityState={{ expanded: backgroundOpen }}
+        style={styles.disclosureRow}>
+        <Text style={styles.sliderLabel}>Background replacement</Text>
+        <View style={styles.disclosureValue}>
+          <Text style={styles.sliderValue}>{enabled ? 'On' : 'Off'}</Text>
+          <Ionicons
+            name={backgroundOpen ? 'chevron-up' : 'chevron-down'}
+            size={16}
+            color={colors.labelSecondary}
+          />
+        </View>
+      </Pressable>
+      {backgroundOpen ? (
+        <>
+      {/* Enable, scope, background type, plates, compare. */}
       <View style={styles.enableRow}>
         <View style={styles.enableText}>
           <Text style={styles.enableLabel}>Mask</Text>
@@ -1679,6 +1907,8 @@ export function MaskPanel({
           {cutSection}
         </>
       )}
+        </>
+      ) : null}
     </View>
   );
 }
@@ -1905,6 +2135,29 @@ function ToggleRow({
 }
 
 const styles = StyleSheet.create({
+  outlineTitle: { fontSize: 17, fontWeight: '600', color: colors.label },
+  outlineGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+    marginTop: spacing.md,
+  },
+  outlineTile: {
+    width: '31.5%',
+    minHeight: 64,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    paddingVertical: spacing.sm,
+    paddingHorizontal: 4,
+    borderRadius: radius.md,
+    backgroundColor: colors.elevated,
+    borderWidth: 1,
+    borderColor: 'transparent',
+  },
+  outlineTileSelected: { borderColor: colors.accent, backgroundColor: colors.accentDim },
+  outlineTileLabel: { fontSize: 12, color: colors.labelSecondary, textAlign: 'center' },
+  outlineTileLabelSelected: { color: colors.label, fontWeight: '600' },
   caption: { fontSize: 13, color: colors.labelSecondary, marginTop: spacing.sm },
   warning: { fontSize: 13, color: colors.danger, marginTop: spacing.sm, lineHeight: 17 },
   compareRow: { flexDirection: 'row', gap: spacing.sm, marginTop: spacing.lg },

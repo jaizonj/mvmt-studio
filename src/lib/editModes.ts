@@ -132,6 +132,8 @@ type Partial = {
   fixedSource?: boolean;
   personTransform?: EdlSegment['personTransform'];
   maskEnabled?: boolean;
+  maskEffect?: EdlSegment['maskEffect'];
+  outlineOnly?: boolean;
 };
 
 function partialOf(s: EdlSegment): Partial {
@@ -148,6 +150,8 @@ function partialOf(s: EdlSegment): Partial {
     // Per-cut mask override likewise (see the header): a split
     // piece is still the same cut on the same take.
     ...(typeof s.maskEnabled === 'boolean' ? { maskEnabled: s.maskEnabled } : {}),
+    ...(s.maskEffect !== undefined ? { maskEffect: s.maskEffect } : {}),
+    ...(s.outlineOnly ? { outlineOnly: true } : {}),
   };
 }
 
@@ -319,6 +323,13 @@ function fastCutPartials(
         ...(piece.maskEnabled !== undefined && takeId === segment.takeId
           ? { maskEnabled: piece.maskEnabled }
           : {}),
+        // Per-cut outline effect renders over the original room
+        // on ANY take, so it rides every piece (unlike the
+        // plate-specific maskEnabled above); dropping it here
+        // erased Mask/Auto outlines on a Fast Cuts tap.
+        ...(piece.maskEffect !== undefined ? { maskEffect: piece.maskEffect } : {}),
+        ...(piece.outlineOnly ? { outlineOnly: true } : {}),
+        ...(piece.personTransform ? { personTransform: piece.personTransform } : {}),
       });
     }
   }
@@ -430,10 +441,15 @@ export function applyRepeat(edl: Edl, segmentId: string, regionFrames: number, o
   for (let i = 0; i < index; i += 1) partials.push(partialOf(edl.segments[i]));
   // Loop copies and the remainder are the same cut on the same
   // take, so the per-cut mask override rides every piece.
-  const maskOverride =
-    typeof segment.maskEnabled === 'boolean'
+  const maskOverride = {
+    ...(typeof segment.maskEnabled === 'boolean'
       ? { maskEnabled: segment.maskEnabled }
-      : {};
+      : {}),
+    // Loop copies keep the cut's outline effect too — they are
+    // the same cut replayed, not a new styling decision.
+    ...(segment.maskEffect !== undefined ? { maskEffect: segment.maskEffect } : {}),
+    ...(segment.outlineOnly ? { outlineOnly: true } : {}),
+  };
   for (let play = 0; play < totalPlays; play += 1) {
     partials.push({
       id: play === 0 ? segment.id : `${segment.id}-r${play + 1}`,

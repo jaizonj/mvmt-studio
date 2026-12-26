@@ -7,11 +7,17 @@
  * unit-tested in plain Node and shared by the editor UI, `edl.ts` and the
  * composition-request builder without import cycles.
  *
- * STATUS (audited 2026-12-24 against the Swift sources): all 32 ids
- * have a native kernel AND a builder route — core 15 + occlusion /
- * location jump-cut in Transitions.swift, creative 15 in
- * TransitionCreative.swift, all reached via `transitionInStyleKind`
- * → `MvmtTransitionKind.gpuKind` → `MvmtTransitionRenderer.blend`.
+ * STATUS (audited 2026-12-26 against the Swift sources): all 34
+ * ids have a native kernel AND a builder route — core 15 +
+ * occlusion / location jump-cut + flash-burst / split-wipe in
+ * Transitions.swift, creative 15
+ * in TransitionCreative.swift, all reached via
+ * `transitionInStyleKind` → `MvmtTransitionKind.gpuKind` →
+ * `MvmtTransitionRenderer.blend`. The two reference-video entries
+ * added 2026-12-26 ('flash-burst', 'split-wipe') render in
+ * blend() from the flash/wipe primitives with their own
+ * envelopes (split-wipe direction picks barn-door vs
+ * centre-expand); they are 'shipped', not PREVIEW.
  * Plain dip / cross-dissolve keep the legacy opacity ramps (linear,
  * byte-identical); non-default dip colour/hold, dissolve gamma, an
  * explicit easing or a `colorHex` routes them onto the GPU kernel
@@ -69,7 +75,8 @@ export type ClassicTransitionId =
   | 'swirl'
   | 'page-curl';
 
-/** The 12 original music-native transitions. */
+/** The 12 original music-native transitions + 2 reference-video
+ *  entries (2026-12-26, designed — see header). */
 export type MusicTransitionId =
   | 'beat-drop-zoom'
   | 'bass-shake'
@@ -82,7 +89,9 @@ export type MusicTransitionId =
   | 'prism-split'
   | 'echo-ghost'
   | 'tempo-ramp'
-  | 'shutter';
+  | 'shutter'
+  | 'flash-burst'
+  | 'split-wipe';
 
 /** Transitions that only exist because of person masking. */
 export type MaskedTransitionId = 'occlusion-wipe' | 'location-jump-cut';
@@ -283,7 +292,7 @@ const entry = (init: EntryInit): TransitionCatalogEntry => ({
 });
 
 // ---------------------------------------------------------------------------
-// The catalog: 18 classic + 12 music-native + 2 masked-native
+// The catalog: 18 classic + 14 music-native + 2 masked-native
 // ---------------------------------------------------------------------------
 
 export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
@@ -680,6 +689,42 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
     params: [
       num('slow', 'Slowest point', 0.1, 1, 0.35, 0.05, true),
       num('snap', 'Snap back', 0, 1, 0.7, 0.01, true),
+    ],
+  }),
+  entry({
+    id: 'flash-burst', name: 'Flash Burst', family: 'music',
+    // Native blend() flashBurst: one white flash (flashes 1,
+    // invert off = white first) bursting over the cut.
+    kernelStatus: 'shipped',
+    nativeParams: ['flashes', 'duty', 'invert'],
+    blurb: 'A single white burst blows out the cut, then lands.',
+    kernel: 'strobe', gpuTier: 'blend',
+    defaultDurationFrames: 6, minDurationFrames: 2, maxDurationFrames: 18,
+    easing: 'linear', handleNeed: 'none', maskNeed: 'none',
+    peaksAtBoundary: true, fallbackId: 'strobe-cut',
+    params: [
+      num('flashes', 'Bursts', 1, 6, 1, 1, true),
+      num('duty', 'Burst width', 0.1, 0.9, 0.45, 0.05, true),
+      bool('invert', 'Black burst instead', false),
+    ],
+  }),
+  entry({
+    id: 'split-wipe', name: 'Split Wipe', family: 'music',
+    // Native blend() splitWipe: hard-edged split-screen reveal
+    // with bright seams; direction left/up = incoming from both
+    // sides, right/down = incoming centre band expanding.
+    kernelStatus: 'shipped',
+    nativeParams: ['direction', 'angle', 'softness', 'border'],
+    blurb: 'The frame splits and the next shot wipes in behind the seam.',
+    kernel: 'mask-wipe', gpuTier: 'blend',
+    defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 36,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: false, fallbackId: 'wipe',
+    params: [
+      direction(),
+      num('angle', 'Angle', -45, 45, 0, 1, true),
+      softness(0.04),
+      num('border', 'Seam line', 0, 0.05, 0.012, 0.002, true),
     ],
   }),
   entry({

@@ -25,6 +25,7 @@ import { clampEdge, EDGE_DEFAULT, edgeFromLegacyFeather, sanitizeEdgeDetail } fr
 import { PERSON_MASK_RECIPE } from './matteCache';
 import {
   personEffectPayload,
+  personRenderPayload,
   sanitizePersonEffectLayers,
   sanitizePersonRender,
 } from './posterStencil';
@@ -996,7 +997,7 @@ export function sanitizeTakeBackground(raw: unknown): TakeBackground | undefined
       const composite = sanitizeCompositeMatch(r.composite);
       return composite ? { composite } : {};
     })(),
-    // Person render effect (ten modes); malformed/'normal' drops
+    // Person render effect; malformed/'normal' drops
     // to absent (person as filmed) — see src/lib/posterStencil.ts.
     ...(() => {
       const render = sanitizePersonRender(r.render);
@@ -1766,11 +1767,30 @@ export function defaultMaskPosterBackground(mask: TakeMaskSettings): TakeBackgro
  *  exactly as before; false suppresses the plate/effect for
  *  this cut (original room); true forces masked — the take's
  *  plate when it has one, else the default poster plate above
- *  with the take's dormant mask/effect stack riding it. */
+ *  with the take's dormant mask/effect stack riding it.
+ *
+ *  `options.maskEffect` / `options.outlineOnly` are the
+ *  segment's per-cut outline fields (EdlSegment.maskEffect /
+ *  outlineOnly, forwarded as CutMaskOverride): a maskEffect
+ *  config, or outlineOnly true, renders over the EXACT
+ *  original room plate — kind 'blurred', blurAmount 0,
+ *  dimAmount 0, background untouched — with render = the cut
+ *  effect, or the take's effect when maskEffect is absent
+ *  (inherit). maskEffect null is explicit none on this cut:
+ *  the take's effect is suppressed (plate as resolved, or the
+ *  clean original room when outlineOnly). maskEnabled false
+ *  suppresses everything, cut effect included. A cut effect
+ *  renders even when the take has no plate — outline effects
+ *  never need a replacement background. */
 export function backgroundRequestForTake(
   take: Take | undefined,
   framing?: ProjectFraming,
-  options: { takes?: readonly Take[]; maskEnabled?: MaskEnabledOverride } = {},
+  options: {
+    takes?: readonly Take[];
+    maskEnabled?: MaskEnabledOverride;
+    maskEffect?: PersonRenderConfig | null;
+    outlineOnly?: boolean;
+  } = {},
 ): CompositeClipBackground | undefined {
   if (options.maskEnabled === false) return undefined;
   // The stack owners win over the plate's embedded copies:
@@ -1785,6 +1805,49 @@ export function backgroundRequestForTake(
   // the dormant stack wakes over it.
   const effects = resolveTakeEffects(take);
   const mask = effects.mask;
+  // Per-cut outline fields, sanitised at this gate too (junk
+  // config = inherit; only literal true outlineOnly counts).
+  const cutEffect =
+    options.maskEffect === null
+      ? null
+      : sanitizePersonRender(options.maskEffect);
+  const outlineOnly = options.outlineOnly === true;
+  if (cutEffect || outlineOnly) {
+    // Exact original-room plate: blurred kind at blur 0 / dim 0
+    // is the clip's own frame untouched (native radius 0), so
+    // only the outline graphics are added. Mask settings ride
+    // from the take stack; no catalog/uri/poster identity —
+    // there is no replacement background. Render = cut effect,
+    // else the take's effect stack (inherit), else nothing
+    // (explicit none). Preview and export build this same
+    // payload through edlToCompositeRequest, so the request
+    // key changes and the preview rebuilds on any cut change.
+    const effect: Pick<CompositeClipBackground, 'render' | 'renderLayers'> =
+      cutEffect
+        ? {
+            // Cast: bridge mode union widens with the native
+            // outline modes (wave 2); payload mode is the id.
+            render: personRenderPayload(cutEffect) as CompositeClipBackground['render'],
+          }
+        : cutEffect === null
+          ? {}
+          : (personEffectPayload(
+              effects.personEffect,
+              effects.personEffectLayers,
+            ) as Pick<CompositeClipBackground, 'render' | 'renderLayers'>);
+    return {
+      kind: 'blurred',
+      blurAmount: 0,
+      dimAmount: 0,
+      edge: mask.edge,
+      lightMatch: mask.lightMatch,
+      maskFps: PERSON_MASK_RECIPE.fps,
+      maskQuality: PERSON_MASK_RECIPE.quality,
+      ...(mask.edgeDetail ? { edgeDetail: { ...mask.edgeDetail } } : {}),
+      ...(mask.composite ? { composite: { ...mask.composite } } : {}),
+      ...effect,
+    };
+  }
   let bg = effects.background;
   // Timeline-clip plate: resolve the stored take reference to that
   // take's CURRENT uri (same user-video plate path natively). A
@@ -1885,13 +1948,21 @@ export function backgroundRequestForTake(
     // between the translator output and CompositePersonRender a
     // compile error.
     ...(() => {
+      // Per-cut explicit none (maskEffect null, no outlineOnly):
+      // the plate stays, the take's effect is suppressed here.
+      if (cutEffect === null) return {};
       // Layered stack: personEffectPayload collapses a legacy /
       // equivalent one-layer stack to exactly the `render` block
       // above (byte-identical); only a real stack emits
       // renderLayers, each layer translated through
       // personRenderPayload — the same single translation point.
+      // Cast: the bridge mode union widens with the native
+      // outline modes (wave 2); payload modes are native ids.
       const effect: Pick<CompositeClipBackground, 'render' | 'renderLayers'> =
-        personEffectPayload(effects.personEffect, effects.personEffectLayers);
+        personEffectPayload(effects.personEffect, effects.personEffectLayers) as Pick<
+          CompositeClipBackground,
+          'render' | 'renderLayers'
+        >;
       return effect;
     })(),
     ...(framing && framing.backgroundFit === 'fit' ? { backgroundFit: 'fit' as const } : {}),

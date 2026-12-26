@@ -302,7 +302,19 @@ export interface CompositeKeyframe {
  * ring (`color`), drop shadow `shadowStrength`;
  * 'echo' = filmed subject over offset silhouette clones
  * (`color`, nearest-clone opacity `echoOpacity`, fading
- * ×`echoDecay` per step).
+ * ×`echoDecay` per step);
+ * 'recursive-inset' = 2-3 nested centred copies of the whole
+ * frame/person composite in bordered boxes (`echoCount` =
+ * levels, clamped 2..3, slow zoom pulse on the EDL clock);
+ * 'inset-clone' = offset bordered box copy/copies
+ * (`echoCount` 1..3) tracking the matte centroid (fixed
+ * drift without a usable matte). Inset aliases:
+ * `splatterAmount` = box scale fraction, `splatterScale` =
+ * 18 x zoom speed, `echoOffset`/`echoAngle` = centre offset,
+ * `echoOpacity` = inset opacity, border = `color`
+ * (near-black becomes white) at `outlineWidth` px with the
+ * glow fields as border glow; `opacity` = subject opacity
+ * in the base composite.
  * Every field is required: app payloads always send the uniform
  * fully-resolved block (native record defaults exist only for
  * hand-built/legacy requests, where absent fields default).
@@ -322,7 +334,21 @@ export interface CompositePersonRender {
     | 'rgb-split'
     | 'splatter'
     | 'sticker'
-    | 'echo';
+    | 'echo'
+    | 'hearts'
+    | 'chalk-outline'
+    | 'freeze-ghost'
+    | 'scribble'
+    | 'doodle'
+    | 'rgb-outline'
+    | 'dotted-contour'
+    | 'flame-outline'
+    | 'electric-outline'
+    | 'sparkle-trail'
+    | 'outline-pulse'
+    | 'silhouette-flash'
+    | 'recursive-inset'
+    | 'inset-clone';
   /** Primary effect colour (#RRGGBB): silhouette fill, halftone
    *  ink, neon line/glow, splatter droplets, sticker outline,
    *  echo clones. */

@@ -14,6 +14,10 @@ const {
   PERSON_RENDER_MODES,
   PERSON_EFFECT_MODES,
   PERSON_RENDER_MODE_META,
+  NEW_OUTLINE_EFFECT_MODES,
+  INSET_EFFECT_MODES,
+  OUTLINE_EFFECT_MODES,
+  isOutlineEffectMode,
   HALFTONE_PRESETS,
   NEON_PRESETS,
   RGB_SPLIT_PRESETS,
@@ -152,10 +156,16 @@ test('subject colour: silhouette constant, stencil two-tone, invert flips', () =
   assert.ok(mid > 0.4 && mid < 0.6);
 });
 
-test('mode list: normal + exactly the ten effect modes, meta covers all', () => {
+test('mode list: normal + exactly the effect modes, meta covers all', () => {
   assert.deepEqual(PERSON_EFFECT_MODES, [
     'silhouette', 'stencil', 'duotone', 'halftone', 'neon-outline',
     'rgb-split', 'posterize', 'ink-splatter', 'sticker', 'echo-clone',
+    // Outline effects (2026-12-26 contract).
+    'hearts', 'chalk-outline', 'freeze-ghost', 'scribble', 'doodle',
+    'rgb-outline', 'dotted-contour', 'flame-outline', 'electric-outline',
+    'sparkle-trail', 'outline-pulse', 'silhouette-flash',
+    // Inset effects (2026-12-26 reference-video contract).
+    'recursive-inset', 'inset-clone',
   ]);
   assert.deepEqual(PERSON_RENDER_MODES, ['normal', ...PERSON_EFFECT_MODES]);
   assert.deepEqual(
@@ -182,6 +192,77 @@ test('every effect mode sanitises from bare {mode} to its full defaults', () => 
   assert.ok(PERSON_RENDER_DEFAULTS.sticker.stickerOutlineWidth >= 10);
   assert.equal(PERSON_RENDER_DEFAULTS['echo-clone'].echoCount, 3);
   assert.ok(PERSON_RENDER_DEFAULTS['rgb-split'].rgbOffset > 0);
+});
+
+test('outline effects: 12 new modes + 2 insets + 5 older outline-capable, native ids = JS ids', () => {
+  assert.deepEqual(NEW_OUTLINE_EFFECT_MODES, [
+    'hearts', 'chalk-outline', 'freeze-ghost', 'scribble', 'doodle',
+    'rgb-outline', 'dotted-contour', 'flame-outline', 'electric-outline',
+    'sparkle-trail', 'outline-pulse', 'silhouette-flash',
+  ]);
+  assert.deepEqual(INSET_EFFECT_MODES, ['recursive-inset', 'inset-clone']);
+  assert.deepEqual(OUTLINE_EFFECT_MODES, [
+    ...NEW_OUTLINE_EFFECT_MODES,
+    ...INSET_EFFECT_MODES,
+    'neon-outline', 'sticker', 'halftone', 'echo-clone', 'rgb-split',
+  ]);
+  assert.equal(OUTLINE_EFFECT_MODES.length, 19);
+  for (const mode of OUTLINE_EFFECT_MODES) assert.ok(isOutlineEffectMode(mode), mode);
+  assert.equal(isOutlineEffectMode('silhouette'), false);
+  assert.equal(isOutlineEffectMode('normal'), false);
+  assert.equal(isOutlineEffectMode(undefined), false);
+  // Meta labels exist and never call isolation "AI".
+  for (const mode of NEW_OUTLINE_EFFECT_MODES) {
+    const meta = PERSON_RENDER_MODE_META.find((m) => m.mode === mode);
+    assert.ok(meta && meta.label && meta.blurb, mode);
+    assert.ok(!/\bAI\b/.test(`${meta.label} ${meta.blurb}`), mode);
+    // Native mode string is the same id; filmed subject; the
+    // primary colour + outline width come from the neon fields.
+    const payload = personRenderPayload({ mode });
+    assert.equal(payload.mode, mode);
+    assert.equal(NATIVE_PERSON_RENDER_MODE[mode], mode);
+    assert.equal(payload.filmedSubject, true, mode);
+    assert.equal(payload.hollow, false, mode);
+    assert.equal(payload.color, PERSON_RENDER_DEFAULTS[mode].neonColor, mode);
+    assert.equal(payload.outlineWidth, PERSON_RENDER_DEFAULTS[mode].neonOutlineWidth, mode);
+    // A user colour tweak rides the same field.
+    assert.equal(
+      personRenderPayload({ mode, neonColor: '#112233' }).color,
+      '#112233',
+      mode,
+    );
+  }
+});
+
+test('inset effects: defaults alias echo/splatter/neon fields, payload = JS id', () => {
+  const rec = PERSON_RENDER_DEFAULTS['recursive-inset'];
+  assert.equal(rec.echoCount, 3, 'recursion depth');
+  assert.equal(rec.echoOffsetX, 0);
+  assert.equal(rec.echoOffsetY, 0, 'centred by default');
+  assert.ok(rec.splatterAmount > 0.5 && rec.splatterAmount < 1, 'inset box scale');
+  assert.ok(rec.splatterScale > 1, 'zooming over the cut');
+  const clone = PERSON_RENDER_DEFAULTS['inset-clone'];
+  assert.equal(clone.echoCount, 1, 'one clone box');
+  assert.ok(clone.splatterAmount < rec.splatterAmount, 'smaller box');
+  assert.ok(clone.echoOffsetX !== 0 || clone.echoOffsetY !== 0, 'offset from centre');
+  for (const mode of INSET_EFFECT_MODES) {
+    assert.ok(isOutlineEffectMode(mode), `${mode} renders over the original plate`);
+    const payload = personRenderPayload({ mode });
+    assert.equal(payload.mode, mode);
+    assert.equal(NATIVE_PERSON_RENDER_MODE[mode], mode);
+    assert.equal(payload.filmedSubject, true, mode);
+    assert.equal(payload.hollow, false, mode);
+    // Border colour/width ride the neon fields, like outline modes.
+    assert.equal(payload.color, PERSON_RENDER_DEFAULTS[mode].neonColor, mode);
+    assert.equal(payload.outlineWidth, PERSON_RENDER_DEFAULTS[mode].neonOutlineWidth, mode);
+    // Depth/clones + box scale + zoom speed survive translation
+    // (splatterScale payload is the native cell-px conversion).
+    assert.equal(payload.echoCount, PERSON_RENDER_DEFAULTS[mode].echoCount, mode);
+    assert.equal(payload.splatterAmount, PERSON_RENDER_DEFAULTS[mode].splatterAmount, mode);
+    assert.equal(payload.echoOpacity, 1, mode);
+    const meta = PERSON_RENDER_MODE_META.find((m) => m.mode === mode);
+    assert.ok(meta && meta.label && meta.blurb, mode);
+  }
 });
 
 test('new-mode fields clamp and malformed values fall back to defaults', () => {
@@ -377,7 +458,11 @@ test('payload snapshot per mode at defaults (JS -> native mapping)', () => {
       color: '#2D1B4E', // echoColor -> color
     },
   };
-  for (const mode of PERSON_EFFECT_MODES) {
+  // Exact payloads for the original ten modes. The twelve
+  // outline modes are pinned in the outline-effects test above
+  // (mode id, primary colour, outline width, filmed subject)
+  // plus the keys/clamp-range tests below.
+  for (const mode of Object.keys(expected)) {
     assert.deepEqual(
       personRenderPayload({ mode }),
       { ...BASE_PAYLOAD, palette: [...BASE_PAYLOAD.palette], ...expected[mode] },
@@ -541,7 +626,28 @@ test('bridge contract: payload keys/modes == Swift record == bridge type', () =>
     assert.deepEqual(Object.keys(payload).sort(), bridgeFields, `${mode} vs bridge`);
     payloadModes.push(payload.mode);
   }
-  assert.deepEqual(payloadModes.sort(), swiftModes, 'mode ids vs Swift isActive');
+  // Exact JS payload mode set (2026-12-26: +12 outline modes
+  // +2 inset modes, native strings = JS ids). Native isActive / bridge union
+  // must be subsets of it — wave 2 widens both to equality;
+  // a native mode JS never sends, or a JS mode outside this
+  // pinned set, fails here either way.
+  const expectedPayloadModes = [
+    'silhouette', 'stencil', 'duotone', 'halftone', 'neon',
+    'rgb-split', 'posterize', 'splatter', 'sticker', 'echo',
+    ...NEW_OUTLINE_EFFECT_MODES,
+    ...INSET_EFFECT_MODES,
+  ].sort();
+  assert.deepEqual(payloadModes.sort(), expectedPayloadModes, 'payload mode ids');
+  for (const mode of swiftModes) {
+    assert.ok(expectedPayloadModes.includes(mode), `Swift mode ${mode} sent by JS`);
+  }
+  const bridgeModes = [
+    ...bridge.slice(bridgeStart, bridgeEnd).matchAll(/'([a-z-]+)'/g),
+  ].map((m) => m[1]);
+  assert.ok(bridgeModes.length >= 10, `bridge modes parsed: ${bridgeModes}`);
+  for (const mode of bridgeModes) {
+    assert.ok(expectedPayloadModes.includes(mode), `bridge mode ${mode} sent by JS`);
+  }
 
   // Wiring: backgrounds sends the translator output (never a
   // spread of the JS config), and the poster stage receives the

@@ -32,7 +32,7 @@ test('open tab body mounts at explicit fixed height above the tab row', () => {
 test('every editor tab has a content branch wired to toggleSection', () => {
   const tabsBlock = src.match(/const EDITOR_TABS = \[([\s\S]*?)\] as const;/)[1];
   const ids = [...tabsBlock.matchAll(/id: '(\w+)'/g)].map((m) => m[1]);
-  assert.deepEqual(ids, ['shuffle', 'modes', 'look', 'lyrics', 'frame', 'mask']);
+  assert.deepEqual(ids, ['shuffle', 'modes', 'look', 'lyrics', 'frame', 'mask', 'auto']);
   for (const id of ids) {
     assert.match(src, new RegExp(`openSection === '${id}' \\? \\(`), `${id} content branch`);
   }

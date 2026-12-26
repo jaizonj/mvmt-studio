@@ -43,6 +43,50 @@
  *                    offset (`echoOffsetX`, `echoOffsetY`) px at 1080w
  *                    from the previous, fading from `echoOpacity`.
  *
+ * Outline effects (2026-12-26, mask outline contract): the person
+ * as filmed over the ORIGINAL room plate (backgrounds.ts forces
+ * kind 'blurred', blur 0, dim 0 — the exact plate, untouched),
+ * with graphics drawn on/around the matte edge. All twelve reuse
+ * the existing config fields — `neonColor` is the primary graphic
+ * colour, `neonOutlineWidth` the ring/stroke width, the glow pair
+ * the outer glow — plus the per-mode alias fields their defaults
+ * tune (splatter density for hearts/scribble, echo trail for
+ * freeze-ghost/sparkle-trail, rgbOffset for rgb-outline,
+ * halftoneDotSize for dotted-contour):
+ *   'hearts'           — heart shapes scattered along the outline
+ *   'chalk-outline'    — rough white chalk stroke on the edge
+ *   'freeze-ghost'     — translucent frozen silhouette echoes
+ *   'scribble'         — frantic scribbled stroke around the edge
+ *   'doodle'           — playful hand-drawn doodle stroke + marks
+ *   'rgb-outline'      — red/blue offset outline rings
+ *   'dotted-contour'   — dotted line tracing the contour
+ *   'flame-outline'    — flame licks rising off the outline
+ *   'electric-outline' — crackling electric arcs on the edge
+ *   'sparkle-trail'    — sparkles trailing the moving outline
+ *   'outline-pulse'    — outline ring pulsing in width/glow
+ *   'silhouette-flash' — silhouette fill flashing over the person
+ * Native mode strings for these twelve are the SAME ids (no
+ * short alias); the five older outline-capable modes
+ * (neon-outline/sticker/halftone/echo-clone/rgb-split) join them
+ * in OUTLINE_EFFECT_MODES for the Mask panel's outline-first list.
+ *
+ * Inset effects (2026-12-26, reference-video contract): the same
+ * clip composited inside itself over the original room plate,
+ * per-cut like the outline effects (they join OUTLINE_EFFECT_MODES
+ * so a per-cut maskEffect renders over the exact plate). Native
+ * mode strings are again the SAME ids. No new config/payload
+ * fields — the existing fields alias as: `echoCount` = inset
+ * depth / clone count (1..6), `splatterAmount` = inset box scale
+ * as a fraction of frame width (0..1), `splatterScale` = zoom
+ * speed multiplier over the cut, `echoOffsetX/Y` = inset centre
+ * offset px at 1080w, `echoOpacity` = inset opacity, and
+ * `neonColor`/`neonOutlineWidth`/glow = the inset border:
+ *   'recursive-inset' — the clip smaller inside itself, nested
+ *                       `echoCount` deep, the inset zooming over
+ *                       the cut (Droste-style, centred by default)
+ *   'inset-clone'     — one (or `echoCount`) bordered inset clone
+ *                       box of the same clip, offset from centre
+ *
  * This file is the shared spec: config shape, defaults, hydration
  * guard, colour presets for the picker, and the exact tone math.
  * The native record uses different mode ids / field names —
@@ -81,7 +125,21 @@ export type PersonRenderMode =
   | 'posterize'
   | 'ink-splatter'
   | 'sticker'
-  | 'echo-clone';
+  | 'echo-clone'
+  | 'hearts'
+  | 'chalk-outline'
+  | 'freeze-ghost'
+  | 'scribble'
+  | 'doodle'
+  | 'rgb-outline'
+  | 'dotted-contour'
+  | 'flame-outline'
+  | 'electric-outline'
+  | 'sparkle-trail'
+  | 'outline-pulse'
+  | 'silhouette-flash'
+  | 'recursive-inset'
+  | 'inset-clone';
 
 /** Every mode that actually restyles the person ('normal' = off). */
 export type PersonEffectMode = Exclude<PersonRenderMode, 'normal'>;
@@ -169,6 +227,20 @@ export const PERSON_RENDER_MODES: readonly PersonRenderMode[] = [
   'ink-splatter',
   'sticker',
   'echo-clone',
+  'hearts',
+  'chalk-outline',
+  'freeze-ghost',
+  'scribble',
+  'doodle',
+  'rgb-outline',
+  'dotted-contour',
+  'flame-outline',
+  'electric-outline',
+  'sparkle-trail',
+  'outline-pulse',
+  'silhouette-flash',
+  'recursive-inset',
+  'inset-clone',
 ];
 
 export const PERSON_EFFECT_MODES: readonly PersonEffectMode[] = [
@@ -182,6 +254,20 @@ export const PERSON_EFFECT_MODES: readonly PersonEffectMode[] = [
   'ink-splatter',
   'sticker',
   'echo-clone',
+  'hearts',
+  'chalk-outline',
+  'freeze-ghost',
+  'scribble',
+  'doodle',
+  'rgb-outline',
+  'dotted-contour',
+  'flame-outline',
+  'electric-outline',
+  'sparkle-trail',
+  'outline-pulse',
+  'silhouette-flash',
+  'recursive-inset',
+  'inset-clone',
 ];
 
 export function isPersonEffectMode(value: unknown): value is PersonEffectMode {
@@ -191,13 +277,65 @@ export function isPersonEffectMode(value: unknown): value is PersonEffectMode {
   );
 }
 
+/**
+ * Outline-capable effect modes — the Mask panel's outline-first
+ * list (2026-12-26 contract): the twelve outline effects, the
+ * two inset effects, plus the five older modes that read as an
+ * outline/trail over the original room (neon-outline, sticker,
+ * halftone, echo-clone, rgb-split). Order is picker order: new
+ * outline effects first, then the insets, then the older five.
+ * A per-cut maskEffect in any of these (or outlineOnly) renders
+ * over the exact original plate — see backgroundRequestForTake
+ * in src/lib/backgrounds.ts.
+ */
+/** The twelve outline effects added 2026-12-26 (native mode
+ *  strings are these same ids). */
+export const NEW_OUTLINE_EFFECT_MODES: readonly PersonEffectMode[] = [
+  'hearts',
+  'chalk-outline',
+  'freeze-ghost',
+  'scribble',
+  'doodle',
+  'rgb-outline',
+  'dotted-contour',
+  'flame-outline',
+  'electric-outline',
+  'sparkle-trail',
+  'outline-pulse',
+  'silhouette-flash',
+];
+
+/** The two inset effects added 2026-12-26 (native mode strings
+ *  are these same ids; alias fields in the file header). */
+export const INSET_EFFECT_MODES: readonly PersonEffectMode[] = [
+  'recursive-inset',
+  'inset-clone',
+];
+
+export const OUTLINE_EFFECT_MODES: readonly PersonEffectMode[] = [
+  ...NEW_OUTLINE_EFFECT_MODES,
+  ...INSET_EFFECT_MODES,
+  'neon-outline',
+  'sticker',
+  'halftone',
+  'echo-clone',
+  'rgb-split',
+];
+
+export function isOutlineEffectMode(value: unknown): value is PersonEffectMode {
+  return (
+    typeof value === 'string' &&
+    (OUTLINE_EFFECT_MODES as readonly string[]).includes(value)
+  );
+}
+
 export interface PersonRenderModeMeta {
   mode: PersonRenderMode;
   label: string;
   blurb: string;
 }
 
-/** Picker labels/order — Natural first, then the ten effects. */
+/** Picker labels/order — Natural first, then every effect. */
 export const PERSON_RENDER_MODE_META: readonly PersonRenderModeMeta[] = [
   { mode: 'normal', label: 'Natural', blurb: 'Person as filmed' },
   { mode: 'silhouette', label: 'Silhouette', blurb: 'One solid colour, shape only' },
@@ -210,6 +348,20 @@ export const PERSON_RENDER_MODE_META: readonly PersonRenderModeMeta[] = [
   { mode: 'ink-splatter', label: 'Splatter', blurb: 'Edges dissolve into ink' },
   { mode: 'sticker', label: 'Sticker', blurb: 'Die-cut outline, peel-and-stick' },
   { mode: 'echo-clone', label: 'Echo', blurb: 'Shadow clones trailing behind' },
+  { mode: 'hearts', label: 'Hearts', blurb: 'Hearts scattered along your outline' },
+  { mode: 'chalk-outline', label: 'Chalk Outline', blurb: 'Rough chalk stroke tracing you' },
+  { mode: 'freeze-ghost', label: 'Freeze Ghost', blurb: 'Frozen ghost echoes behind you' },
+  { mode: 'scribble', label: 'Scribble', blurb: 'Frantic scribble around your edge' },
+  { mode: 'doodle', label: 'Doodle', blurb: 'Hand-drawn doodle outline and marks' },
+  { mode: 'rgb-outline', label: 'RGB Outline', blurb: 'Red and blue offset outline rings' },
+  { mode: 'dotted-contour', label: 'Dotted Contour', blurb: 'Dotted line tracing your contour' },
+  { mode: 'flame-outline', label: 'Flame Outline', blurb: 'Flames licking off your outline' },
+  { mode: 'electric-outline', label: 'Electric Outline', blurb: 'Crackling arcs on your edge' },
+  { mode: 'sparkle-trail', label: 'Sparkle Trail', blurb: 'Sparkles trailing your outline' },
+  { mode: 'outline-pulse', label: 'Outline Pulse', blurb: 'Pulsing glowing outline ring' },
+  { mode: 'silhouette-flash', label: 'Silhouette Flash', blurb: 'Silhouette flashing over you' },
+  { mode: 'recursive-inset', label: 'Recursive Inset', blurb: 'You, smaller inside yourself, zooming' },
+  { mode: 'inset-clone', label: 'Inset Clone', blurb: 'A bordered clone box of the same clip' },
 ];
 
 /** Default posterize palette — black/red/orange/cream poster ramp. */
@@ -290,6 +442,101 @@ export const PERSON_RENDER_DEFAULTS: Record<PersonRenderMode, PersonRenderConfig
   'ink-splatter': withMode('ink-splatter', {}),
   sticker: withMode('sticker', {}),
   'echo-clone': withMode('echo-clone', {}),
+  // Outline effects: neonColor/neonOutlineWidth/glow are the
+  // primary graphic controls for all twelve (payload primary
+  // colour + outlineWidth); the alias fields each mode's native
+  // kernel may read (splatter density, echo trail, rgb offset,
+  // dot pitch, silhouette fill) are tuned to the same colour/feel
+  // so every generic payload field is meaningful for the mode.
+  hearts: withMode('hearts', {
+    color: '#FF2E88', neonColor: '#FF2E88', splatterColor: '#FF2E88',
+    stickerOutlineColor: '#FF2E88', echoColor: '#FF2E88',
+    neonOutlineWidth: 8, neonGlowRadius: 18, neonGlowIntensity: 0.5,
+    splatterAmount: 0.6, splatterScale: 1.2,
+  }),
+  'chalk-outline': withMode('chalk-outline', {
+    color: '#FFFFFF', neonColor: '#FFFFFF', splatterColor: '#FFFFFF',
+    stickerOutlineColor: '#FFFFFF', echoColor: '#FFFFFF',
+    neonOutlineWidth: 7, neonGlowRadius: 0, neonGlowIntensity: 0,
+    splatterAmount: 0.35, splatterScale: 0.7,
+  }),
+  'freeze-ghost': withMode('freeze-ghost', {
+    color: '#BFE3FF', neonColor: '#BFE3FF', echoColor: '#BFE3FF',
+    stickerOutlineColor: '#BFE3FF',
+    neonOutlineWidth: 4, neonGlowRadius: 16, neonGlowIntensity: 0.4,
+    echoCount: 4, echoOffsetX: -30, echoOffsetY: 10, echoOpacity: 0.5,
+    opacity: 0.9,
+  }),
+  scribble: withMode('scribble', {
+    color: '#101014', neonColor: '#101014', splatterColor: '#101014',
+    stickerOutlineColor: '#101014',
+    neonOutlineWidth: 5, neonGlowRadius: 0, neonGlowIntensity: 0,
+    splatterAmount: 0.8, splatterScale: 0.8,
+  }),
+  doodle: withMode('doodle', {
+    color: '#FFE93D', neonColor: '#FFE93D', splatterColor: '#FFE93D',
+    stickerOutlineColor: '#FFE93D',
+    neonOutlineWidth: 6, neonGlowRadius: 10, neonGlowIntensity: 0.35,
+    splatterAmount: 0.5, splatterScale: 1,
+  }),
+  'rgb-outline': withMode('rgb-outline', {
+    color: '#FFFFFF', neonColor: '#FFFFFF', stickerOutlineColor: '#FFFFFF',
+    neonOutlineWidth: 6, neonGlowRadius: 14, neonGlowIntensity: 0.45,
+    rgbOffset: 16, rgbAngle: 0,
+  }),
+  'dotted-contour': withMode('dotted-contour', {
+    color: '#00E5FF', neonColor: '#00E5FF', halftoneInkColor: '#00E5FF',
+    stickerOutlineColor: '#00E5FF',
+    neonOutlineWidth: 6, neonGlowRadius: 12, neonGlowIntensity: 0.4,
+    halftoneDotSize: 16,
+  }),
+  'flame-outline': withMode('flame-outline', {
+    color: '#FF7E3D', neonColor: '#FF7E3D', splatterColor: '#FF7E3D',
+    stickerOutlineColor: '#FF7E3D', echoColor: '#E63946',
+    neonOutlineWidth: 9, neonGlowRadius: 36, neonGlowIntensity: 0.9,
+    splatterAmount: 0.7, splatterScale: 1.3,
+  }),
+  'electric-outline': withMode('electric-outline', {
+    color: '#00E5FF', neonColor: '#00E5FF', splatterColor: '#00E5FF',
+    stickerOutlineColor: '#00E5FF',
+    neonOutlineWidth: 5, neonGlowRadius: 32, neonGlowIntensity: 0.95,
+    splatterAmount: 0.65, splatterScale: 0.9,
+  }),
+  'sparkle-trail': withMode('sparkle-trail', {
+    color: '#FFE93D', neonColor: '#FFE93D', splatterColor: '#FFE93D',
+    stickerOutlineColor: '#FFE93D', echoColor: '#FFE93D',
+    neonOutlineWidth: 5, neonGlowRadius: 24, neonGlowIntensity: 0.7,
+    splatterAmount: 0.55, splatterScale: 0.8,
+    echoCount: 3, echoOffsetX: -28, echoOffsetY: 14, echoOpacity: 0.4,
+  }),
+  'outline-pulse': withMode('outline-pulse', {
+    color: '#FF2E88', neonColor: '#FF2E88', stickerOutlineColor: '#FF2E88',
+    neonOutlineWidth: 7, neonGlowRadius: 40, neonGlowIntensity: 0.9,
+  }),
+  'silhouette-flash': withMode('silhouette-flash', {
+    color: '#101014', neonColor: '#101014', echoColor: '#101014',
+    stickerOutlineColor: '#FFFFFF',
+    neonOutlineWidth: 6, neonGlowRadius: 12, neonGlowIntensity: 0.4,
+    opacity: 0.85,
+  }),
+  // Inset effects: alias fields per the file header — echoCount
+  // depth/clones, splatterAmount box scale (fraction of frame
+  // width), splatterScale zoom speed, echoOffset centre offset,
+  // echoOpacity inset opacity, neon fields the inset border.
+  'recursive-inset': withMode('recursive-inset', {
+    color: '#FFFFFF', neonColor: '#FFFFFF', echoColor: '#FFFFFF',
+    stickerOutlineColor: '#FFFFFF',
+    neonOutlineWidth: 6, neonGlowRadius: 18, neonGlowIntensity: 0.35,
+    echoCount: 3, echoOffsetX: 0, echoOffsetY: 0, echoOpacity: 1,
+    splatterAmount: 0.62, splatterScale: 1.2,
+  }),
+  'inset-clone': withMode('inset-clone', {
+    color: '#FFFFFF', neonColor: '#FFFFFF', echoColor: '#FFFFFF',
+    stickerOutlineColor: '#FFFFFF',
+    neonOutlineWidth: 8, neonGlowRadius: 12, neonGlowIntensity: 0.3,
+    echoCount: 1, echoOffsetX: 96, echoOffsetY: -72, echoOpacity: 1,
+    splatterAmount: 0.42, splatterScale: 1,
+  }),
 };
 
 /** Silhouette colour-picker swatches (free hex still allowed). */
@@ -630,10 +877,29 @@ export type NativePersonRenderMode =
   | 'rgb-split'
   | 'splatter'
   | 'sticker'
-  | 'echo';
+  | 'echo'
+  // Outline effects (2026-12-26): native strings are the SAME
+  // ids as the JS modes — no short alias.
+  | 'hearts'
+  | 'chalk-outline'
+  | 'freeze-ghost'
+  | 'scribble'
+  | 'doodle'
+  | 'rgb-outline'
+  | 'dotted-contour'
+  | 'flame-outline'
+  | 'electric-outline'
+  | 'sparkle-trail'
+  | 'outline-pulse'
+  | 'silhouette-flash'
+  // Inset effects (2026-12-26): same ids natively, no alias.
+  | 'recursive-inset'
+  | 'inset-clone';
 
 /** JS effect mode → native mode id. Identity except the three
- *  descriptive JS ids. */
+ *  descriptive JS ids (neon-outline/ink-splatter/echo-clone);
+ *  the twelve outline effects and two inset effects keep their
+ *  JS id natively. */
 export const NATIVE_PERSON_RENDER_MODE: Record<
   PersonEffectMode,
   NativePersonRenderMode
@@ -648,6 +914,20 @@ export const NATIVE_PERSON_RENDER_MODE: Record<
   'ink-splatter': 'splatter',
   sticker: 'sticker',
   'echo-clone': 'echo',
+  hearts: 'hearts',
+  'chalk-outline': 'chalk-outline',
+  'freeze-ghost': 'freeze-ghost',
+  scribble: 'scribble',
+  doodle: 'doodle',
+  'rgb-outline': 'rgb-outline',
+  'dotted-contour': 'dotted-contour',
+  'flame-outline': 'flame-outline',
+  'electric-outline': 'electric-outline',
+  'sparkle-trail': 'sparkle-trail',
+  'outline-pulse': 'outline-pulse',
+  'silhouette-flash': 'silhouette-flash',
+  'recursive-inset': 'recursive-inset',
+  'inset-clone': 'inset-clone',
 };
 
 /**
@@ -752,8 +1032,10 @@ export function personRenderPayload(
   const primaryColor =
     c.mode === 'halftone'
       ? c.halftoneInkColor
-      : c.mode === 'neon-outline'
-        ? c.neonColor
+      : c.mode === 'neon-outline' ||
+          (NEW_OUTLINE_EFFECT_MODES as readonly string[]).includes(c.mode) ||
+          (INSET_EFFECT_MODES as readonly string[]).includes(c.mode)
+        ? c.neonColor // outline graphic / inset border colour
         : c.mode === 'ink-splatter'
           ? c.splatterColor
           : c.mode === 'sticker'
@@ -790,7 +1072,14 @@ export function personRenderPayload(
     glowRadius: c.neonGlowRadius,
     glowIntensity: c.neonGlowIntensity,
     hollow: false,
-    filmedSubject: c.mode === 'neon-outline' || c.mode === 'ink-splatter',
+    // Outline/inset effects draw around the filmed person —
+    // never a hollow/dark interior. Older modes keep their exact
+    // historical payload value (byte-identical when untouched).
+    filmedSubject:
+      c.mode === 'neon-outline' ||
+      c.mode === 'ink-splatter' ||
+      (NEW_OUTLINE_EFFECT_MODES as readonly string[]).includes(c.mode) ||
+      (INSET_EFFECT_MODES as readonly string[]).includes(c.mode),
     splitAmount: c.rgbOffset,
     splitAngle: c.rgbAngle,
     splatterScale: Math.min(

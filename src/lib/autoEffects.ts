@@ -1,0 +1,386 @@
+import {
+  sanitizeMaskEffect,
+  sanitizeOutlineOnly,
+  sanitizeTransitionIn,
+  type EdlSegment,
+  type EdlSegmentTransition,
+  type TransitionDirection,
+  type TransitionEasingName,
+} from './edl';
+import type { RhythmModeId } from './editModes';
+import {
+  PERSON_RENDER_DEFAULTS,
+  type PersonEffectMode,
+} from './posterStencil';
+import type { TransitionId } from './transitions';
+import type { ShuffleFrequency } from '../types';
+
+/**
+ * Auto Effects vibe presets (Editor → Auto; 2026-12-26 contract).
+ *
+ * One tap applies a whole vibe across the other tabs: a varied
+ * transition combo on EVERY cut boundary (except the first
+ * segment, which has no entry boundary), a shuffle pace, a look,
+ * an optional rhythm mode, and — on the outline presets — a
+ * per-cut outline mask-effect pattern over the original room.
+ * The 'inset-flash' preset's pattern also cycles non-outline
+ * person modes (duotone) — any per-cut maskEffect renders over
+ * the exact original plate either way (backgrounds.ts).
+ *
+ * Deterministic by construction: patterns cycle by segment
+ * index, transition seeds derive from preset + index, and there
+ * is no randomness or clock anywhere — applying the same preset
+ * to the same segments always returns the same result, so
+ * preview, export and undo (the editor's existing commit /
+ * history path) all agree. Segment timing, source ranges, take
+ * assignment and sync are never touched: this only writes
+ * `transitionIn`, `maskEffect` and `outlineOnly` on copies of
+ * the segments, and RETURNS the shuffle/look/rhythm choices
+ * for the editor to apply through its normal setters.
+ *
+ * Overrides: a boundary whose transitionIn is `locked` is never
+ * overwritten. With `opts.preserveOverrides`, any existing
+ * transitionIn and any existing per-cut mask override
+ * (maskEffect / outlineOnly present) are also kept as-is.
+ * Presets without an outline pattern leave mask fields alone.
+ */
+
+export type AutoEffectPresetId =
+  | 'smooth'
+  | 'hype'
+  | 'glitch'
+  | 'dreamy'
+  | 'raw'
+  | 'poster-pop'
+  | 'neon-nights'
+  | 'doodle-pop'
+  | 'freeze-frame'
+  | 'sparkle'
+  | 'inset-flash';
+
+/** One step of a preset's transition combo (cycled by boundary). */
+export interface AutoEffectTransitionStep {
+  kind: TransitionId;
+  durationFrames: number;
+  intensity?: number;
+  direction?: TransitionDirection;
+  easing?: TransitionEasingName;
+}
+
+export interface AutoEffectPreset {
+  id: AutoEffectPresetId;
+  label: string;
+  blurb: string;
+  /** Shuffle pace the editor applies with the preset. */
+  shuffleFrequency: ShuffleFrequency;
+  /** Look preset id (src/lib/looks.ts LOOK_PRESETS). */
+  lookId: string;
+  /** Rhythm mode id (src/lib/editModes.ts), when the vibe has one. */
+  rhythmModeId?: RhythmModeId;
+  /** Varied transition combo, cycled across every boundary. */
+  transitionPattern: readonly AutoEffectTransitionStep[];
+  /**
+   * Per-cut outline pattern, cycled by segment index (first cut
+   * included): a mode assigns that outline effect over the
+   * original room (maskEffect + outlineOnly), null is a clean
+   * original-room cut (explicit none + outlineOnly). Absent =
+   * the preset leaves mask fields untouched.
+   */
+  outlinePattern?: readonly (PersonEffectMode | null)[];
+}
+
+export const AUTO_EFFECT_PRESETS: readonly AutoEffectPreset[] = [
+  {
+    id: 'smooth',
+    label: 'Smooth',
+    blurb: 'Soft blends, chill pace, gentle grade',
+    shuffleFrequency: 'chill',
+    lookId: 'soft',
+    transitionPattern: [
+      { kind: 'cross-dissolve', durationFrames: 18, intensity: 0.4, easing: 'ease-in-out' },
+      { kind: 'morph-warp', durationFrames: 24, intensity: 0.4, easing: 'ease-in-out' },
+      { kind: 'light-leak', durationFrames: 18, intensity: 0.45 },
+      { kind: 'wipe', durationFrames: 15, intensity: 0.4, direction: 'right', easing: 'ease-in-out' },
+    ],
+  },
+  {
+    id: 'hype',
+    label: 'Hype',
+    blurb: 'Beat hits, rapid cuts, pulsing outline',
+    shuffleFrequency: 'rapid',
+    lookId: 'punch',
+    rhythmModeId: 'fast-cuts',
+    transitionPattern: [
+      { kind: 'beat-drop-zoom', durationFrames: 9, intensity: 0.85, easing: 'snap' },
+      { kind: 'whip-pan', durationFrames: 8, intensity: 0.8, direction: 'left' },
+      { kind: 'bass-shake', durationFrames: 9, intensity: 0.85 },
+      { kind: 'strobe-cut', durationFrames: 6, intensity: 0.8, easing: 'snap' },
+      { kind: 'zoom-blur', durationFrames: 9, intensity: 0.8, direction: 'right' },
+    ],
+    outlinePattern: ['outline-pulse', null, 'electric-outline', null],
+  },
+  {
+    id: 'glitch',
+    label: 'Glitch',
+    blurb: 'Digital break-up, RGB outlines, stutter rhythm',
+    shuffleFrequency: 'fast',
+    lookId: 'crisp',
+    rhythmModeId: 'stutter',
+    transitionPattern: [
+      { kind: 'glitch', durationFrames: 8, intensity: 0.85, easing: 'snap' },
+      { kind: 'rgb-split', durationFrames: 8, intensity: 0.8 },
+      { kind: 'pixelate', durationFrames: 10, intensity: 0.7 },
+      { kind: 'shutter', durationFrames: 8, intensity: 0.75, direction: 'down' },
+      { kind: 'mirror-flip', durationFrames: 10, intensity: 0.7 },
+    ],
+    outlinePattern: ['rgb-outline', 'silhouette-flash', 'rgb-outline', null],
+  },
+  {
+    id: 'dreamy',
+    label: 'Dreamy',
+    blurb: 'Slow dissolves, sparkle and ghost outlines',
+    shuffleFrequency: 'chill',
+    lookId: 'dream',
+    transitionPattern: [
+      { kind: 'cross-dissolve', durationFrames: 24, intensity: 0.35, easing: 'ease-in-out' },
+      { kind: 'light-leak', durationFrames: 24, intensity: 0.5 },
+      { kind: 'morph-warp', durationFrames: 30, intensity: 0.35, easing: 'ease-in-out' },
+      { kind: 'iris', durationFrames: 24, intensity: 0.4, easing: 'ease-in-out' },
+    ],
+    outlinePattern: ['sparkle-trail', null, 'freeze-ghost', null],
+  },
+  {
+    id: 'raw',
+    label: 'Raw',
+    blurb: 'Clean hard-feeling cuts, no grade, room as shot',
+    shuffleFrequency: 'normal',
+    lookId: 'original',
+    transitionPattern: [
+      { kind: 'cross-dissolve', durationFrames: 6, intensity: 0.3, easing: 'linear' },
+      { kind: 'dip', durationFrames: 8, intensity: 0.35 },
+      { kind: 'slide', durationFrames: 9, intensity: 0.35, direction: 'left' },
+      { kind: 'push', durationFrames: 9, intensity: 0.35, direction: 'right' },
+    ],
+  },
+  {
+    id: 'poster-pop',
+    label: 'Poster Pop',
+    blurb: 'Bold poster energy, sticker and heart outlines',
+    shuffleFrequency: 'fast',
+    lookId: 'vivid',
+    rhythmModeId: 'fast-cuts',
+    transitionPattern: [
+      { kind: 'zoom-blur', durationFrames: 10, intensity: 0.75, easing: 'snap' },
+      { kind: 'spin', durationFrames: 12, intensity: 0.7 },
+      { kind: 'kaleidoscope', durationFrames: 18, intensity: 0.65 },
+      { kind: 'prism-split', durationFrames: 12, intensity: 0.7 },
+      { kind: 'slide', durationFrames: 10, intensity: 0.7, direction: 'up' },
+    ],
+    outlinePattern: ['sticker', 'hearts', 'neon-outline', 'doodle'],
+  },
+  {
+    id: 'neon-nights',
+    label: 'Neon Nights',
+    blurb: 'Neon trails and electric outlines after dark',
+    shuffleFrequency: 'fast',
+    lookId: 'stage',
+    rhythmModeId: 'fast-slow-fast',
+    transitionPattern: [
+      { kind: 'neon-trail', durationFrames: 12, intensity: 0.8 },
+      { kind: 'zoom-blur', durationFrames: 10, intensity: 0.75, direction: 'left' },
+      { kind: 'prism-split', durationFrames: 12, intensity: 0.75 },
+      { kind: 'echo-ghost', durationFrames: 15, intensity: 0.7 },
+    ],
+    outlinePattern: ['neon-outline', 'electric-outline', 'outline-pulse', 'rgb-outline'],
+  },
+  {
+    id: 'doodle-pop',
+    label: 'Doodle Pop',
+    blurb: 'Hand-drawn outlines, playful slides and spins',
+    shuffleFrequency: 'normal',
+    lookId: 'pastel',
+    rhythmModeId: 'fast-slow-fast',
+    transitionPattern: [
+      { kind: 'slide', durationFrames: 12, intensity: 0.6, direction: 'right', easing: 'bounce-soft' },
+      { kind: 'wipe', durationFrames: 12, intensity: 0.55, direction: 'down' },
+      { kind: 'spin', durationFrames: 12, intensity: 0.6, easing: 'bounce-soft' },
+      { kind: 'iris', durationFrames: 15, intensity: 0.55 },
+    ],
+    outlinePattern: ['doodle', 'chalk-outline', 'scribble', 'hearts'],
+  },
+  {
+    id: 'freeze-frame',
+    label: 'Freeze Frame',
+    blurb: 'Frozen ghosts, tempo ramps, repeat rhythm',
+    shuffleFrequency: 'normal',
+    lookId: 'matte',
+    rhythmModeId: 'repeat',
+    transitionPattern: [
+      { kind: 'tempo-ramp', durationFrames: 24, intensity: 0.65 },
+      { kind: 'echo-ghost', durationFrames: 18, intensity: 0.65 },
+      { kind: 'dip', durationFrames: 12, intensity: 0.5 },
+      { kind: 'morph-warp', durationFrames: 18, intensity: 0.55, easing: 'ease-in-out' },
+    ],
+    outlinePattern: ['freeze-ghost', null, 'freeze-ghost', 'silhouette-flash'],
+  },
+  {
+    id: 'sparkle',
+    label: 'Sparkle',
+    blurb: 'Sparkle trails, hearts and dotted contours',
+    shuffleFrequency: 'chill',
+    lookId: 'rose',
+    transitionPattern: [
+      { kind: 'light-leak', durationFrames: 18, intensity: 0.55 },
+      { kind: 'cross-dissolve', durationFrames: 18, intensity: 0.4, easing: 'ease-in-out' },
+      { kind: 'iris', durationFrames: 18, intensity: 0.45 },
+      { kind: 'swirl', durationFrames: 15, intensity: 0.5 },
+    ],
+    outlinePattern: ['sparkle-trail', 'hearts', 'dotted-contour', null],
+  },
+  {
+    // Reference-video vibe: white flash bursts and split-screen
+    // wipes on the boundaries, inset/halftone/duotone person
+    // treatments cycling per cut over the original room.
+    id: 'inset-flash',
+    label: 'Inset Flash',
+    blurb: 'Flash bursts, split wipes, inset and halftone cuts',
+    shuffleFrequency: 'fast',
+    lookId: 'punch',
+    rhythmModeId: 'fast-cuts',
+    transitionPattern: [
+      { kind: 'flash-burst', durationFrames: 6, intensity: 0.9, easing: 'snap' },
+      { kind: 'split-wipe', durationFrames: 12, intensity: 0.8, direction: 'left' },
+      { kind: 'flash-burst', durationFrames: 6, intensity: 0.85, easing: 'snap' },
+      { kind: 'split-wipe', durationFrames: 12, intensity: 0.8, direction: 'right' },
+    ],
+    outlinePattern: ['recursive-inset', 'halftone', 'duotone', 'inset-clone'],
+  },
+];
+
+export function isAutoEffectPresetId(value: unknown): value is AutoEffectPresetId {
+  return (
+    typeof value === 'string' &&
+    AUTO_EFFECT_PRESETS.some((preset) => preset.id === value)
+  );
+}
+
+export function getAutoEffectPreset(
+  presetId: AutoEffectPresetId,
+): AutoEffectPreset | undefined {
+  return AUTO_EFFECT_PRESETS.find((preset) => preset.id === presetId);
+}
+
+export interface ApplyAutoEffectOptions {
+  /**
+   * Keep the user's existing per-cut choices: any existing
+   * transitionIn and any existing maskEffect/outlineOnly
+   * override survive; the preset fills only untouched cuts.
+   * Locked transitions are kept either way.
+   */
+  preserveOverrides?: boolean;
+}
+
+export interface ApplyAutoEffectResult {
+  /** New segment copies — timing/source/takes untouched. */
+  segments: EdlSegment[];
+  shuffleFrequency: ShuffleFrequency;
+  lookId: string;
+  rhythmModeId?: RhythmModeId;
+}
+
+/**
+ * Apply a vibe preset to segments, deterministically. Every
+ * boundary except the first segment's gets the preset's
+ * transition combo (cycled, with durations/intensity/direction
+ * and a deterministic seed); outline presets also cycle their
+ * per-cut outline pattern over every segment. Returns the
+ * shuffle pace / look / rhythm for the editor to apply through
+ * its normal setters and commit path (undoable there).
+ * Throws on an unknown preset id — a silent no-op would read
+ * as a broken tap.
+ */
+export function applyAutoEffectPreset(
+  segments: readonly EdlSegment[],
+  // String, not just AutoEffectPresetId: the editor holds the
+  // tapped card's id as a plain string and catches the unknown-
+  // preset throw below.
+  presetId: AutoEffectPresetId | (string & {}),
+  opts: ApplyAutoEffectOptions = {},
+): ApplyAutoEffectResult {
+  const presetIndex = AUTO_EFFECT_PRESETS.findIndex((p) => p.id === presetId);
+  if (presetIndex < 0) {
+    throw new Error(`Unknown auto effect preset: ${String(presetId)}`);
+  }
+  const preset = AUTO_EFFECT_PRESETS[presetIndex];
+  const preserve = opts.preserveOverrides === true;
+
+  const nextSegments = segments.map((segment, index) => {
+    const next: EdlSegment = { ...segment };
+
+    // Transitions: every cut except the first. Locked always
+    // respected; preserveOverrides keeps any existing boundary.
+    const existing = sanitizeTransitionIn(segment.transitionIn);
+    if (index === 0) {
+      delete next.transitionIn;
+    } else if (existing?.locked || (preserve && existing)) {
+      next.transitionIn = existing;
+    } else {
+      const step =
+        preset.transitionPattern[(index - 1) % preset.transitionPattern.length];
+      const assigned: EdlSegmentTransition | undefined = sanitizeTransitionIn({
+        kind: step.kind,
+        durationFrames: step.durationFrames,
+        ...(step.intensity !== undefined ? { intensity: step.intensity } : {}),
+        ...(step.direction ? { direction: step.direction } : {}),
+        ...(step.easing ? { easing: step.easing } : {}),
+        // Deterministic per preset + boundary: noise-bearing
+        // kinds vary cut to cut, identically on every apply.
+        seed: (presetIndex + 1) * 10_000 + index * 137,
+      });
+      if (assigned) next.transitionIn = assigned;
+      else delete next.transitionIn;
+    }
+
+    // Per-cut outline pattern (some presets): cycle by segment
+    // index, first cut included. A mode is that effect over the
+    // original room; null is a clean original-room cut.
+    // preserveOverrides keeps an existing mask override.
+    const existingMaskEffect = sanitizeMaskEffect(segment.maskEffect);
+    const existingOutlineOnly = sanitizeOutlineOnly(segment.outlineOnly);
+    const hasMaskOverride =
+      existingMaskEffect !== undefined || existingOutlineOnly !== undefined;
+    if (preset.outlinePattern && !(preserve && hasMaskOverride)) {
+      const mode = preset.outlinePattern[index % preset.outlinePattern.length];
+      next.maskEffect = mode
+        ? {
+            ...PERSON_RENDER_DEFAULTS[mode],
+            posterizePalette: [...PERSON_RENDER_DEFAULTS[mode].posterizePalette],
+          }
+        : null;
+      next.outlineOnly = true;
+      // The pattern is the point of the tap: a cut previously
+      // suppressed with maskEnabled:false would silently hide
+      // every assigned outline (request builder suppresses all),
+      // so assigning the pattern lifts the suppression — same
+      // rule as the Mask tab's withOutline. Preserved overrides
+      // (branch above not taken) keep their suppression.
+      if (next.maskEnabled === false) delete next.maskEnabled;
+    } else {
+      // No pattern (or preserved override): normalise the stored
+      // fields so junk never rides through an apply.
+      if (existingMaskEffect !== undefined) next.maskEffect = existingMaskEffect;
+      else delete next.maskEffect;
+      if (existingOutlineOnly) next.outlineOnly = true;
+      else delete next.outlineOnly;
+    }
+
+    return next;
+  });
+
+  return {
+    segments: nextSegments,
+    shuffleFrequency: preset.shuffleFrequency,
+    lookId: preset.lookId,
+    ...(preset.rhythmModeId ? { rhythmModeId: preset.rhythmModeId } : {}),
+  };
+}

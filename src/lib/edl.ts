@@ -21,6 +21,11 @@ import type {
 import { DEFAULT_MASK_POSTER, DEFAULT_MASK_POSTER_ANIMATION } from './backgroundKinds';
 import { PERSON_MASK_RECIPE } from './matteCache';
 import {
+  personRenderPayload,
+  sanitizePersonRender,
+  type PersonRenderConfig,
+} from './posterStencil';
+import {
   getTransition,
   resolveTransition,
   sanitizeTransitionParams,
@@ -141,6 +146,39 @@ export interface EdlSegment {
    * request builder.
    */
   maskEnabled?: boolean;
+  /**
+   * Per-cut mask/outline effect (Editor → Mask outline effects /
+   * Auto presets; 2026-12-26 contract). Absent = inherit the
+   * take's person effect; null = explicit NONE on this cut (the
+   * take's effect is suppressed here, plate otherwise as
+   * resolved); a config = this cut's effect. A config renders
+   * over the exact original room plate (kind 'blurred',
+   * blurAmount 0, dimAmount 0) — outline effects never replace
+   * the background. `maskEnabled: false` still suppresses
+   * everything on the cut. Carried by layoutSegments /
+   * validateEdl / persistence and honoured by
+   * edlToCompositeRequest (preview = export, one builder).
+   */
+  maskEffect?: PersonRenderConfig | null;
+  /**
+   * True = this cut renders over the original room plate
+   * (background untouched: kind 'blurred', blur 0, dim 0) with
+   * the cut effect (or the take's effect when maskEffect is
+   * absent). Absent/false = the take's plate as resolved.
+   * Only `true` is ever stored.
+   */
+  outlineOnly?: boolean;
+}
+
+/** The per-cut mask fields forwarded to the take-background
+ *  resolver (third argument of `takeBackground`): the segment's
+ *  sanitised maskEffect (absent = inherit, null = explicit
+ *  none, config = this cut's effect) and outlineOnly flag.
+ *  backgroundRequestForTake accepts the same shape in its
+ *  options, so the editor/export wiring forwards it verbatim. */
+export interface CutMaskOverride {
+  maskEffect?: PersonRenderConfig | null;
+  outlineOnly?: boolean;
 }
 
 /**
@@ -153,6 +191,30 @@ export interface EdlSegment {
  */
 export function sanitizeMaskEnabled(value: unknown): MaskEnabledOverride {
   return typeof value === 'boolean' ? value : undefined;
+}
+
+/**
+ * Sanitised per-cut mask effect: absent/junk reads as inherit
+ * (undefined), an explicit null stays null (explicit none this
+ * cut), and a config resolves through sanitizePersonRender
+ * (fully resolved, clamped; 'normal'/unknown mode = inherit,
+ * never a forced none — the UI stores null for none). The
+ * single sanitisation point — layout, validation, persistence
+ * and the request builder all read the field through here.
+ */
+export function sanitizeMaskEffect(
+  value: unknown,
+): PersonRenderConfig | null | undefined {
+  if (value === null) return null;
+  if (value === undefined) return undefined;
+  return sanitizePersonRender(value);
+}
+
+/** Sanitised outlineOnly: only literal `true` survives (false
+ *  and junk read as absent, so untouched cuts stay
+ *  byte-identical). */
+export function sanitizeOutlineOnly(value: unknown): true | undefined {
+  return value === true ? true : undefined;
 }
 
 /**
@@ -860,6 +922,8 @@ export function layoutSegments(
     transitionIn?: EdlSegmentTransition;
     personTransform?: PersonTransform;
     maskEnabled?: boolean;
+    maskEffect?: PersonRenderConfig | null;
+    outlineOnly?: boolean;
   }[],
   base: Edl,
 ): Edl {
@@ -871,6 +935,8 @@ export function layoutSegments(
         transitionIn: _raw,
         personTransform: _rawPerson,
         maskEnabled: _rawMask,
+        maskEffect: _rawMaskEffect,
+        outlineOnly: _rawOutlineOnly,
         ...rest
       } = p;
       // The first segment has no entry boundary — its transition
@@ -885,11 +951,19 @@ export function layoutSegments(
       // only a literal boolean is stored, so an inherit cut (and
       // a junk value) stores exactly what it always did.
       const maskEnabled = sanitizeMaskEnabled(_rawMask);
+      // Per-cut mask effect / outline flag ride layout the same
+      // way: inherit (absent) and junk store nothing, explicit
+      // null and a resolved config round-trip, outlineOnly only
+      // ever stores `true`.
+      const maskEffect = sanitizeMaskEffect(_rawMaskEffect);
+      const outlineOnly = sanitizeOutlineOnly(_rawOutlineOnly);
       const segment: EdlSegment = {
         ...rest,
         ...(transitionIn ? { transitionIn } : {}),
         ...(personTransform ? { personTransform } : {}),
         ...(maskEnabled !== undefined ? { maskEnabled } : {}),
+        ...(maskEffect !== undefined ? { maskEffect } : {}),
+        ...(outlineOnly ? { outlineOnly } : {}),
         timelineStartFrame: cursor,
       };
       cursor += segmentTimelineDurationFrames(segment);
@@ -925,6 +999,8 @@ export function validateEdl(edl: Edl, assets: AssetMeasure[]): EdlValidation {
     transitionIn?: EdlSegmentTransition;
     personTransform?: PersonTransform;
     maskEnabled?: boolean;
+    maskEffect?: PersonRenderConfig | null;
+    outlineOnly?: boolean;
   }[] = [];
 
   for (const segment of edl.segments) {
@@ -957,6 +1033,10 @@ export function validateEdl(edl: Edl, assets: AssetMeasure[]): EdlValidation {
     // override rides the same way: clamping a source range
     // never changes whether the cut renders masked.
     const maskEnabled = sanitizeMaskEnabled(segment.maskEnabled);
+    // Per-cut mask effect / outline flag ride validation too:
+    // clamping a source range never changes this cut's effect.
+    const maskEffect = sanitizeMaskEffect(segment.maskEffect);
+    const outlineOnly = sanitizeOutlineOnly(segment.outlineOnly);
     kept.push({
       id: segment.id,
       takeId: segment.takeId,
@@ -967,6 +1047,8 @@ export function validateEdl(edl: Edl, assets: AssetMeasure[]): EdlValidation {
       ...(segment.transitionIn ? { transitionIn: segment.transitionIn } : {}),
       ...(segment.personTransform ? { personTransform: segment.personTransform } : {}),
       ...(maskEnabled !== undefined ? { maskEnabled } : {}),
+      ...(maskEffect !== undefined ? { maskEffect } : {}),
+      ...(outlineOnly ? { outlineOnly } : {}),
     });
   }
 
@@ -1084,6 +1166,10 @@ export function edlWithKeyframeSpeeds(
       ...(sanitizeMaskEnabled(segment.maskEnabled) !== undefined
         ? { maskEnabled: segment.maskEnabled }
         : {}),
+      ...(sanitizeMaskEffect(segment.maskEffect) !== undefined
+        ? { maskEffect: sanitizeMaskEffect(segment.maskEffect) }
+        : {}),
+      ...(sanitizeOutlineOnly(segment.outlineOnly) ? { outlineOnly: true } : {}),
     };
   });
   return layoutSegments(partials, edl);
@@ -1119,6 +1205,42 @@ export function defaultMaskEnabledBackground(): CompositeClipBackground {
     maskFps: PERSON_MASK_RECIPE.fps,
     maskQuality: PERSON_MASK_RECIPE.quality,
     poster: { ...DEFAULT_MASK_POSTER_ANIMATION },
+  };
+}
+
+/**
+ * The exact-original-room plate an outline cut renders over
+ * (2026-12-26 contract): kind 'blurred' with blurAmount 0 and
+ * dimAmount 0 — native radius 0 at blur 0, so the plate is the
+ * clip's own frame untouched and only the outline graphics are
+ * added. Mask settings (edge/lightMatch/recipe/pro overrides)
+ * carry from the resolver's plate when there is one; plate
+ * identity fields (catalog/uri/poster/gradient/colour) never
+ * ride — there is no replacement background to identify.
+ * `effect` is the render block to stamp: a cut effect payload,
+ * the take's render/renderLayers (inherit), or {} (explicit
+ * none). backgroundRequestForTake builds the same plate from
+ * the take stack; this builder-side copy guarantees the
+ * contract even for an unwired resolver.
+ */
+export function outlinePlateBackground(
+  base: CompositeClipBackground | undefined,
+  effect: Pick<CompositeClipBackground, 'render' | 'renderLayers'>,
+): CompositeClipBackground {
+  return {
+    kind: 'blurred',
+    blurAmount: 0,
+    dimAmount: 0,
+    edge: base?.edge ?? 0,
+    lightMatch: base?.lightMatch ?? 0.5,
+    maskFps: base?.maskFps ?? PERSON_MASK_RECIPE.fps,
+    maskQuality: base?.maskQuality ?? PERSON_MASK_RECIPE.quality,
+    ...(base?.maskShortEdge !== undefined
+      ? { maskShortEdge: base.maskShortEdge }
+      : {}),
+    ...(base?.edgeDetail ? { edgeDetail: { ...base.edgeDetail } } : {}),
+    ...(base?.composite ? { composite: { ...base.composite } } : {}),
+    ...effect,
   };
 }
 
@@ -1178,10 +1300,22 @@ export function edlToCompositeRequest(
      * `defaultMaskEnabledBackground()` when the callback yields
      * none — so an unwired caller can never silently render the
      * opposite of what the cut says.
+     *
+     * The segment's per-cut mask effect / outline flag ride as
+     * the third argument (CutMaskOverride, sanitised): a
+     * maskEffect config or outlineOnly forces the exact
+     * original-room plate (kind 'blurred', blur 0, dim 0) with
+     * render = the cut effect (or the take's effect when
+     * inheriting), and maskEffect null suppresses the take's
+     * effect on this cut. The builder enforces all of it itself
+     * (outlinePlateBackground) whether or not the resolver
+     * honours the third argument — backgroundRequestForTake
+     * does, so the wired path and the fallback agree.
      */
     takeBackground?: (
       takeId: string,
       maskEnabled?: MaskEnabledOverride,
+      cutMask?: CutMaskOverride,
     ) => CompositeClipBackground | undefined;
     /**
      * Project framing (Editor → Frame): aspect + project-level
@@ -1277,11 +1411,60 @@ export function edlToCompositeRequest(
     // requires both sides' masks — that is the boundary's need,
     // not the plate's).
     const maskEnabled = sanitizeMaskEnabled(segment.maskEnabled);
-    const clipBackground =
+    // Per-cut mask effect / outline flag (2026-12-26): sanitised
+    // here like maskEnabled. maskEnabled false suppresses ALL of
+    // it (original room, no plate, no effect). A maskEffect
+    // config or outlineOnly forces the exact original-room
+    // plate with render = cut effect, else the take's effect
+    // (inherit) — enforced below even if the resolver ignored
+    // the forwarded CutMaskOverride or yielded no plate at all
+    // (a cut effect on a plate-less take still renders).
+    // maskEffect null is explicit none: the take's plate stays,
+    // its effect is stripped for this cut.
+    const maskEffect = sanitizeMaskEffect(segment.maskEffect);
+    const outlineOnly = sanitizeOutlineOnly(segment.outlineOnly);
+    const resolvedBackground =
       maskEnabled === false
         ? undefined
-        : (options.takeBackground?.(segment.takeId, maskEnabled) ??
+        : (options.takeBackground?.(segment.takeId, maskEnabled, {
+            ...(maskEffect !== undefined ? { maskEffect } : {}),
+            ...(outlineOnly ? { outlineOnly } : {}),
+          }) ??
           (maskEnabled === true ? defaultMaskEnabledBackground() : undefined));
+    const clipBackground = ((): CompositeClipBackground | undefined => {
+      if (maskEnabled === false) return undefined;
+      if (maskEffect || outlineOnly) {
+        // Cut config wins over the take stack (single render,
+        // no renderLayers); inherit keeps the resolver's
+        // render/renderLayers (the take effect); explicit null
+        // with outlineOnly is the clean original room.
+        const effect: Pick<CompositeClipBackground, 'render' | 'renderLayers'> =
+          maskEffect
+            ? {
+                // Cast: the bridge mode union widens with the
+                // native outline modes (wave 2); the payload
+                // mode string is already the native id.
+                render: personRenderPayload(maskEffect) as CompositeClipBackground['render'],
+              }
+            : maskEffect === null
+              ? {}
+              : {
+                  ...(resolvedBackground?.render
+                    ? { render: resolvedBackground.render }
+                    : {}),
+                  ...(resolvedBackground?.renderLayers
+                    ? { renderLayers: resolvedBackground.renderLayers }
+                    : {}),
+                };
+        return outlinePlateBackground(resolvedBackground, effect);
+      }
+      if (maskEffect === null && resolvedBackground) {
+        const { render: _render, renderLayers: _layers, ...plate } =
+          resolvedBackground;
+        return plate;
+      }
+      return resolvedBackground;
+    })();
     const jumpCut =
       boundary?.locationJumpCutOnBeat && !window
         ? {

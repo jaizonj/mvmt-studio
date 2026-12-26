@@ -36,6 +36,7 @@ import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AspectPanel, FramingGuides } from '../../components/AspectPanel';
+import { AutoEffectsPanel } from '../../components/AutoEffectsPanel';
 import { MaskPanel } from '../../components/MaskPanel';
 import { computeEditorLayout } from '../../lib/editorLayout';
 import { KeyframePanel } from '../../components/KeyframePanel';
@@ -60,6 +61,8 @@ import {
   usePressFeedback,
 } from '../../components/ui/motion';
 import { effectiveRegion, estimateTakeEnergies } from '../../lib/analysis';
+import { applyAutoEffectPreset } from '../../lib/autoEffects';
+import type { PersonRenderConfig } from '../../lib/posterStencil';
 import {
   backgroundRequestForTake,
   prepareBundledBackgroundAssets,
@@ -134,7 +137,7 @@ import { getCachedThumbnail, loadThumbnails } from '../../lib/thumbnails';
 import { buildEdlFromShuffle, buildEdlFromSingleTake, validateAgainstAssets } from '../../lib/shuffleEdl';
 import { useStudio } from '../../store/StudioContext';
 import { TickStore, useTickValue } from '../../lib/tickStore';
-import type { ShuffleFrequency, Take } from '../../types';
+import type { ProjectLook, ShuffleFrequency, Take } from '../../types';
 import { colors, formatTime, radius, spacing, type as typeScale } from '../../theme';
 
 /**
@@ -205,6 +208,7 @@ const EDITOR_TABS = [
   { id: 'lyrics', label: 'Lyrics' },
   { id: 'frame', label: 'Frame' },
   { id: 'mask', label: 'Mask' },
+  { id: 'auto', label: 'Auto' },
 ] as const;
 const SHUFFLE_FREQUENCY_OPTIONS: { value: ShuffleFrequency; label: string }[] = [
   { value: 'chill', label: 'Chill' },
@@ -264,6 +268,38 @@ function withMaskEnabled(segment: EdlSegment, maskEnabled: boolean | undefined):
   return next;
 }
 
+/**
+ * Per-cut outline effect (Mask tab, 2026-12-26): writes the
+ * segment's maskEffect / outlineOnly pair (contract in
+ * docs/audits/auto-effects-mask-outline-2026-12-26.md):
+ *   config    = this effect over the ORIGINAL room
+ *               (outlineOnly true, background untouched);
+ *   null      = explicit none on this cut (no effect; a take
+ *               background, if any, renders as before);
+ *   undefined = clear the override, inherit the take.
+ * A maskEnabled:false cut suppresses everything, so applying an
+ * effect lifts that suppression back to inherit — otherwise the
+ * tap would silently show nothing.
+ */
+function withOutline(
+  segment: EdlSegment,
+  config: PersonRenderConfig | null | undefined,
+): EdlSegment {
+  const next = { ...segment };
+  if (config === undefined) {
+    delete next.maskEffect;
+    delete next.outlineOnly;
+  } else if (config === null) {
+    next.maskEffect = null;
+    delete next.outlineOnly;
+  } else {
+    next.maskEffect = config;
+    next.outlineOnly = true;
+    if (next.maskEnabled === false) delete next.maskEnabled;
+  }
+  return next;
+}
+
 /** The layoutSegments input shape for one existing segment. Speed
  *  rides along (undefined = 1x) so re-layouts never drop it, and so
  *  do the pinned-source flag (loops keep their source) and the
@@ -280,6 +316,8 @@ function partialOf(s: EdlSegment): {
   transitionIn?: EdlSegmentTransition;
   personTransform?: EdlSegment['personTransform'];
   maskEnabled?: boolean;
+  maskEffect?: EdlSegment['maskEffect'];
+  outlineOnly?: boolean;
 } {
   return {
     id: s.id,
@@ -291,6 +329,11 @@ function partialOf(s: EdlSegment): {
     ...(s.transitionIn ? { transitionIn: s.transitionIn } : {}),
     ...(s.personTransform ? { personTransform: s.personTransform } : {}),
     ...(s.maskEnabled !== undefined ? { maskEnabled: s.maskEnabled } : {}),
+    // Per-cut outline override rides every re-layout/commit —
+    // dropping it here would erase Mask-tab and Auto-preset
+    // outline effects the moment any edit committed.
+    ...(s.maskEffect !== undefined ? { maskEffect: s.maskEffect } : {}),
+    ...(s.outlineOnly !== undefined ? { outlineOnly: s.outlineOnly } : {}),
   };
 }
 
@@ -368,7 +411,11 @@ function EditorTab({
       accessibilityLabel={`${label} tab`}
       onLayout={(e) => onLayout(e.nativeEvent.layout.x, e.nativeEvent.layout.width)}
       style={[styles.tab, press.style]}>
-      <Animated.Text style={[styles.tabText, active && styles.tabTextActive, labelStyle]}>
+      <Animated.Text
+        numberOfLines={1}
+        adjustsFontSizeToFit
+        minimumFontScale={0.75}
+        style={[styles.tabText, active && styles.tabTextActive, labelStyle]}>
         {label}
       </Animated.Text>
     </AnimatedPressable>
@@ -615,8 +662,20 @@ function EditorWorkspace() {
   const [justShuffled, setJustShuffled] = useState(false);
   const [shuffleNote, setShuffleNote] = useState<string | null>(null);
   const [sweepKey, setSweepKey] = useState(0);
-  const [undoStack, setUndoStack] = useState<(Edl | null)[]>([]);
-  const [redoStack, setRedoStack] = useState<(Edl | null)[]>([]);
+  // History entries carry the EDL plus, ONLY for an Auto preset
+  // commit, the pre-preset side state (pace / look / highlighted
+  // preset) the preset also changed outside the EDL — so Undo
+  // really takes the WHOLE preset back, as the Auto panel says.
+  // Ordinary edits leave `side` absent and undo/redo never touch
+  // pace or look for them.
+  type HistorySide = {
+    shuffleFrequency: ShuffleFrequency;
+    look: ProjectLook;
+    appliedAutoPresetId: string | null;
+  };
+  type HistoryEntry = { edl: Edl | null; side?: HistorySide };
+  const [undoStack, setUndoStack] = useState<HistoryEntry[]>([]);
+  const [redoStack, setRedoStack] = useState<HistoryEntry[]>([]);
   const [, setChipThumbTick] = useState(0);
   const [scrubbing, setScrubbing] = useState(false);
   // Edit consolidation (2026-11-13): the controls below the timeline
@@ -626,10 +685,12 @@ function EditorWorkspace() {
   // a tab id, or 'cut' for the selected-cut inspector. Never null,
   // never below the fold — selecting a tab swaps panel content.
   const [openSection, setOpenSection] = useState<
-    'modes' | 'shuffle' | 'look' | 'lyrics' | 'frame' | 'mask' | 'cut'
+    'modes' | 'shuffle' | 'look' | 'lyrics' | 'frame' | 'mask' | 'auto' | 'cut'
   >('shuffle');
+  /** Last Auto preset applied this session (card highlight). */
+  const [appliedAutoPresetId, setAppliedAutoPresetId] = useState<string | null>(null);
   const toggleSection = useCallback(
-    (section: 'modes' | 'shuffle' | 'look' | 'lyrics' | 'frame' | 'mask') => {
+    (section: 'modes' | 'shuffle' | 'look' | 'lyrics' | 'frame' | 'mask' | 'auto') => {
       hapticSelection();
       setOpenSection(section);
     },
@@ -682,7 +743,7 @@ function EditorWorkspace() {
   // Sliding tab underline: one bar, springs between tabs, fades out
   // when every tab is closed. Snaps into place on the first open so
   // it never slides in from the row's left edge. The bar tracks
-  // each tab's MEASURED layout in row coordinates (all six tabs
+  // each tab's MEASURED layout in row coordinates (all seven tabs
   // are flex segments, always fully on-screen).
   const takeStripRef = useRef<ScrollViewInstance>(null);
   const takeStripScrolledRef = useRef(false);
@@ -894,9 +955,17 @@ function EditorWorkspace() {
   const commitEdl = useCallback(
     (
       next: Edl,
-      options?: { skipReanchor?: boolean; editTargetIds?: ReadonlySet<string> },
+      options?: {
+        skipReanchor?: boolean;
+        editTargetIds?: ReadonlySet<string>;
+        /** Pre-change side state to restore on undo (Auto preset). */
+        sideBefore?: HistorySide;
+      },
     ) => {
-    setUndoStack((stack) => [...stack.slice(-(HISTORY_CAP - 1)), edl]);
+    setUndoStack((stack) => [
+      ...stack.slice(-(HISTORY_CAP - 1)),
+      { edl, ...(options?.sideBefore ? { side: options.sideBefore } : {}) },
+    ]);
     setRedoStack([]);
     setDraftEdl(null);
     const relaid = layoutSegments(next.segments.map(partialOf), next);
@@ -931,13 +1000,28 @@ function EditorWorkspace() {
     setPositionSeconds(0);
   };
 
+  const currentSide = (): HistorySide => ({
+    shuffleFrequency: studio.shuffleFrequency,
+    look: studio.look,
+    appliedAutoPresetId,
+  });
+  const restoreSide = (side: HistorySide) => {
+    studio.setShuffleFrequency(side.shuffleFrequency);
+    studio.setProjectLook(side.look);
+    setAppliedAutoPresetId(side.appliedAutoPresetId);
+  };
+
   const handleUndo = () => {
     if (undoStack.length === 0) return;
     hapticSelection();
     const previous = undoStack[undoStack.length - 1];
     setUndoStack((stack) => stack.slice(0, -1));
-    setRedoStack((stack) => [...stack.slice(-(HISTORY_CAP - 1)), edl]);
-    applyHistoryEdl(previous);
+    setRedoStack((stack) => [
+      ...stack.slice(-(HISTORY_CAP - 1)),
+      { edl, ...(previous.side ? { side: currentSide() } : {}) },
+    ]);
+    if (previous.side) restoreSide(previous.side);
+    applyHistoryEdl(previous.edl);
   };
 
   const handleRedo = () => {
@@ -945,8 +1029,12 @@ function EditorWorkspace() {
     hapticSelection();
     const next = redoStack[redoStack.length - 1];
     setRedoStack((stack) => stack.slice(0, -1));
-    setUndoStack((stack) => [...stack.slice(-(HISTORY_CAP - 1)), edl]);
-    applyHistoryEdl(next);
+    setUndoStack((stack) => [
+      ...stack.slice(-(HISTORY_CAP - 1)),
+      { edl, ...(next.side ? { side: currentSide() } : {}) },
+    ]);
+    if (next.side) restoreSide(next.side);
+    applyHistoryEdl(next.edl);
   };
 
   const canUndo = undoStack.length > 0;
@@ -977,6 +1065,7 @@ function EditorWorkspace() {
       return;
     }
     hapticShuffle();
+    setAppliedAutoPresetId(null);
     commitEdl(built);
     // Dealing from Takes lands on the cut; reshuffling from the
     // Edit Shuffle tab stays in Edit so the timeline/panel the
@@ -1173,6 +1262,12 @@ function EditorWorkspace() {
           ...(selected.personTransform
             ? { personTransform: selected.personTransform }
             : {}),
+          ...(selected.maskEffect !== undefined
+            ? { maskEffect: selected.maskEffect }
+            : {}),
+          ...(selected.outlineOnly !== undefined
+            ? { outlineOnly: selected.outlineOnly }
+            : {}),
         };
         sourceCursor += part.durationFrames;
         return withMaskEnabled(seg, part.maskEnabled);
@@ -1209,6 +1304,70 @@ function EditorWorkspace() {
     );
     announce('Cut split: original, then masked.');
   }, [selected, splitSelectedCut]);
+
+  // ---- Per-cut outline effects (Mask tab primary) -----------------
+  // Plain EDL edits through commitEdl (one undo step, timing and
+  // sync untouched). The preview request key is the request JSON,
+  // which the shared builder derives from maskEffect/outlineOnly,
+  // so the rebuild fires on its own; the nonce bump covers the
+  // no-op-looking cases (same effect re-applied to all cuts).
+  const sharedOutlineEffect =
+    edl && edl.segments.length > 0 &&
+    edl.segments.every(
+      (seg) =>
+        (seg.maskEffect?.mode ?? null) ===
+          (edl.segments[0].maskEffect?.mode ?? null) &&
+        (seg.maskEffect === null) === (edl.segments[0].maskEffect === null),
+    )
+      ? edl.segments[0].maskEffect
+      : undefined;
+  const handleApplyOutlineEffect = useCallback(
+    (config: PersonRenderConfig | null, scope: 'cut' | 'all') => {
+      if (!edl || (scope === 'cut' && !selected)) return;
+      commitEdl(
+        {
+          ...edl,
+          segments: edl.segments.map((seg) =>
+            scope === 'all' || seg.id === selected?.id
+              ? withOutline(seg, config)
+              : seg,
+          ),
+        },
+        { skipReanchor: true },
+      );
+      setPreviewNonce((n) => n + 1);
+      announce(
+        config
+          ? scope === 'all'
+            ? 'Outline effect on every cut.'
+            : 'Outline effect on this cut.'
+          : scope === 'all'
+            ? 'Outline effects off on every cut.'
+            : 'Outline effect off on this cut.',
+      );
+    },
+    [edl, selected, commitEdl],
+  );
+  const handleClearOutlineEffect = useCallback(
+    (scope: 'cut' | 'all') => {
+      if (!edl || (scope === 'cut' && !selected)) return;
+      hapticSelection();
+      commitEdl(
+        {
+          ...edl,
+          segments: edl.segments.map((seg) =>
+            scope === 'all' || seg.id === selected?.id
+              ? withOutline(seg, undefined)
+              : seg,
+          ),
+        },
+        { skipReanchor: true },
+      );
+      setPreviewNonce((n) => n + 1);
+      announce('Outline override cleared — cuts inherit their take.');
+    },
+    [edl, selected, commitEdl],
+  );
 
   // ---- Transitions (inspector) ------------------------------------
   /** The boundary the inspector edits: the segment the selected
@@ -1438,6 +1597,107 @@ function EditorWorkspace() {
       setSweepKey((k) => k + 1);
     },
     [edl, hasCut, takes, regionFrames, getModeTarget, commitEdl, setPositionSeconds],
+  );
+
+  // ---- Auto presets (Auto tab) -------------------------------------
+  // One tap: the core preset builder restyles the segments
+  // (transition combo on every cut, per-cut outline pattern where
+  // the preset carries one, locked/override cuts respected), a
+  // rhythm mode — when the preset names one — is composed onto
+  // those same segments BEFORE committing, so the whole preset is
+  // ONE history step. Pace and look land through their existing
+  // store setters, which is what makes the Shuffle/Look tabs show
+  // the preset's values. Timing/sync never move: skipReanchor,
+  // same as transition and outline edits. The preview rebuilds
+  // from the new request JSON; the nonce bump also covers a
+  // preset whose only change is pace.
+  const handleApplyAutoPreset = useCallback(
+    (presetId: string) => {
+      if (!edl || !hasCut) return;
+      let result: {
+        segments: EdlSegment[];
+        shuffleFrequency?: ShuffleFrequency;
+        lookId?: string;
+        rhythmModeId?: RhythmModeId;
+      };
+      try {
+        result = applyAutoEffectPreset(edl.segments, presetId, {
+          preserveOverrides: false,
+        }) as typeof result;
+      } catch {
+        hapticWarning();
+        setShuffleNote("That preset didn't apply — try another.");
+        return;
+      }
+      if (!result?.segments?.length) {
+        hapticWarning();
+        setShuffleNote("That preset didn't apply — try another.");
+        return;
+      }
+      let segments = result.segments;
+      let rhythmNote: string | null = null;
+      // Re-tapping the SAME preset restyles transitions/outline
+      // but must not re-run its rhythm re-cut: Fast Cuts would
+      // subdivide again and Repeat/Stutter would loop the loop,
+      // compounding every tap. A different preset still rhythms.
+      if (result.rhythmModeId && appliedAutoPresetId !== presetId) {
+        const base: Edl = { ...edl, segments };
+        const takeIds = takes.map((t) => t.id);
+        let next: Edl | null = null;
+        if (result.rhythmModeId === 'fast-cuts') {
+          next = applyFastCuts(base, takeIds);
+        } else if (result.rhythmModeId === 'fast-slow-fast') {
+          next = applyFastSlowFast(base, takeIds, regionFrames);
+        } else {
+          const target =
+            segments.find((seg) => seg.id === selected?.id) ?? segments[0];
+          next = applyRepeat(
+            base,
+            target.id,
+            regionFrames,
+            result.rhythmModeId === 'repeat' ? REPEAT_MODE : STUTTER_MODE,
+          );
+        }
+        if (next && next.segments.length > 0) {
+          // Rhythm re-cuts strip transitions: re-apply the preset
+          // onto the NEW cuts so every boundary gets its combo
+          // transition and outline pattern (one history step).
+          segments = applyAutoEffectPreset(next.segments, presetId, {
+            preserveOverrides: false,
+          }).segments;
+        }
+        else rhythmNote = 'Preset applied — its rhythm pattern needs more takes.';
+      }
+      hapticImpact('medium');
+      const dropped = commitEdl(
+        { ...edl, segments },
+        {
+          skipReanchor: true,
+          sideBefore: {
+            shuffleFrequency: studio.shuffleFrequency,
+            look: studio.look,
+            appliedAutoPresetId,
+          },
+        },
+      );
+      if (
+        result.shuffleFrequency &&
+        SHUFFLE_FREQUENCY_OPTIONS.some((o) => o.value === result.shuffleFrequency)
+      ) {
+        studio.setShuffleFrequency(result.shuffleFrequency);
+      }
+      if (result.lookId && lookPresetById(result.lookId).id === result.lookId) {
+        studio.setProjectLook({
+          presetId: result.lookId,
+          intensity: studio.look.intensity ?? 1,
+        });
+      }
+      setAppliedAutoPresetId(presetId);
+      setPreviewNonce((n) => n + 1);
+      if (dropped === 0) setShuffleNote(rhythmNote);
+      announce('Preset applied. Undo takes it back.');
+    },
+    [edl, hasCut, takes, regionFrames, selected, commitEdl, studio, appliedAutoPresetId],
   );
 
 
@@ -1709,10 +1969,12 @@ function EditorWorkspace() {
       // a forced cut wakes the dormant stack over the default
       // poster and a suppressed cut renders the original room —
       // Export forwards it identically through the same builder.
-      takeBackground: (takeId, maskEnabled) =>
+      takeBackground: (takeId, maskEnabled, cutMask) =>
         backgroundRequestForTake(takes.find((t) => t.id === takeId), studio.framing, {
           takes,
           maskEnabled,
+          maskEffect: cutMask?.maskEffect,
+          outlineOnly: cutMask?.outlineOnly,
         }),
       // Keyframe tracks: same option Export passes, one builder.
       keyframes: studio.keyframes,
@@ -3030,6 +3292,12 @@ function EditorWorkspace() {
               <View style={styles.tabContent}>
                 <MaskPanel
                   selectedTakeId={selected?.takeId ?? null}
+                  outlineEffect={selected ? selected.maskEffect : sharedOutlineEffect}
+                  outlineOnly={selected?.outlineOnly ?? false}
+                  hasSelectedCut={!!selected}
+                  cutLabel={selected ? `Cut ${selectedIndex + 1}` : undefined}
+                  onApplyOutlineEffect={handleApplyOutlineEffect}
+                  onClearOutlineEffect={handleClearOutlineEffect}
                   cutControls={cutMaskControls}
                   cutMaskValue={
                     selected ? (selectedMasked ? 'Masked' : 'Original') : undefined
@@ -3094,10 +3362,24 @@ function EditorWorkspace() {
                 ) : null}
               </View>
             ) : null}
+            {openSection === 'auto' ? (
+              <View style={styles.tabContent}>
+                <AutoEffectsPanel
+                  hasCut={hasCut}
+                  appliedPresetId={appliedAutoPresetId}
+                  canUndo={canUndo}
+                  onApplyPreset={handleApplyAutoPreset}
+                  onUndo={handleUndo}
+                />
+                {shuffleNote ? (
+                  <Text style={styles.caption}>{shuffleNote}</Text>
+                ) : null}
+              </View>
+            ) : null}
               </ScrollView>
             )}
 
-            {/* All six tabs always fully visible: flex segments, no
+            {/* All seven tabs always fully visible: flex segments, no
                 horizontal scroll (the last tab used to sit half off-screen
                 behind a fade at 17pt labels). */}
             <View style={[styles.tabRowWrap, styles.tabRow]}>
@@ -3378,7 +3660,7 @@ const styles = StyleSheet.create({
   tabPanelContent: { paddingBottom: spacing.lg },
   tabRow: { flexDirection: 'row', paddingHorizontal: spacing.xs },
   tab: { flex: 1, alignItems: 'center', paddingHorizontal: 2, paddingTop: spacing.md, paddingBottom: 12 },
-  tabText: { fontSize: 15, fontWeight: '400', color: GRAY },
+  tabText: { fontSize: 14, fontWeight: '400', color: GRAY },
   tabTextActive: { color: WHITE, fontWeight: '600' },
   // Single sliding underline (Motion-2): absolute in the tab row,
   // width/translateX driven by the row's measured tab width.

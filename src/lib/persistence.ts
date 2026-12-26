@@ -2,7 +2,12 @@ import { Directory, File, Paths } from 'expo-file-system';
 
 import { sanitizeTakeBackground, sanitizeTakeEffectsFields } from './backgrounds';
 import { ASPECT_OPTIONS, sanitizeFraming, sanitizePersonTransform } from './framing';
-import { sanitizeTransitionIn, type Edl } from './edl';
+import {
+  sanitizeMaskEffect,
+  sanitizeOutlineOnly,
+  sanitizeTransitionIn,
+  type Edl,
+} from './edl';
 import { sanitizeKeyframeTracks } from './keyframes';
 import { defaultLyricStyle } from './lyrics';
 import type {
@@ -397,6 +402,16 @@ function sanitizeEdl(raw: unknown): Edl | null {
     // valid override round-trips untouched, and a segment
     // without one hydrates byte-identically.
     keepBool(segment, 'maskEnabled');
+    // Per-cut mask effect: absent/junk drops to absent
+    // (inherit the take), explicit null round-trips (explicit
+    // none this cut), a config resolves fully clamped via
+    // sanitizeMaskEffect — junk can never be re-saved or force
+    // an effect. outlineOnly only ever stores literal true.
+    const maskEffect = sanitizeMaskEffect(seg.maskEffect);
+    if (maskEffect !== undefined) segment.maskEffect = maskEffect;
+    else delete segment.maskEffect;
+    if (sanitizeOutlineOnly(seg.outlineOnly)) segment.outlineOnly = true;
+    else delete segment.outlineOnly;
     segments.push(segment);
   }
   const edl: Obj = { ...raw, segments };

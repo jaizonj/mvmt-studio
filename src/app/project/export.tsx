@@ -577,10 +577,12 @@ export default function ExportScreen() {
         // Per-cut mask override forwarded identically to the
         // editor preview (forced cut = default poster + dormant
         // stack, suppressed cut = original room).
-        takeBackground: (takeId, maskEnabled) =>
+        takeBackground: (takeId, maskEnabled, cutMask) =>
           backgroundRequestForTake(takes.find((t) => t.id === takeId), studio.framing, {
             takes,
             maskEnabled,
+            maskEffect: cutMask?.maskEffect,
+            outlineOnly: cutMask?.outlineOnly,
           }),
         // Keyframe tracks: identical to the editor preview build.
         keyframes: studio.keyframes,

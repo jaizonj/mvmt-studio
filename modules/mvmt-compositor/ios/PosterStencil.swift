@@ -48,6 +48,45 @@ import Foundation
 //                  nearest clone at `echoOpacity`, fading
 //                  ×`echoDecay` per step (legacy payloads without
 //                  echoOpacity: 0.9 × echoDecay^copy).
+//   outline decor (2026-12-26, audit auto-effects-mask-outline):
+//   person as filmed + contour decoration, designed for the
+//   outlineOnly exact-original plate (blurred kind, blur 0):
+//   'hearts' heart shapes around the contour, 'chalk-outline'
+//   grainy chalk ring, 'freeze-ghost' offset desaturated photo
+//   ghost + its contour behind the subject (no matte history in
+//   this stage — offset ghost), 'scribble' hatched hand-drawn
+//   ring, 'doodle' stars/circles/marks around the contour,
+//   'rgb-outline' R/G/B offset contour rings, 'dotted-contour'
+//   dotted ring, 'flame-outline' flickering flame halo,
+//   'electric-outline' flickering electric ring + arcs,
+//   'sparkle-trail' rising twinkling sparkles near the contour,
+//   'outline-pulse' ring width/glow pulsing on the beat (or a
+//   1.5 Hz time pulse without bpm), 'silhouette-flash' periodic
+//   solid-silhouette flash (on the beat when bpm is sent).
+//   inset modes (2026-12-26, reference effects): the base is
+//   the person as filmed over the plate, and the effect is
+//   smaller copies of that whole frame/person composite in
+//   white-bordered boxes — 'recursive-inset' 2-3 nested copies
+//   centred (echoCount = levels, clamped 2..3) with a slow
+//   deterministic zoom pulse, 'inset-clone' offset box(es)
+//   (echoCount clones, 1..3) tracking the matte centroid
+//   (quantised; fixed slow drift when no usable matte).
+//   JS alias fields: splatterAmount = box scale fraction,
+//   splatterScale = zoom speed (sent 18 x speed),
+//   echoOffset/echoAngle = centre offset, echoOpacity =
+//   inset opacity; border = `color` (near-black, the generic
+//   payload primary, is replaced by white) at outlineWidth
+//   px with the neon glow fields as border glow. `opacity`
+//   is the subject opacity in the base composite. Because the boxes
+//   contain plate pixels, the staged foreground is the opaque
+//   finished frame (continuity blends cover the shared plate
+//   rather than dropping the insets).
+//   Animation time arrives as a resolved param from the EDL
+//   clock (staged timeSeconds/bpm) — deterministic, preview =
+//   export, never wall clock. Near-black `color` is replaced by
+//   the mode's designed luminous colour for hearts/chalk/flame/
+//   electric/sparkle/pulse (black decor is invisible; scribble
+//   and silhouette-flash are designed black and respected).
 //   absent / 'normal' — not this file; the caller renders the
 //                  person as filmed, exactly as before.
 //
@@ -239,7 +278,11 @@ import Foundation
 struct PersonRenderRecord: Record {
   /// 'silhouette' | 'stencil' | 'duotone' | 'posterize' |
   /// 'halftone' | 'neon' | 'rgb-split' | 'splatter' |
-  /// 'sticker' | 'echo' ('normal' = absent).
+  /// 'sticker' | 'echo' | 'hearts' | 'chalk-outline' |
+  /// 'freeze-ghost' | 'scribble' | 'doodle' | 'rgb-outline' |
+  /// 'dotted-contour' | 'flame-outline' | 'electric-outline' |
+  /// 'sparkle-trail' | 'outline-pulse' | 'silhouette-flash' |
+  /// 'recursive-inset' | 'inset-clone' ('normal' = absent).
   @Field
   var mode: String = "normal"
 
@@ -388,7 +431,11 @@ struct PersonRenderRecord: Record {
     switch mode {
     case "silhouette", "stencil", "duotone", "posterize",
       "halftone", "neon", "rgb-split", "splatter", "sticker",
-      "echo":
+      "echo", "hearts", "chalk-outline", "freeze-ghost",
+      "scribble", "doodle", "rgb-outline", "dotted-contour",
+      "flame-outline", "electric-outline", "sparkle-trail",
+      "outline-pulse", "silhouette-flash", "recursive-inset",
+      "inset-clone":
       return true
     default:
       return false
@@ -415,6 +462,20 @@ struct PersonRenderResolved {
     case splatter = 7
     case sticker = 8
     case echo = 9
+    case hearts = 10
+    case chalkOutline = 11
+    case freezeGhost = 12
+    case scribble = 13
+    case doodle = 14
+    case rgbOutline = 15
+    case dottedContour = 16
+    case flameOutline = 17
+    case electricOutline = 18
+    case sparkleTrail = 19
+    case outlinePulse = 20
+    case silhouetteFlash = 21
+    case recursiveInset = 22
+    case insetClone = 23
   }
 
   var mode: Mode
@@ -477,6 +538,20 @@ struct PersonRenderResolved {
     case "splatter": mode = .splatter
     case "sticker": mode = .sticker
     case "echo": mode = .echo
+    case "hearts": mode = .hearts
+    case "chalk-outline": mode = .chalkOutline
+    case "freeze-ghost": mode = .freezeGhost
+    case "scribble": mode = .scribble
+    case "doodle": mode = .doodle
+    case "rgb-outline": mode = .rgbOutline
+    case "dotted-contour": mode = .dottedContour
+    case "flame-outline": mode = .flameOutline
+    case "electric-outline": mode = .electricOutline
+    case "sparkle-trail": mode = .sparkleTrail
+    case "outline-pulse": mode = .outlinePulse
+    case "silhouette-flash": mode = .silhouetteFlash
+    case "recursive-inset": mode = .recursiveInset
+    case "inset-clone": mode = .insetClone
     default: mode = .duotone
     }
     // Per-mode fallbacks match the header's recommended JS
@@ -484,14 +559,34 @@ struct PersonRenderResolved {
     // designed palette, not to black.
     let primaryFallback: String
     switch mode {
-    case .neon, .splatter: primaryFallback = "#FF2E88"
-    case .sticker: primaryFallback = "#FFFFFF"
+    case .neon, .splatter, .hearts, .doodle, .outlinePulse:
+      primaryFallback = "#FF2E88"
+    case .sticker, .chalkOutline, .scribble, .dottedContour,
+      .recursiveInset, .insetClone:
+      primaryFallback = "#FFFFFF"
+    case .flameOutline: primaryFallback = "#FF6A00"
+    case .electricOutline, .freezeGhost: primaryFallback = "#33CCFF"
+    case .sparkleTrail: primaryFallback = "#FFD166"
     default: primaryFallback = "#101014"
     }
     primary =
       Self.vector(hex: record.color)
       ?? Self.vector(hex: primaryFallback)
       ?? CIVector(x: 0, y: 0, z: 0)
+    // Luminous decor in near-black is invisible on the original
+    // room plate (and JS payloads may carry the generic #101014
+    // primary for these modes): substitute the designed colour.
+    switch mode {
+    case .hearts, .chalkOutline, .flameOutline, .electricOutline,
+      .sparkleTrail, .outlinePulse:
+      let luma = 0.2126 * primary.x + 0.7152 * primary.y
+        + 0.0722 * primary.z
+      if luma < 0.08, let designed = Self.vector(hex: primaryFallback) {
+        primary = designed
+      }
+    default:
+      break
+    }
     shadow =
       Self.vector(hex: record.shadowColor)
       ?? Self.vector(hex: mode == .duotone ? "#2D1B4E" : "#0A0A0C")
@@ -614,6 +709,11 @@ struct PersonRenderResolved {
 final class PosterStencilRenderer {
   private let refiner = MaskEdgeRefiner()
   private var filters: [String: CIFilter] = [:]
+  /// Downsample render for the inset-clone matte centroid
+  /// (same synchronous-small-render pattern as ProCompositor's
+  /// plate stats). Only touched on the compositor queue, under
+  /// the transition renderer's render lock.
+  private let centroidContext = CIContext(options: [.useSoftwareRenderer: false])
 
   /// One clip after the poster stage: `foreground` is the styled
   /// person premultiplied over transparency (what background-
@@ -647,6 +747,13 @@ final class PosterStencilRenderer {
     // purpose-slotted filters must not collide with another
     // layer's (slot discipline, header). 0 = single/legacy.
     slot: Int = 0,
+    // EDL-clock animation params for the outline decor modes
+    // (composition seconds; bpm/beat offset when the caller has
+    // them). Defaults keep legacy callers static-but-valid:
+    // pulse/flash fall back to their time periods at t = 0.
+    timeSeconds: Double = 0,
+    bpm: Double? = nil,
+    beatOffsetSeconds: Double = 0,
     extent: CGRect
   ) -> Staged? {
     guard let config = PersonRenderResolved(
@@ -692,10 +799,19 @@ final class PosterStencilRenderer {
     case .silhouette, .stencil, .duotone, .posterize:
       return stagedRamp(
         fg: fg, alpha: alpha, bg: bg, config: config, extent: extent)
-    case .halftone, .neon, .rgbSplit, .splatter, .sticker, .echo:
+    case .recursiveInset, .insetClone:
+      return stagedInset(
+        fg: fg, alpha: alpha, bg: bg, config: config, slot: slot,
+        timeSeconds: timeSeconds, extent: extent)
+    case .halftone, .neon, .rgbSplit, .splatter, .sticker, .echo,
+      .hearts, .chalkOutline, .freezeGhost, .scribble, .doodle,
+      .rgbOutline, .dottedContour, .flameOutline, .electricOutline,
+      .sparkleTrail, .outlinePulse, .silhouetteFlash:
       guard
         let premultiplied = premultipliedSubject(
-          fg: fg, alpha: alpha, config: config, slot: slot, extent: extent),
+          fg: fg, alpha: alpha, config: config, slot: slot,
+          timeSeconds: timeSeconds, bpm: bpm,
+          beatOffsetSeconds: beatOffsetSeconds, extent: extent),
         let composited = PosterStencilKernels.overPlate?.apply(
           extent: extent,
           roiCallback: { _, rect in rect },
@@ -779,6 +895,254 @@ final class PosterStencilRenderer {
       composited: composited.cropped(to: extent))
   }
 
+  /// Inset modes: base = person as filmed over the plate (the
+  /// ramp modes' blend kernel at the subject opacity), then
+  /// bordered smaller copies of that composite composited over
+  /// it as transformed/cropped graph nodes — no new kernel, no
+  /// filter except the purpose-slotted shadow blur. Copies
+  /// read the BASE composite (not the accumulating result), so
+  /// the matte graph is never re-evaluated per nesting level;
+  /// the nesting reads recursive because each smaller box sits
+  /// inside the previous one. Foreground = the opaque finished
+  /// frame (boxes contain plate pixels; see header). Animation
+  /// is a pure function of the EDL-clock `timeSeconds`.
+  private func stagedInset(
+    fg: CIImage, alpha: CIImage, bg: CIImage,
+    config: PersonRenderResolved, slot: Int,
+    timeSeconds: Double, extent: CGRect
+  ) -> Staged? {
+    guard
+      let base = PosterStencilKernels.blend?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: [fg, alpha, bg, NSNumber(value: config.opacity)]
+      )?.cropped(to: extent)
+    else { return nil }
+
+    let scale = config.scale
+    let borderPx = CGFloat(
+      config.outlinePx >= 2 * scale
+        ? min(config.outlinePx, 24 * scale) : 6 * scale)
+    // White border by design; a non-dark picker colour is
+    // respected, the generic near-black primary is not.
+    let primaryLuma = 0.2126 * config.primary.x
+      + 0.7152 * config.primary.y + 0.0722 * config.primary.z
+    let borderColor = primaryLuma < 0.08
+      ? CIColor.white
+      : CIColor(
+        red: config.primary.x, green: config.primary.y,
+        blue: config.primary.z)
+    let time = timeSeconds.isFinite ? max(0, timeSeconds) : 0
+    // JS alias fields (posterStencil.ts header): splatterAmount
+    // = box scale as a fraction of frame width, splatterScale
+    // = zoom-speed multiplier (sent as 18 x speed, the splatter
+    // cell convention), echoOffset/echoAngle = inset centre
+    // offset from frame centre, echoOpacity = inset opacity,
+    // color/outlineWidth/glow = the border. Out-of-alias-range
+    // values (generic payloads) fall back to the designed box.
+    let boxFraction = (0.15...0.9).contains(Double(config.splatterAmount))
+      ? Double(config.splatterAmount)
+      : (config.mode == .recursiveInset ? 0.62 : 0.42)
+    let zoomSpeed = min(
+      3, max(0.25, Double(config.splatterCellPx) / (18 * scale)))
+    let insetOpacity = config.echoOpacity >= 0
+      ? min(1, max(0, config.echoOpacity)) : 1
+    let homeCenter = CGPoint(
+      x: extent.midX + config.echoDX, y: extent.midY + config.echoDY)
+
+    var result = base
+    if config.mode == .recursiveInset {
+      // echoCount = nesting levels (2..3), outermost box at
+      // boxFraction, each deeper level x0.66; slow zoom pulse
+      // (4 s period at zoom speed 1), ±2.5% per level with a
+      // phase offset so the nest breathes instead of scaling
+      // as one block.
+      let levels = min(3, max(2, config.echoCount))
+      var levelScale = boxFraction
+      for level in 0..<levels {
+        let pulse = 1 + 0.025 * sin(
+          time * zoomSpeed * 2 * Double.pi / 4 + Double(level) * 0.7)
+        result = insetBox(
+          over: result, source: base,
+          scale: CGFloat(levelScale * pulse),
+          center: homeCenter, borderPx: borderPx,
+          borderColor: borderColor, opacity: insetOpacity,
+          config: config, purpose: "inset|\(slot)|\(level)",
+          extent: extent)
+        levelScale *= 0.66
+      }
+    } else {
+      // inset-clone: offset box(es) — echoCount clones (1..3),
+      // each stepped further along the centre offset and x0.88
+      // smaller. The home centre is frame centre + the echo
+      // offset; with a usable matte centroid the box tracks
+      // the person at 35% of their displacement from centre
+      // (tracking-ish, never fighting the designed offset),
+      // without one it drifts slowly around home instead.
+      let pulse = 1 + 0.015 * sin(time * zoomSpeed * 2 * Double.pi / 5)
+      let centroid = matteCentroid(alpha: alpha, extent: extent)
+      let clones = min(3, max(1, config.echoCount))
+      var cloneScale = boxFraction * pulse
+      for clone in 0..<clones {
+        var boxCenter = CGPoint(
+          x: extent.midX + config.echoDX * CGFloat(clone + 1),
+          y: extent.midY + config.echoDY * CGFloat(clone + 1))
+        if let centroid {
+          boxCenter.x += (centroid.x - extent.midX) * 0.35
+          boxCenter.y += (centroid.y - extent.midY) * 0.35
+        } else {
+          boxCenter.x += CGFloat(
+            0.05 * sin(time * 2 * Double.pi / 6 + Double(clone)))
+            * extent.width
+          boxCenter.y += CGFloat(
+            0.04 * cos(time * 2 * Double.pi / 7.3 + Double(clone)))
+            * extent.height
+        }
+        // Keep the whole bordered box inside the frame.
+        let margin = borderPx + CGFloat(10 * scale)
+        let halfW = extent.width * CGFloat(cloneScale) / 2 + margin
+        let halfH = extent.height * CGFloat(cloneScale) / 2 + margin
+        boxCenter.x = min(
+          max(boxCenter.x, extent.minX + halfW), extent.maxX - halfW)
+        boxCenter.y = min(
+          max(boxCenter.y, extent.minY + halfH), extent.maxY - halfH)
+        result = insetBox(
+          over: result, source: base, scale: CGFloat(cloneScale),
+          center: boxCenter, borderPx: borderPx,
+          borderColor: borderColor, opacity: insetOpacity,
+          config: config, purpose: "inset|\(slot)|\(clone)",
+          extent: extent)
+        cloneScale *= 0.88
+      }
+    }
+    let composited = result.cropped(to: extent)
+    return Staged(foreground: composited, composited: composited)
+  }
+
+  /// One bordered inset: border glow (the neon glow fields),
+  /// soft shadow, border rect, then the source composite
+  /// scaled about the frame centre into the box (uniform
+  /// scale, so the box keeps the frame aspect). Built over
+  /// transparency so the inset opacity (echoOpacity alias)
+  /// scales the whole box, then composited over the result.
+  private func insetBox(
+    over result: CIImage, source: CIImage, scale: CGFloat,
+    center: CGPoint, borderPx: CGFloat, borderColor: CIColor,
+    opacity: Float, config: PersonRenderResolved,
+    purpose: String, extent: CGRect
+  ) -> CIImage {
+    let innerRect = CGRect(
+      x: center.x - extent.width * scale / 2,
+      y: center.y - extent.height * scale / 2,
+      width: extent.width * scale, height: extent.height * scale)
+    let borderRect = innerRect.insetBy(dx: -borderPx, dy: -borderPx)
+    // Shadow rect over a full-frame clear base first: blur()
+    // clamps its input to its extent, so a bare rect would
+    // smear shadow colour to the frame edges.
+    let shadowRect = borderRect.offsetBy(dx: 0, dy: -borderPx * 0.9)
+    let shadowBase = CIImage(
+      color: CIColor(red: 0, green: 0, blue: 0, alpha: 0.35))
+      .cropped(to: shadowRect)
+      .composited(over: CIImage(color: .clear).cropped(to: extent))
+      .cropped(to: extent)
+    let shadow = blur(
+      purpose: "\(purpose)|shadow", shadowBase,
+      sigma: Double(max(2, borderPx * 0.8)), extent: extent) ?? shadowBase
+    var box = shadow
+    // Border glow: blurred border rect in the border colour,
+    // strength capped so a white border glows softly, never
+    // blows out the frame. Kernel/filter failure drops the
+    // glow only, never the box.
+    if config.glowStrength > 0.01, config.glowSigmaPx > 0.5 {
+      let glowBase = CIImage(color: borderColor)
+        .cropped(to: borderRect)
+        .composited(over: CIImage(color: .clear).cropped(to: extent))
+        .cropped(to: extent)
+      if let glowBlur = blur(
+          purpose: "\(purpose)|glow", glowBase,
+          sigma: config.glowSigmaPx, extent: extent),
+        let glow = PosterStencilKernels.scaleOpacity?.apply(
+          extent: extent,
+          roiCallback: { _, rect in rect },
+          arguments: [
+            glowBlur,
+            NSNumber(value: min(0.6, config.glowStrength * 0.6)),
+          ])
+      {
+        box = glow.cropped(to: extent).composited(over: box)
+      }
+    }
+    box = CIImage(color: borderColor).cropped(to: borderRect)
+      .composited(over: box)
+    let transform = CGAffineTransform(
+      translationX: -extent.midX, y: -extent.midY)
+      .concatenating(CGAffineTransform(scaleX: scale, y: scale))
+      .concatenating(CGAffineTransform(
+        translationX: center.x, y: center.y))
+    box = source.transformed(by: transform).cropped(to: innerRect)
+      .composited(over: box)
+    if opacity < 0.999,
+      let faded = PosterStencilKernels.scaleOpacity?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: [box.cropped(to: extent), NSNumber(value: opacity)])
+    {
+      box = faded
+    }
+    return box.composited(over: result).cropped(to: extent)
+  }
+
+  /// Matte centroid in canvas coordinates from a 24×24
+  /// downsample of the refined alpha (grayscale rgb = alpha),
+  /// quantised to 1/48 of the frame so preview/export tier
+  /// differences and per-frame matte noise cannot jitter the
+  /// box. Nil when coverage is negligible (no person) or the
+  /// render fails — the caller uses the fixed drift home. No
+  /// temporal state: same frame + config = same centroid.
+  private func matteCentroid(alpha: CIImage, extent: CGRect) -> CGPoint? {
+    guard extent.width.isFinite, extent.height.isFinite,
+      extent.width > 0, extent.height > 0,
+      extent.width <= 8192, extent.height <= 8192
+    else { return nil }
+    let side = 24
+    let scaled = alpha
+      .transformed(by: CGAffineTransform(
+        translationX: -extent.minX, y: -extent.minY))
+      .transformed(by: CGAffineTransform(
+        scaleX: CGFloat(side) / extent.width,
+        y: CGFloat(side) / extent.height))
+    var bytes = [UInt8](repeating: 0, count: side * side * 4)
+    let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)
+    _ = MvmtExceptionGuard.catching { [self] in
+      bytes.withUnsafeMutableBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        centroidContext.render(
+          scaled, toBitmap: base, rowBytes: side * 4,
+          bounds: CGRect(x: 0, y: 0, width: side, height: side),
+          format: .RGBA8, colorSpace: colorSpace)
+      }
+    }
+    var weightSum = 0.0
+    var weightedX = 0.0
+    var weightedY = 0.0
+    for row in 0..<side {
+      for col in 0..<side {
+        let weight = Double(bytes[(row * side + col) * 4]) / 255
+        weightSum += weight
+        weightedX += weight * (Double(col) + 0.5) / Double(side)
+        // Bitmap rows are top-down; CI y is up.
+        weightedY += weight * (Double(side - 1 - row) + 0.5) / Double(side)
+      }
+    }
+    guard weightSum / Double(side * side) >= 0.003 else { return nil }
+    func quantised(_ value: Double) -> CGFloat {
+      CGFloat((value * 48).rounded() / 48)
+    }
+    return CGPoint(
+      x: extent.minX + quantised(weightedX / weightSum) * extent.width,
+      y: extent.minY + quantised(weightedY / weightSum) * extent.height)
+  }
+
   /// Expansion modes: ONE premultiplied subject layer (rgb
   /// already × alpha, alpha in .a) over transparency. The caller
   /// composites it over the plate / scales opacity. Nil on any
@@ -786,7 +1150,9 @@ final class PosterStencilRenderer {
   /// normal masked composite, never a degraded half-effect.
   private func premultipliedSubject(
     fg: CIImage, alpha: CIImage,
-    config: PersonRenderResolved, slot: Int = 0, extent: CGRect
+    config: PersonRenderResolved, slot: Int = 0,
+    timeSeconds: Double = 0, bpm: Double? = nil,
+    beatOffsetSeconds: Double = 0, extent: CGRect
   ) -> CIImage? {
     switch config.mode {
     case .halftone:
@@ -955,7 +1321,191 @@ final class PosterStencilRenderer {
         roiCallback: { _, rect in rect },
         arguments: arguments)?.cropped(to: extent)
 
-    case .silhouette, .stencil, .duotone, .posterize:
+    case .hearts, .chalkOutline, .freezeGhost, .scribble, .doodle,
+      .rgbOutline, .dottedContour, .flameOutline, .electricOutline,
+      .sparkleTrail, .outlinePulse, .silhouetteFlash:
+      return outlineSubject(
+        fg: fg, alpha: alpha, config: config, slot: slot,
+        timeSeconds: timeSeconds, bpm: bpm,
+        beatOffsetSeconds: beatOffsetSeconds, extent: extent)
+
+    case .silhouette, .stencil, .duotone, .posterize,
+      .recursiveInset, .insetClone:
+      // Ramp modes stage via stagedRamp, inset modes via
+      // stagedInset (both need the plate); never reached here.
+      return nil
+    }
+  }
+
+  /// Outline decor modes (2026-12-26): filmed person + contour
+  /// decoration over the (usually exact-original) plate. Builds
+  /// the shared contour inputs — dilated-matte band outside the
+  /// matte (sticker/neon-filmed construction), blurred-matte
+  /// proximity and band glow where the mode needs them, offset
+  /// bands/ghost for rgb-outline/freeze-ghost, a wide band for
+  /// outline-pulse — then ONE kernel: destCoord `outlineDecor`
+  /// for hash/SDF modes, point `outlinePoint` for the rest.
+  /// Every purpose is mode+slot keyed and used once per graph.
+  /// Filmed colour is only ever multiplied by the centred matte
+  /// (ghost colour by its own translated matte), so no old-room
+  /// colour leaks; decor colour is constant/hash-mixed.
+  private func outlineSubject(
+    fg: CIImage, alpha: CIImage, config: PersonRenderResolved,
+    slot: Int, timeSeconds: Double, bpm: Double?,
+    beatOffsetSeconds: Double, extent: CGRect
+  ) -> CIImage? {
+    let mode = config.mode
+    let scale = config.scale
+    // Designed ring width when the payload width is absent/tiny
+    // (generic JS defaults); a real user width (>= 2px @1080w)
+    // is respected, capped so decor never swallows the subject.
+    let designedPx: Double
+    switch mode {
+    case .chalkOutline, .electricOutline, .freezeGhost: designedPx = 5
+    case .dottedContour, .rgbOutline: designedPx = 7
+    case .flameOutline: designedPx = 8
+    case .scribble: designedPx = 9
+    default: designedPx = 6
+    }
+    let widthPx = config.outlinePx >= 2 * scale
+      ? min(config.outlinePx, 28 * scale)
+      : designedPx * scale
+    guard
+      let dilated = morphology(
+        purpose: "outlineDilate|\(slot)", alpha, radius: widthPx,
+        dilate: true, extent: extent),
+      let band = PosterStencilKernels.band?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: [dilated, alpha])?.cropped(to: extent)
+    else { return nil }
+
+    // Deterministic animation clock: composition seconds only,
+    // clamped finite. Beat phase mirrors the poster beat pulse
+    // (exp decay from the beat); without bpm, pulse is a 1.5 Hz
+    // raised sine and flash a 0.8 s period.
+    let time = timeSeconds.isFinite ? max(0, timeSeconds) : 0
+    let validBpm = (bpm?.isFinite == true && (bpm ?? 0) > 20
+      && (bpm ?? 0) < 300) ? bpm : nil
+    let pulse: Float
+    let flash: Float
+    if let validBpm {
+      let beats = (time - beatOffsetSeconds) * validBpm / 60
+      let phase = beats - floor(beats)
+      pulse = Float(exp(-4 * phase))
+      flash = phase < 0.22
+        ? Float(pow(sin(.pi * phase / 0.22), 1.5)) : 0
+    } else {
+      pulse = Float(pow(0.5 + 0.5 * sin(time * 2 * .pi * 1.5), 2))
+      let phase = (time / 0.8).truncatingRemainder(dividingBy: 1)
+      flash = phase < 0.22
+        ? Float(pow(sin(.pi * phase / 0.22), 1.5)) : 0
+    }
+
+    switch mode {
+    case .hearts, .chalkOutline, .scribble, .doodle,
+      .dottedContour, .flameOutline, .electricOutline,
+      .sparkleTrail:
+      let cellPx: Double
+      switch mode {
+      case .hearts: cellPx = 56 * scale
+      case .doodle: cellPx = 64 * scale
+      case .sparkleTrail: cellPx = 44 * scale
+      case .dottedContour: cellPx = max(14 * scale, widthPx * 2.4)
+      case .chalkOutline: cellPx = 7 * scale
+      case .scribble: cellPx = 10 * scale
+      case .flameOutline: cellPx = 26 * scale
+      default: cellPx = 30 * scale // electric
+      }
+      guard
+        let proximity = blur(
+          purpose: "outlineProximityBlur|\(slot)", alpha,
+          sigma: max(cellPx * 0.5, widthPx * 1.6), extent: extent),
+        let glow = blur(
+          purpose: "outlineGlowBlur|\(slot)", band,
+          sigma: max(3 * scale, widthPx * 1.4), extent: extent)
+      else { return nil }
+      let pad = CGFloat(max(cellPx, widthPx * 3))
+      return PosterStencilKernels.outlineDecor?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect.insetBy(dx: -pad, dy: -pad) },
+        arguments: [
+          CISampler(image: fg),
+          CISampler(image: alpha),
+          CISampler(image: band),
+          CISampler(image: proximity),
+          CISampler(image: glow),
+          config.primary,
+          config.highlight,
+          NSNumber(value: mode.rawValue),
+          NSNumber(value: Float(time)),
+          NSNumber(value: Float(cellPx)),
+          NSNumber(value: config.seed),
+          CIVector(x: extent.origin.x, y: extent.origin.y),
+        ])?.cropped(to: extent)
+
+    case .freezeGhost, .rgbOutline, .outlinePulse,
+      .silhouetteFlash:
+      // Offset inputs; unused slots repeat `band` (same graph
+      // node sampled again — the kernel ignores them per mode).
+      var ghostFg = fg
+      var ghostAlpha = alpha
+      var ghostBand = band
+      var bandR = band
+      var bandB = band
+      var wideBand = band
+      if mode == .freezeGhost {
+        // Trailing ghost step: echo step x1.6 when sent, else a
+        // designed up-left trail. No matte history reaches this
+        // stage, so the ghost is the current frame/matte offset
+        // (audit-sanctioned fallback), desaturated in-kernel.
+        var dx = config.echoDX * 1.6
+        var dy = config.echoDY * 1.6
+        if abs(dx) < 4 && abs(dy) < 4 {
+          dx = CGFloat(-30 * scale)
+          dy = CGFloat(20 * scale)
+        }
+        ghostFg = translated(fg, dx: dx, dy: dy, extent: extent)
+        ghostAlpha = translated(alpha, dx: dx, dy: dy, extent: extent)
+        ghostBand = translated(band, dx: dx, dy: dy, extent: extent)
+      } else if mode == .rgbOutline {
+        let dx = abs(config.splitDX) < 2 && abs(config.splitDY) < 2
+          ? CGFloat(10 * scale) : config.splitDX
+        let dy = abs(config.splitDX) < 2 && abs(config.splitDY) < 2
+          ? CGFloat(0) : config.splitDY
+        bandR = translated(band, dx: dx, dy: dy, extent: extent)
+        bandB = translated(band, dx: -dx, dy: -dy, extent: extent)
+      } else if mode == .outlinePulse {
+        guard
+          let dilatedWide = morphology(
+            purpose: "outlineDilateWide|\(slot)", alpha,
+            radius: widthPx * 2.4 + 4 * scale, dilate: true,
+            extent: extent),
+          let bandWide = PosterStencilKernels.band?.apply(
+            extent: extent,
+            roiCallback: { _, rect in rect },
+            arguments: [dilatedWide, alpha])?.cropped(to: extent)
+        else { return nil }
+        wideBand = bandWide
+      }
+      guard
+        let glow = blur(
+          purpose: "outlinePointGlowBlur|\(slot)",
+          mode == .outlinePulse ? wideBand : band,
+          sigma: max(3 * scale, widthPx * 1.6), extent: extent)
+      else { return nil }
+      return PosterStencilKernels.outlinePoint?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: [
+          fg, alpha, band, glow, ghostFg, ghostAlpha, ghostBand,
+          bandR, bandB, wideBand, config.primary, config.highlight,
+          NSNumber(value: mode.rawValue),
+          NSNumber(value: pulse),
+          NSNumber(value: flash),
+        ])?.cropped(to: extent)
+
+    default:
       return nil
     }
   }
@@ -1499,6 +2049,273 @@ enum PosterStencilKernels {
         * (1.0 - subjA);
       vec3 premult = subj * subjA + inkColor * dropA;
       return vec4(premult, clamp(subjA + dropA, 0.0, 1.0));
+    }
+    """)
+
+  /// Outline point modes (freeze-ghost 12, rgb-outline 15,
+  /// outline-pulse 20, silhouette-flash 21): filmed person +
+  /// contour ring(s), premultiplied. Unused offset inputs repeat
+  /// `band` and are ignored per mode. Ghost colour is gated by
+  /// its own translated matte; ring colour is constant.
+  static let outlinePoint = CIColorKernel(source: """
+    kernel vec4 personOutlinePoint(__sample fg, __sample alpha,
+                                   __sample band, __sample glow,
+                                   __sample ghostFg,
+                                   __sample ghostAlpha,
+                                   __sample ghostBand,
+                                   __sample bandR, __sample bandB,
+                                   __sample wideBand,
+                                   vec3 primary, vec3 secondary,
+                                   float mode, float pulse,
+                                   float flash) {
+      float a = clamp(alpha.r, 0.0, 1.0);
+      float b = smoothstep(0.04, 0.55, clamp(band.r, 0.0, 1.0));
+      vec3 premult = fg.rgb * a;
+      float outA = a;
+      if (mode > 11.5 && mode < 12.5) {
+        // Freeze ghost: desaturated, primary-tinted photo ghost
+        // + its contour behind the live subject, live ring on top.
+        float ga = clamp(ghostAlpha.r, 0.0, 1.0) * 0.42;
+        float gb = smoothstep(0.04, 0.55,
+                              clamp(ghostBand.r, 0.0, 1.0)) * 0.85;
+        float luma = dot(ghostFg.rgb, vec3(0.2126, 0.7152, 0.0722));
+        vec3 ghostCol = mix(vec3(luma, luma, luma), primary, 0.35);
+        vec3 base = ghostCol * ga;
+        float baseA = ga;
+        base = primary * gb + base * (1.0 - gb);
+        baseA = gb + baseA * (1.0 - gb);
+        premult = fg.rgb * a + base * (1.0 - a);
+        outA = a + baseA * (1.0 - a);
+        float ring = b * 0.9;
+        premult = primary * ring + premult * (1.0 - ring);
+        outA = ring + outA * (1.0 - ring);
+      } else if (mode > 14.5 && mode < 15.5) {
+        // RGB outline: offset R/B rings around the centred G ring.
+        float r = smoothstep(0.04, 0.55, clamp(bandR.r, 0.0, 1.0));
+        float bl = smoothstep(0.04, 0.55, clamp(bandB.r, 0.0, 1.0));
+        vec3 ringCol = vec3(r, b, bl);
+        float ringA = max(r, max(b, bl));
+        premult = ringCol + premult * (1.0 - ringA);
+        outA = ringA + outA * (1.0 - ringA);
+      } else if (mode > 19.5 && mode < 20.5) {
+        // Outline pulse: ring expands narrow -> wide and the glow
+        // swells with the beat/time pulse phase (Swift-resolved).
+        float w = smoothstep(0.04, 0.55,
+                             clamp(wideBand.r, 0.0, 1.0));
+        float pu = clamp(pulse, 0.0, 1.0);
+        float g = clamp(glow.r, 0.0, 1.0) * (0.2 + 0.8 * pu);
+        premult = primary * g + premult * (1.0 - g);
+        outA = g + outA * (1.0 - g);
+        float ring = mix(b, w, pu);
+        vec3 ringCol = mix(primary, secondary, pu * 0.45);
+        premult = ringCol * ring + premult * (1.0 - ring);
+        outA = ring + outA * (1.0 - ring);
+      } else {
+        // Silhouette flash: periodic solid silhouette + hot ring.
+        float f = clamp(flash, 0.0, 1.0);
+        premult = mix(fg.rgb, primary, f) * a;
+        outA = a;
+        float g = clamp(glow.r, 0.0, 1.0) * f * 0.8;
+        premult = primary * g + premult * (1.0 - g);
+        outA = g + outA * (1.0 - g);
+        float ring = b * (0.35 + 0.65 * f);
+        vec3 ringCol = mix(primary, secondary, f);
+        premult = ringCol * ring + premult * (1.0 - ring);
+        outA = ring + outA * (1.0 - ring);
+      }
+      return vec4(premult, clamp(outA, 0.0, 1.0));
+    }
+    """)
+
+  /// Outline decor modes (hearts 10, chalk 11, scribble 13,
+  /// doodle 14, dotted 16, flame 17, electric 18, sparkle 19):
+  /// filmed person + hash/SDF decoration gated by the contour
+  /// band and blurred-matte proximity (`prox` ~0.5 at the
+  /// boundary, 1 inside, 0 far outside), premultiplied. Hash
+  /// inputs are cell coordinates + `seed` + EDL `time` only —
+  /// same frame + config = same pixels in preview and export.
+  /// Decor colour is constant/hash-mixed; filmed colour is
+  /// multiplied by the centred matte only.
+  static let outlineDecor = CIKernel(source: """
+    kernel vec4 personOutlineDecor(sampler fg, sampler alpha,
+                                   sampler band, sampler prox,
+                                   sampler glow,
+                                   vec3 primary, vec3 secondary,
+                                   float mode, float phaseTime,
+                                   float cellPx, float seed,
+                                   vec2 origin) {
+      vec2 dc = destCoord() - origin;
+      float a = clamp(sample(alpha, samplerCoord(alpha)).r, 0.0, 1.0);
+      float b = smoothstep(0.04, 0.55,
+                           clamp(sample(band, samplerCoord(band)).r,
+                                 0.0, 1.0));
+      float p = clamp(sample(prox, samplerCoord(prox)).r, 0.0, 1.0);
+      float g = clamp(sample(glow, samplerCoord(glow)).r, 0.0, 1.0);
+      vec3 subj = sample(fg, samplerCoord(fg)).rgb;
+      // Cell coordinates per mode family: sparkles rise, flame
+      // noise rises faster, electric hash jumps at 18 steps/s,
+      // dots march slowly. Everything else is canvas-anchored.
+      vec2 qdc = dc;
+      if (mode > 18.5) {
+        qdc = dc - vec2(0.0, phaseTime * cellPx * 0.55);
+      } else if (mode > 16.5 && mode < 17.5) {
+        qdc = dc - vec2(0.0, phaseTime * cellPx * 1.7);
+      } else if (mode > 15.5 && mode < 16.5) {
+        qdc = dc + vec2(phaseTime * cellPx * 0.25, 0.0);
+      }
+      vec2 cell = floor(qdc / cellPx);
+      if (mode > 17.5 && mode < 18.5) {
+        cell = cell + vec2(floor(phaseTime * 18.0) * 13.73,
+                           floor(phaseTime * 18.0) * 7.91);
+      }
+      float seedOff = seed * 0.1731 + mode * 0.317;
+      vec3 p3 = fract(vec3(cell.x, cell.y, cell.x) * 0.1031
+                      + vec3(seedOff, seedOff, seedOff));
+      float pd = dot(p3, vec3(p3.y, p3.z, p3.x)
+                     + vec3(33.33, 33.33, 33.33));
+      p3 = p3 + vec3(pd, pd, pd);
+      float h1 = fract((p3.x + p3.y) * p3.z);
+      float h2 = fract((p3.y + p3.z) * p3.x + 0.371);
+      float h3 = fract(h1 * 7.13 + h2 * 3.71);
+      vec2 cellCenter = (cell + vec2(0.5, 0.5)) * cellPx
+        + vec2(h2 - 0.5, h1 - 0.5) * cellPx * 0.45;
+      if (mode > 17.5 && mode < 18.5) {
+        cellCenter = (floor(dc / cellPx) + vec2(0.5, 0.5)) * cellPx
+          + vec2(h2 - 0.5, h1 - 0.5) * cellPx * 0.45;
+      }
+      vec2 u = (qdc - cellCenter) / (cellPx * 0.36);
+      float nearGate = smoothstep(0.015, 0.10, p)
+        * (1.0 - smoothstep(0.38, 0.62, p));
+      vec3 decorCol = primary;
+      float decorA = 0.0;
+      float glowA = 0.0;
+      if (mode > 9.5 && mode < 10.5) {
+        // Hearts: implicit heart curve per gated cell, beating.
+        float beat = 0.85 + 0.30 * sin(phaseTime * 3.0 + h1 * 6.2831);
+        vec2 hu = u / beat;
+        float hx = hu.x;
+        float hy = hu.y + 0.12;
+        float hq = hx * hx + hy * hy - 1.0;
+        float imp = hq * hq * hq - hx * hx * hy * hy * hy;
+        float cov = 1.0 - smoothstep(-0.10, 0.10, imp);
+        float shapeA = cov * nearGate * smoothstep(0.30, 0.45, h3)
+          * (1.0 - a);
+        float ringA = b * 0.5;
+        decorA = shapeA + ringA * (1.0 - shapeA);
+        vec3 heartCol = mix(primary, secondary, h2 * 0.45);
+        decorCol = (heartCol * shapeA
+                    + primary * ringA * (1.0 - shapeA))
+          / max(decorA, 0.001);
+      } else if (mode > 10.5 && mode < 11.5) {
+        // Chalk: grain-broken ring, faint inner second line, dust.
+        float grain = 0.40 + 0.60 * smoothstep(0.15, 0.85, h1);
+        float inner = smoothstep(0.55, 0.75, p)
+          * (1.0 - smoothstep(0.85, 0.97, p)) * a * 0.35;
+        float dust = step(0.93, h2) * nearGate * 0.5 * (1.0 - a);
+        decorA = max(b * grain, max(inner * grain, dust));
+        decorCol = primary;
+      } else if (mode > 12.5 && mode < 13.5) {
+        // Scribble: two-angle hatch straddling the contour.
+        float freq = 6.2831 / (cellPx * 1.6);
+        float line1 = smoothstep(0.25, 0.75,
+          0.5 + 0.5 * sin((dc.x * 0.8 + dc.y) * freq + h1 * 2.0));
+        float line2 = smoothstep(0.30, 0.80,
+          0.5 + 0.5 * sin((dc.x - dc.y * 0.7) * freq * 0.83
+                          - h2 * 2.0));
+        float region = smoothstep(0.05, 0.28, p)
+          * (1.0 - smoothstep(0.60, 0.86, p));
+        decorA = max(region * max(line1, line2 * 0.8)
+                       * (0.55 + 0.45 * h1),
+                     b * 0.35);
+        decorCol = primary;
+      } else if (mode > 13.5 && mode < 14.5) {
+        // Doodle: star / circle / plus marks per gated cell.
+        float diamond = 1.0 - smoothstep(0.55, 0.95,
+                                         abs(u.x) + abs(u.y));
+        float crossCov = max(
+          (1.0 - smoothstep(0.10, 0.22, abs(u.x)))
+            * (1.0 - smoothstep(0.75, 1.0, abs(u.y))),
+          (1.0 - smoothstep(0.10, 0.22, abs(u.y)))
+            * (1.0 - smoothstep(0.75, 1.0, abs(u.x))));
+        float star = max(diamond * 0.8, crossCov);
+        float circle = 1.0 - smoothstep(0.08, 0.22,
+                                        abs(length(u) - 0.62));
+        float plus = max(
+          (1.0 - smoothstep(0.14, 0.26, abs(u.x)))
+            * (1.0 - smoothstep(0.55, 0.75, abs(u.y))),
+          (1.0 - smoothstep(0.14, 0.26, abs(u.y)))
+            * (1.0 - smoothstep(0.55, 0.75, abs(u.x))));
+        float cov = mix(star, circle, step(0.34, h3));
+        cov = mix(cov, plus, step(0.67, h3));
+        float twinkle = 0.75 + 0.25 * sin(phaseTime * 2.0 + h1 * 6.2831);
+        float shapeA = cov * nearGate * smoothstep(0.22, 0.38, h2)
+          * twinkle * (1.0 - a);
+        float ringA = b * 0.4;
+        decorA = shapeA + ringA * (1.0 - shapeA);
+        vec3 markCol = mix(primary, secondary, h3 * 0.5);
+        decorCol = (markCol * shapeA
+                    + primary * ringA * (1.0 - shapeA))
+          / max(decorA, 0.001);
+      } else if (mode > 15.5 && mode < 16.5) {
+        // Dotted contour: dot grid clipped by the ring band.
+        vec2 du = fract(qdc / cellPx) - vec2(0.5, 0.5);
+        float dotCov = 1.0 - smoothstep(0.30, 0.42, length(du));
+        decorA = dotCov * b;
+        decorCol = primary;
+      } else if (mode > 16.5 && mode < 17.5) {
+        // Flame: rising-noise halo outside the contour, hot core
+        // at the ring, orange glow under it.
+        float reach = smoothstep(0.02, 0.16, p) * (1.0 - a);
+        float flicker = 0.18 * sin(phaseTime * 9.0 + h2 * 6.2831);
+        float intensity = reach
+          * smoothstep(0.15, 0.85, h1 * 0.75 + p * 0.55 + flicker);
+        decorA = max(intensity * 0.9, b * 0.95);
+        vec3 outer = mix(vec3(0.85, 0.15, 0.02), primary,
+                         clamp(p * 1.6, 0.0, 1.0));
+        decorCol = mix(outer, vec3(1.0, 0.85, 0.25),
+                       clamp(b + intensity * 0.35, 0.0, 1.0));
+        glowA = g * 0.55;
+      } else if (mode > 17.5 && mode < 18.5) {
+        // Electric: hash-broken flickering ring, white-hot core,
+        // occasional diagonal arcs near the contour, cyan glow.
+        float seg = smoothstep(0.20, 0.60, h1 + 0.35 * b);
+        vec2 au = (dc - cellCenter) / (cellPx * 0.5);
+        float arc = (1.0 - smoothstep(0.03, 0.10,
+                                      abs(au.y - au.x * (h2 * 2.0 - 1.0))))
+          * (1.0 - smoothstep(0.65, 1.0, length(au)))
+          * nearGate * step(0.70, h3) * (1.0 - a);
+        decorA = max(b * (0.45 + 0.55 * seg), arc * 0.9);
+        decorCol = mix(primary, vec3(1.0, 1.0, 1.0), b * 0.7);
+        glowA = g * 0.7;
+      } else {
+        // Sparkle trail: rising four-point sparkles, twinkling,
+        // gated to the contour neighbourhood.
+        float diamond = 1.0 - smoothstep(0.45, 0.90,
+                                         abs(u.x) + abs(u.y));
+        float crossCov = max(
+          (1.0 - smoothstep(0.06, 0.16, abs(u.x)))
+            * (1.0 - smoothstep(0.80, 1.05, abs(u.y))),
+          (1.0 - smoothstep(0.06, 0.16, abs(u.y)))
+            * (1.0 - smoothstep(0.80, 1.05, abs(u.x))));
+        float cov = max(diamond * 0.7, crossCov);
+        float tw = 0.5 + 0.5 * sin(phaseTime * 4.0 + h1 * 6.2831);
+        float shapeA = cov * nearGate * smoothstep(0.40, 0.55, h3)
+          * tw * tw * (1.0 - a);
+        float ringA = b * 0.35;
+        decorA = shapeA + ringA * (1.0 - shapeA);
+        vec3 sparkCol = mix(primary, vec3(1.0, 1.0, 1.0), tw * 0.4);
+        decorCol = (sparkCol * shapeA
+                    + primary * ringA * (1.0 - shapeA))
+          / max(decorA, 0.001);
+      }
+      vec3 premult = subj * a;
+      float outA = a;
+      premult = primary * glowA + premult * (1.0 - glowA);
+      outA = glowA + outA * (1.0 - glowA);
+      float da = clamp(decorA, 0.0, 1.0);
+      premult = decorCol * da + premult * (1.0 - da);
+      outA = da + outA * (1.0 - da);
+      return vec4(premult, clamp(outA, 0.0, 1.0));
     }
     """)
 }

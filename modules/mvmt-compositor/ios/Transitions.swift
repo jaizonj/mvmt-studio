@@ -566,6 +566,14 @@ enum MvmtTransitionKind: String {
   case tempoRamp = "tempo-ramp"
   case shutter
   case pageCurl = "page-curl"
+  // Reference effects (2026-12-26): rendered in blend() below
+  // from the existing wipe/flash primitives, not the creative
+  // engine. 'flash-burst' = sharper white burst peaking at the
+  // boundary (p = 0.5, beat-warped) hiding the swap;
+  // 'split-wipe' = split-screen barn-door wipe (incoming
+  // enters from both sides, outgoing centre band shrinks).
+  case flashBurst = "flash-burst"
+  case splitWipe = "split-wipe"
 
   /// The creative subset, delegated to CreativeTransitionEngine.
   var creativeKind: CreativeTransitionKind? {
@@ -1520,9 +1528,17 @@ final class MvmtTransitionRenderer {
     // splits keep the shadow; light wrap samples the grounded
     // plate, so the edge wrap darkens where the shadow falls
     // — physically consistent. Shadow off/failure = plate.
-    let groundedPlate = proCompositor.shadowedPlate(
-      plate, mask: finalMask, stats: plateStats,
-      config: compositeConfig, extent: extent)
+    // Exact-original plate (blurred kind, blur 0 + dim 0 — the
+    // outline-only request): the room stays untouched, so no
+    // contact/ambient shadow is burned into it either.
+    let exactOriginalPlate = background.kind == "blurred"
+      && (background.blurAmount ?? 0.65) <= 0
+      && (background.dimAmount ?? 0.35) <= 0
+    let groundedPlate = exactOriginalPlate
+      ? plate
+      : proCompositor.shadowedPlate(
+        plate, mask: finalMask, stats: plateStats,
+        config: compositeConfig, extent: extent)
     // Hair/fine-detail refinement only for a cached HQ person
     // matte (auto/accurate recipe): the fast live interim
     // keeps the legacy radii its fringe physics were tuned
@@ -1571,7 +1587,13 @@ final class MvmtTransitionRenderer {
           foreground: subject, mask: finalMask, background: accumulated,
           render: layer.render, edge: background.edge,
           edgeDetail: background.edgeDetail, fineDetail: fineDetail,
-          tier: tier, slot: index, extent: extent)
+          tier: tier, slot: index,
+          // Outline decor animation clock: the plate clock
+          // (same in preview/export, and the clock the poster
+          // beat grid's offset is expressed in) + bpm if sent.
+          timeSeconds: clock, bpm: background.poster?.bpm,
+          beatOffsetSeconds: background.poster?.beatOffsetSeconds ?? 0,
+          extent: extent)
         else { continue }
         stagedAny = true
         topForeground = styled.foreground
@@ -2330,9 +2352,15 @@ final class MvmtTransitionRenderer {
     _ frame: CIImage, background: CompositeClipBackgroundRecord,
     extent: CGRect, slotSide: String
   ) -> CIImage {
-    let blur = max(0, min(1, background.blurAmount ?? 0.65))
-    let dim = max(0, min(1, background.dimAmount ?? 0.35))
-    let radius = (4 + blur * 76) * Double(extent.width) / 1080
+    let blurRaw = background.blurAmount ?? 0.65
+    let dimRaw = background.dimAmount ?? 0.35
+    let blur = blurRaw.isFinite ? max(0, min(1, blurRaw)) : 0.65
+    let dim = dimRaw.isFinite ? max(0, min(1, dimRaw)) : 0.35
+    // Outline-only contract (2026-12-26): blurAmount 0 is the
+    // EXACT original plate — radius 0, no gaussian node at all.
+    // Any positive blur keeps the historical 4...80px ramp.
+    let radius = blur <= 0
+      ? 0 : (4 + blur * 76) * Double(extent.width) / 1080
     var plate = frame.cropped(to: extent)
     if radius > 0.5,
       let blurred = run("CIGaussianBlur", slot: "blurBg|\(slotSide)", inputs: [
@@ -3215,6 +3243,139 @@ final class MvmtTransitionRenderer {
       let white = CIImage(color: flashColor).cropped(to: extent)
       return alphaScaled(white, factor: peak * intensity, slot: "flash")
         .composited(over: mixed).cropped(to: extent)
+
+    case .flashBurst:
+      // White burst peaking AT the boundary: progress already
+      // warps p = 0.5 onto the beat peak, and the cubed sine
+      // envelope is narrower than .flash's, so the frame blows
+      // out briefly and the swap hides under it (the underlying
+      // mix is compressed into the middle of the window). A
+      // radial white core over a uniform wash sells the burst;
+      // a small zoom punch rides the envelope. Catalog params:
+      // flashes 1..6 (extra bursts across the window, the
+      // boundary burst always strongest), duty 0.1..0.9 burst
+      // width (default 0.45), invert = black burst; plus
+      // amount 0..1 / zoom 0..0.2, colorHex overrides the
+      // colour. Intensity 0 = plain crossfade. Every term is
+      // 0 at both ends, so the window edges match the body
+      // spans exactly.
+      let amount = max(0, min(1, transition.param("amount", default: 1)))
+      let duty = max(0.1, min(0.9, transition.param("duty", default: 0.45)))
+      let flashes = Int(max(1, min(6, transition.param("flashes", default: 1))))
+      let envelope = pow(peak, max(0.5, min(4, (1 - duty) * 4)))
+      let extraBursts = flashes > 1
+        ? pow(abs(sin(p * Double.pi * Double(flashes))), 3) * 0.85 : 0
+      let burst = max(envelope, extraBursts) * intensity * amount
+      var mixed = crossfade(
+        out, inc, progress: Self.smoothstep(0.25, 0.75, p),
+        extent: extent, slot: "flashBurstMix")
+      let zoom = max(0, min(0.2, transition.param("zoom", default: 0.06)))
+      if zoom > 0.001, burst > 0.001 {
+        mixed = mixed.transformed(by: Self.aboutCenter(
+          extent: extent, scale: CGFloat(1 + zoom * burst)))
+          .cropped(to: extent)
+      }
+      guard burst > 0.001 else { return mixed }
+      let burstColor = transition.colorHex.flatMap { Self.color(hex: $0) }
+        ?? (transition.paramBool("invert") ? .black : .white)
+      var result = alphaScaled(
+        CIImage(color: burstColor).cropped(to: extent),
+        factor: burst * 0.85, slot: "flashBurst")
+        .composited(over: mixed).cropped(to: extent)
+      // Radial core; filter failure keeps the uniform burst.
+      let focal = transition.focalPoint(extent: extent)
+      let coreRadius = sqrt(w * w + h * h) / 2
+      if let core = run("CIRadialGradient", slot: "flashBurstCore", inputs: [
+        "inputCenter": CIVector(x: focal.x, y: focal.y),
+        "inputRadius0": 0,
+        "inputRadius1": coreRadius,
+        "inputColor0": CIColor(
+          red: burstColor.red, green: burstColor.green,
+          blue: burstColor.blue, alpha: CGFloat(burst)),
+        "inputColor1": CIColor(
+          red: burstColor.red, green: burstColor.green,
+          blue: burstColor.blue, alpha: 0),
+      ]) {
+        result = core.cropped(to: extent)
+          .composited(over: result).cropped(to: extent)
+      }
+      return result
+
+    case .splitWipe:
+      // Split-screen wipe, two shapes by direction (the Auto
+      // inset-flash preset alternates left/right, so they must
+      // not render identically): left/up = incoming enters from
+      // BOTH sides, outgoing centre band shrinking to a seam;
+      // right/down = incoming CENTRE band expanding, outgoing
+      // pushed to both sides (outgoing bands of (1-p)/2 laid
+      // over the incoming frame). Either way the edges meet
+      // exactly at p = 1 and the frame is pure outgoing at
+      // p = 0. Direction up/down (or param orientation
+      // "horizontal") splits top/bottom instead of left/right.
+      // Catalog params: angle -45..45
+      // tilts both edges (seam rects rotate to match),
+      // softness 0..1 like wipe (default 0.04 — split-screen
+      // edges read hard), border 0..0.05 seam width fraction
+      // (default 0.01, 0 = none), seam fades with the peak so
+      // it never pops at the edges.
+      let horizontal = direction == "up" || direction == "down"
+        || transition.params["orientation"] == "horizontal"
+      let softness = max(0, min(1, transition.param("softness", default: 0.04)))
+      let soft = CGFloat(4 + softness * 160)
+      let angle = max(-45, min(45, transition.param("angle", default: 0)))
+      let centreExpand = direction == "right" || direction == "down"
+      let bandProgress = centreExpand ? (1 - p) / 2 : p / 2
+      let firstMask = wipeMask(
+        direction: horizontal ? "up" : "right", progress: bandProgress,
+        extent: extent, soft: soft, angleDegrees: angle,
+        slot: "splitWipeFirst")
+      var result = maskedBlend(
+        incoming: centreExpand ? out : inc,
+        outgoing: centreExpand ? inc : out, mask: firstMask,
+        extent: extent, slot: "blend|splitWipeFirst")
+      let secondMask = wipeMask(
+        direction: horizontal ? "down" : "left", progress: bandProgress,
+        extent: extent, soft: soft, angleDegrees: angle,
+        slot: "splitWipeSecond")
+      result = maskedBlend(
+        incoming: centreExpand ? out : inc, outgoing: result, mask: secondMask,
+        extent: extent, slot: "blend|splitWipeSecond")
+      let border = max(0, min(0.05, transition.param("border", default: 0.01)))
+      if border > 0.0005 {
+        let seamPx = max(2, border * Double(min(w, h)))
+        let seamColor = transition.colorHex.flatMap { Self.color(hex: $0) } ?? .white
+        // Seam rects on both travelling edges (sharp rects, no
+        // extra mask passes). Edge positions mirror wipeMask's
+        // travel at progress p/2, centred on the edge.
+        let firstEdge = horizontal
+          ? extent.minY + CGFloat(bandProgress) * extent.height
+          : extent.minX + CGFloat(bandProgress) * extent.width
+        let secondEdge = horizontal
+          ? extent.maxY - CGFloat(bandProgress) * extent.height
+          : extent.maxX - CGFloat(bandProgress) * extent.width
+        func seamRect(edge: CGFloat) -> CGRect {
+          horizontal
+            ? CGRect(
+              x: extent.minX, y: edge - CGFloat(seamPx) / 2,
+              width: extent.width, height: CGFloat(seamPx))
+            : CGRect(
+              x: edge - CGFloat(seamPx) / 2, y: extent.minY,
+              width: CGFloat(seamPx), height: extent.height)
+        }
+        var seams = CIImage(color: seamColor)
+          .cropped(to: seamRect(edge: secondEdge))
+          .composited(over: CIImage(color: seamColor)
+            .cropped(to: seamRect(edge: firstEdge)))
+        if angle != 0 {
+          seams = seams.transformed(by: Self.aboutCenter(
+            extent: extent, scale: 1,
+            rotation: CGFloat(angle * Double.pi / 180)))
+        }
+        result = alphaScaled(
+          seams, factor: peak * 0.9, slot: "splitWipeSeam")
+          .composited(over: result).cropped(to: extent)
+      }
+      return result
 
     case .filmBurn, .lightLeak, .morphWarp, .kaleidoscope,
       .beatDropZoom, .bassShake, .lyricSwipe, .strobeCut,

@@ -88,6 +88,8 @@ const KIND_ICONS: Record<TransitionId, IconName> = {
   'bass-shake': 'volume-high-outline',
   'lyric-swipe': 'text-outline',
   'strobe-cut': 'flash',
+  'flash-burst': 'flash',
+  'split-wipe': 'scan-outline',
   'vinyl-spin': 'disc-outline',
   'tape-rewind': 'play-back-outline',
   'neon-trail': 'sparkles-outline',

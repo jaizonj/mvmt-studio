@@ -3,8 +3,8 @@
  *
  * Covers docs/TRANSITION-ENGINE.md §11 (unit half) and the showcase
  * contract in docs/TRANSITION-SHOWCASE.md:
- *  - catalog completeness: 18 classic + 12 music-native = 30, plus
- *    the 2 masked-native entries (32 total), every field sane;
+ *  - catalog completeness: 18 classic + 14 music-native = 32, plus
+ *    the 2 masked-native entries (34 total), every field sane;
  *  - progress params at 0 / 0.5 / 1 for every entry (easing +
  *    envelope endpoints are identity — no bleed, no flicker);
  *  - duration + param clamping, handle clamping;
@@ -80,7 +80,7 @@ const EXPECTED_CLASSIC = [
 const EXPECTED_MUSIC = [
   'beat-drop-zoom', 'bass-shake', 'lyric-swipe', 'strobe-cut', 'vinyl-spin',
   'tape-rewind', 'neon-trail', 'mirror-flip', 'prism-split', 'echo-ghost',
-  'tempo-ramp', 'shutter',
+  'tempo-ramp', 'flash-burst', 'split-wipe', 'shutter',
 ];
 const EXPECTED_MASKED = ['occlusion-wipe', 'location-jump-cut'];
 
@@ -88,16 +88,16 @@ const EXPECTED_MASKED = ['occlusion-wipe', 'location-jump-cut'];
 // Catalog completeness
 // ---------------------------------------------------------------------------
 
-test('catalog: exactly 30 classic+music entries, plus 2 masked-native (32 total)', () => {
+test('catalog: exactly 32 classic+music entries, plus 2 masked-native (34 total)', () => {
   const byFamily = (family) => TRANSITION_CATALOG.filter((e) => e.family === family).map((e) => e.id);
   assert.deepEqual(byFamily('classic'), EXPECTED_CLASSIC);
   assert.deepEqual(byFamily('music'), EXPECTED_MUSIC);
   assert.deepEqual(byFamily('masked'), EXPECTED_MASKED);
-  assert.equal(EXPECTED_CLASSIC.length + EXPECTED_MUSIC.length, 30);
-  assert.equal(TRANSITION_CATALOG.length, 32);
+  assert.equal(EXPECTED_CLASSIC.length + EXPECTED_MUSIC.length, 32);
+  assert.equal(TRANSITION_CATALOG.length, 34);
   const ids = TRANSITION_CATALOG.map((e) => e.id);
   assert.equal(new Set(ids).size, ids.length, 'ids are unique');
-  assert.equal(TRANSITION_BY_ID.size, 32);
+  assert.equal(TRANSITION_BY_ID.size, 34);
   for (const id of ids) assert.equal(getTransition(id).id, id);
   assert.throws(() => getTransition('nope'));
   assert.equal(isTransitionId('whip-pan'), true);
@@ -159,17 +159,37 @@ test('catalog: every entry is complete and internally consistent', () => {
   }
 });
 
-test('catalog: all 32 shipped (kernel+routing audited); legacy kinds alias', () => {
+test('catalog: 34 shipped (kernel+routing audited); legacy kinds alias', () => {
   // 2026-12-24 audit: core 15 + occlusion/location in
   // Transitions.swift, creative 15 in TransitionCreative.swift,
   // all routed via transitionInStyleKind. Status must stay
   // truthful: a kind without a routed kernel flips to 'designed'
-  // and this count changes with it.
+  // and this count changes with it. 2026-12-26: flash-burst /
+  // split-wipe are designed entries reusing the strobe /
+  // mask-wipe kernels (exact nativeParams) pending the native
+  // kind alias — picker badges PREVIEW + fallback disclosed.
   const shipped = TRANSITION_CATALOG.filter((e) => e.kernelStatus === 'shipped').map((e) => e.id);
-  assert.equal(shipped.length, 32);
+  assert.equal(shipped.length, 34);
   assert.deepEqual([...SHIPPED_TRANSITION_IDS].sort(), [...shipped].sort());
   assert.deepEqual(DESIGNED_TRANSITION_IDS, []);
-  for (const e of TRANSITION_CATALOG) assert.equal(isTransitionShipped(e.id), true);
+  for (const e of TRANSITION_CATALOG) {
+    assert.equal(isTransitionShipped(e.id), e.kernelStatus === 'shipped', e.id);
+  }
+  const flash = getTransition('flash-burst');
+  assert.equal(flash.kernel, 'strobe');
+  assert.equal(flash.fallbackId, 'strobe-cut');
+  assert.equal(flash.handleNeed, 'none');
+  assert.equal(flash.peaksAtBoundary, true);
+  assert.deepEqual(flash.params.map((p) => [p.key, p.default]), [
+    ['flashes', 1], ['duty', 0.45], ['invert', false],
+  ], 'one white burst by default (strobe params verbatim)');
+  assert.equal(transitionStatusNote(flash), undefined);
+  const split = getTransition('split-wipe');
+  assert.equal(split.kernel, 'mask-wipe');
+  assert.equal(split.fallbackId, 'wipe');
+  assert.deepEqual(split.nativeParams, ['direction', 'angle', 'softness', 'border']);
+  assert.ok(split.params.find((p) => p.key === 'border').default > 0, 'bright seam');
+  assert.equal(transitionStatusNote(split), undefined);
   // nativeParams: every listed key is a real catalog param, and
   // the inert remainder is exactly the disclosed set.
   for (const e of TRANSITION_CATALOG) {
@@ -194,7 +214,7 @@ test('catalog: all 32 shipped (kernel+routing audited); legacy kinds alias', () 
   assert.equal(transitionStatusNote(getTransition('wipe')), undefined);
   // Auto eligibility is the shipped set (crossfade spelling);
   // the per-boundary rotation is a shipped subset.
-  assert.equal(AUTO_DEFAULT_KINDS.length, 32);
+  assert.equal(AUTO_DEFAULT_KINDS.length, 34);
   assert.ok(AUTO_DEFAULT_KINDS.includes('crossfade'));
   assert.ok(!AUTO_DEFAULT_KINDS.includes('cross-dissolve'));
   for (const kind of AUTO_ROTATION_KINDS) assert.ok(isTransitionShipped(kind), kind);
@@ -1286,7 +1306,7 @@ test('preview parity: every catalog kind reaches the preview request + native ro
   assert.match(moduleSwift, /avTry \{ videoComposition\.instructions = instructions \}/,
     'instructions reassigned after final field mutation (copy-on-set)');
 
-  assert.equal(TRANSITION_CATALOG.length, 32);
+  assert.equal(TRANSITION_CATALOG.length, 34);
   for (const entry of TRANSITION_CATALOG) {
     const edl = makeEdl([
       { id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 180 },
@@ -1304,10 +1324,13 @@ test('preview parity: every catalog kind reaches the preview request + native ro
     // Native route: enum raw value in Transitions.swift (implicit
     // raw values are the case name for single-word kinds), and
     // creative kinds also present in TransitionCreative.swift.
+    // Designed entries have no route yet by definition — their
+    // disclosed fallback must be routed instead.
+    const routeId = entry.kernelStatus === 'designed' ? entry.fallbackId : entry.id;
     const routed =
-      transitionsSwift.includes(`"${entry.id}"`) ||
-      new RegExp(`case ${entry.id}\\b`).test(transitionsSwift);
-    assert.ok(routed, `${entry.id} has a native kind route`);
+      transitionsSwift.includes(`"${routeId}"`) ||
+      new RegExp(`case ${routeId}\\b`).test(transitionsSwift);
+    assert.ok(routed, `${entry.id} has a native kind route (via ${routeId})`);
     if (entry.kernelStatus === 'shipped' && creativeSwift.includes(`"${entry.id}"`)) {
       assert.ok(creativeSwift.includes(`"${entry.id}"`), `${entry.id} creative kernel`);
     }
