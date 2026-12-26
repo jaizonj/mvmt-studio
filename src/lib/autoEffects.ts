@@ -45,6 +45,18 @@ import type { ShuffleFrequency } from '../types';
  * transitionIn and any existing per-cut mask override
  * (maskEffect / outlineOnly present) are also kept as-is.
  * Presets without an outline pattern leave mask fields alone.
+ * That is also the per-cut override path for the creative
+ * kinds below: apply a preset, hand-pick a different kind on
+ * one boundary (locked, or preserved on re-apply), and only
+ * that cut changes.
+ *
+ * The four creative presets (sticker-book / ink-doodle /
+ * clone-echo / outline-neon) assign the 20 designed kinds from
+ * transitions.ts CREATIVE_TRANSITION_IDS in combos — each kind
+ * exactly once across the four patterns. Designed kinds have
+ * no Swift kernel yet (picker badges them PREVIEW, fallback
+ * disclosed); they are stored verbatim here so the same cuts
+ * render for real when the kernels ship, with no re-apply.
  */
 
 export type AutoEffectPresetId =
@@ -59,7 +71,11 @@ export type AutoEffectPresetId =
   | 'freeze-frame'
   | 'sparkle'
   | 'inset-flash'
-  | 'clone-pop';
+  | 'clone-pop'
+  | 'sticker-book'
+  | 'ink-doodle'
+  | 'clone-echo'
+  | 'outline-neon';
 
 /** One step of a preset's transition combo (cycled by boundary). */
 export interface AutoEffectTransitionStep {
@@ -275,6 +291,74 @@ export const AUTO_EFFECT_PRESETS: readonly AutoEffectPreset[] = [
       { kind: 'echo-ghost', durationFrames: 15, intensity: 0.7 },
     ],
     outlinePattern: ['twin-clone', 'triple-clone', 'mirror-clone', 'echo-clone'],
+  },
+  {
+    // Creative photo/paper combo (designed kinds — header).
+    id: 'sticker-book',
+    label: 'Sticker Book',
+    blurb: 'Polaroids, stamps, torn paper and peeling stickers',
+    shuffleFrequency: 'fast',
+    lookId: 'vivid',
+    rhythmModeId: 'fast-cuts',
+    transitionPattern: [
+      { kind: 'photo-polaroid', durationFrames: 18, intensity: 0.7, easing: 'ease-out' },
+      { kind: 'sticker-peel', durationFrames: 15, intensity: 0.7 },
+      { kind: 'photo-stamp', durationFrames: 12, intensity: 0.75, easing: 'snap' },
+      { kind: 'torn-paper', durationFrames: 15, intensity: 0.65, direction: 'left' },
+      { kind: 'photo-stack', durationFrames: 18, intensity: 0.65, direction: 'right' },
+    ],
+    outlinePattern: ['sticker', 'hearts', 'doodle', null],
+  },
+  {
+    // Creative hand-drawn / print combo (designed kinds).
+    id: 'ink-doodle',
+    label: 'Ink Doodle',
+    blurb: 'Scribbles, chalk, ink splashes and spray stencil',
+    shuffleFrequency: 'normal',
+    lookId: 'pastel',
+    rhythmModeId: 'fast-slow-fast',
+    transitionPattern: [
+      { kind: 'scribble-wipe', durationFrames: 12, intensity: 0.65, direction: 'right' },
+      { kind: 'chalk-sketch', durationFrames: 18, intensity: 0.6, easing: 'ease-in-out' },
+      { kind: 'ink-splash', durationFrames: 12, intensity: 0.75, easing: 'snap' },
+      { kind: 'spray-stencil', durationFrames: 15, intensity: 0.7 },
+      { kind: 'halftone-dissolve', durationFrames: 15, intensity: 0.65 },
+    ],
+    outlinePattern: ['scribble', 'chalk-outline', 'doodle', 'halftone'],
+  },
+  {
+    // Creative clone/echo combo (designed kinds).
+    id: 'clone-echo',
+    label: 'Clone Echo',
+    blurb: 'Clone splits, echo steps, freeze ghosts and insets',
+    shuffleFrequency: 'fast',
+    lookId: 'punch',
+    rhythmModeId: 'fast-cuts',
+    transitionPattern: [
+      { kind: 'clone-split', durationFrames: 15, intensity: 0.8 },
+      { kind: 'echo-step-print', durationFrames: 15, intensity: 0.7 },
+      { kind: 'freeze-ghost', durationFrames: 15, intensity: 0.65, easing: 'ease-out' },
+      { kind: 'inset-zoom', durationFrames: 12, intensity: 0.8, easing: 'snap' },
+      { kind: 'mirror-shard', durationFrames: 15, intensity: 0.75 },
+    ],
+    outlinePattern: ['twin-clone', 'echo-clone', 'freeze-ghost', 'mirror-clone'],
+  },
+  {
+    // Creative outline/neon combo (designed kinds).
+    id: 'outline-neon',
+    label: 'Outline Neon',
+    blurb: 'Outline flashes, neon traces, hearts and film strip',
+    shuffleFrequency: 'fast',
+    lookId: 'stage',
+    rhythmModeId: 'fast-slow-fast',
+    transitionPattern: [
+      { kind: 'outline-flash', durationFrames: 8, intensity: 0.85, easing: 'snap' },
+      { kind: 'neon-trace', durationFrames: 15, intensity: 0.8 },
+      { kind: 'silhouette', durationFrames: 12, intensity: 0.75 },
+      { kind: 'hearts-burst', durationFrames: 12, intensity: 0.75, easing: 'ease-out' },
+      { kind: 'film-strip', durationFrames: 15, intensity: 0.7, direction: 'up' },
+    ],
+    outlinePattern: ['neon-outline', 'electric-outline', 'hearts', 'sparkle-trail'],
   },
 ];
 

@@ -735,6 +735,10 @@ export function startPosterAnimationMorph(
 /** Current morph state (null = no morph/hold; preview uses the
  *  animate bool + native bloom). Editor preview subscribes. */
 export function usePosterAnimationMorph(): PosterMorphState | null {
+  // LEAF subscribers only: amount updates at rAF rate while the
+  // switch morphs, so subscribing a screen-sized component
+  // re-renders the whole screen per frame. The editor subscribes
+  // inside its NativePreview wrapper leaf, nothing above it.
   return useSyncExternalStore(
     (listener) => {
       morphListeners.add(listener);
@@ -1537,10 +1541,50 @@ const bundledUriCache = new Map<number, string>();
 const bundledUriInflight = new Map<number, Promise<string | null>>();
 const bundledUriListeners = new Set<() => void>();
 let bundledUriVersion = 0;
+// Batched notification (2026-12-26): every resolved URI used to
+// bump the version on its own, so preparing a handful of plates
+// re-rendered the editor and rebuilt the preview request once
+// PER ASSET. Resolutions now coalesce: a burst landing in the
+// same tick notifies once (microtask), and an explicit prepare
+// batch (withBundledUriNotifyBatch) holds the bump until the
+// whole batch settles, however staggered the individual
+// downloadAsync completions are — one version bump, one rebuild.
+let bundledUriNotifyPending = false;
+let bundledUriNotifyScheduled = false;
+let bundledUriNotifyBatchDepth = 0;
 
-function notifyBundledUriResolved(): void {
+function flushBundledUriNotify(force = false): void {
+  // A finishing batch force-flushes even if another batch is
+  // still running: overlapping prepares (editor needed-plates +
+  // panel ambient warm-up) must not hold each other's artwork
+  // hostage — at most one bump per batch completion.
+  if (!bundledUriNotifyPending || (bundledUriNotifyBatchDepth > 0 && !force)) return;
+  bundledUriNotifyPending = false;
   bundledUriVersion += 1;
   for (const listener of bundledUriListeners) listener();
+}
+
+function notifyBundledUriResolved(): void {
+  bundledUriNotifyPending = true;
+  if (bundledUriNotifyBatchDepth > 0 || bundledUriNotifyScheduled) return;
+  bundledUriNotifyScheduled = true;
+  void Promise.resolve().then(() => {
+    bundledUriNotifyScheduled = false;
+    flushBundledUriNotify();
+  });
+}
+
+/** Run an async prepare as one notification batch: URI
+ *  resolutions inside it mark the version dirty but subscribers
+ *  hear about it once per batch completion, not per asset. */
+async function withBundledUriNotifyBatch<T>(run: () => Promise<T>): Promise<T> {
+  bundledUriNotifyBatchDepth += 1;
+  try {
+    return await run();
+  } finally {
+    bundledUriNotifyBatchDepth -= 1;
+    flushBundledUriNotify(true);
+  }
 }
 
 /** Resolve one bundled asset module (still or video) to its local
@@ -1614,50 +1658,114 @@ export async function prepareBundledBackgroundAssets(): Promise<void> {
     if (entry.videoVertical !== undefined) moduleIds.add(entry.videoVertical);
     if (entry.videoHorizontal !== undefined) moduleIds.add(entry.videoHorizontal);
   }
-  await Promise.all([...moduleIds].map((id) => resolveBundledAssetUri(id)));
+  // One batched version bump for the whole ambient set, never
+  // one rebuild per resolved plate. (Editor open no longer
+  // calls this at all — it prepares only the plates its cut
+  // actually uses via prepareBundledBackgroundAssetsForTakes;
+  // this remains the Mask panel / Export warm-up.)
+  await withBundledUriNotifyBatch(() =>
+    Promise.all([...moduleIds].map((id) => resolveBundledAssetUri(id))),
+  );
 }
 
 /**
- * Pre-resolve the bundled artwork THIS PROJECT actually uses —
- * every catalog entry named by a take's background (poster or
- * ambient location), all aspect/animate variants of those few
- * entries only, never the whole catalog. Editor open calls this
- * so the preview's first build already carries real artwork
- * URIs instead of the gradient bridge, and an aspect/animate
- * flip never re-enters the fallback. Returns the labels whose
- * artwork failed to resolve: the caller names them in a visible
- * error (preview chip; export stops outright via
+ * Pre-resolve the bundled artwork the preview actually needs —
+ * catalog entries named by the given takes' backgrounds (poster
+ * or ambient location), never the whole catalog. The editor
+ * passes `takeIds` (only the takes in the current cut) and
+ * `aspect`, so exactly ONE module per plate resolves: the
+ * aspect+animate variant backgroundRequestForTake will send.
+ * The other orientation / animate-off still stays untouched
+ * until an aspect or animate flip actually needs it (the
+ * editor re-runs this then; bundledAssetUriSync also kicks on
+ * demand). Without `aspect` every variant of each used entry
+ * resolves (legacy callers/tests that flip aspect against the
+ * cache). Returns the labels whose needed artwork failed to
+ * resolve: the caller names them in a visible error (preview
+ * chip; export stops outright via
  * resolveBundledBackgroundArtworkForRequest) — a missing asset
  * is never a silent gradient. User-media plates (uri set) and
  * gradient-only entries are skipped. Safe to call repeatedly;
- * resolution is cached/deduped and failures retry next call.
+ * resolution is cached/deduped, failures retry next call, and
+ * subscribers get ONE batched version bump for the whole set.
  */
 export async function prepareBundledBackgroundAssetsForTakes(
   takes: readonly Take[],
+  options: {
+    /** Output aspect: resolve only the variant it renders. */
+    aspect?: AspectRatioId;
+    /** Restrict to these takes (the editor's current cut). */
+    takeIds?: readonly string[];
+    /** Extra catalog plates the cut renders without a take
+     *  background naming them (forced-mask default poster). */
+    catalogIds?: readonly string[];
+  } = {},
 ): Promise<string[]> {
-  const entries = new Map<string, BackgroundCatalogEntry>();
+  const wanted = options.takeIds ? new Set(options.takeIds) : null;
+  const plates = new Map<string, { entry: BackgroundCatalogEntry; moduleIds: Set<number> }>();
   for (const take of takes) {
+    if (wanted && !wanted.has(take.id)) continue;
     const bg = resolveTakeEffects(take).background;
     if (!bg || bg.uri) continue;
     const entry = catalogEntryById(
       bg.kind === 'location' ? bg.locationId : bg.kind === 'poster' ? bg.posterId : undefined,
     );
-    if (entry) entries.set(entry.id, entry);
-  }
-  const unresolved: string[] = [];
-  await Promise.all(
-    [...entries.values()].map(async (entry) => {
-      const moduleIds = [
+    if (!entry) continue;
+    let plate = plates.get(entry.id);
+    if (!plate) {
+      plate = { entry, moduleIds: new Set<number>() };
+      plates.set(entry.id, plate);
+    }
+    if (options.aspect === undefined) {
+      for (const id of [
         entry.image,
         entry.imageHorizontal,
         entry.video,
         entry.videoVertical,
         entry.videoHorizontal,
-      ].filter((id): id is number => id !== undefined);
-      if (moduleIds.length === 0) return;
-      const uris = await Promise.all(moduleIds.map((id) => resolveBundledAssetUri(id)));
-      if (uris.some((uri) => !uri)) unresolved.push(entry.label);
-    }),
+      ]) {
+        if (id !== undefined) plate.moduleIds.add(id);
+      }
+    } else {
+      // The exact module the request builder sends for this
+      // plate (animate-off loop = still variant, wide aspect =
+      // horizontal variant) — nothing else materialises.
+      const animate = bg.kind !== 'poster' || posterAnimationOn(bg.poster);
+      const moduleId = backgroundModuleForAspect(entry, options.aspect, animate);
+      if (moduleId !== undefined) plate.moduleIds.add(moduleId);
+    }
+  }
+  for (const catalogId of options.catalogIds ?? []) {
+    const entry = catalogEntryById(catalogId);
+    if (!entry || plates.has(entry.id)) continue;
+    const moduleIds = new Set<number>();
+    if (options.aspect === undefined) {
+      for (const id of [
+        entry.image,
+        entry.imageHorizontal,
+        entry.video,
+        entry.videoVertical,
+        entry.videoHorizontal,
+      ]) {
+        if (id !== undefined) moduleIds.add(id);
+      }
+    } else {
+      const moduleId = backgroundModuleForAspect(entry, options.aspect, true);
+      if (moduleId !== undefined) moduleIds.add(moduleId);
+    }
+    plates.set(entry.id, { entry, moduleIds });
+  }
+  const unresolved: string[] = [];
+  await withBundledUriNotifyBatch(() =>
+    Promise.all(
+      [...plates.values()].map(async ({ entry, moduleIds }) => {
+        if (moduleIds.size === 0) return;
+        const uris = await Promise.all(
+          [...moduleIds].map((id) => resolveBundledAssetUri(id)),
+        );
+        if (uris.some((uri) => !uri)) unresolved.push(entry.label);
+      }),
+    ),
   );
   return unresolved.sort();
 }
@@ -1698,29 +1806,33 @@ export async function resolveBundledBackgroundArtworkForRequest(
 ): Promise<{ request: CompositeRequest; unresolvedLabels: string[] }> {
   const unresolved = new Set<string>();
   let changed = false;
-  const clips = await Promise.all(
-    request.clips.map(async (clip) => {
-      const bg = clip.background;
-      if (!bg || bg.uri) return clip;
-      const entry = catalogEntryById(bg.catalogId);
-      // The aspect+animate-appropriate module, exactly what
-      // backgroundRequestForTake would have sent — never the
-      // picker still in place of a playing loop, and never the
-      // video file for a frozen (animate-off) loop poster.
-      const moduleId = backgroundModuleForAspect(
-        entry,
-        request.aspect,
-        bg.poster?.animate !== false,
-      );
-      if (!entry || moduleId === undefined) return clip;
-      const uri = await resolveBundledAssetUri(moduleId);
-      if (!uri) {
-        unresolved.add(entry.label);
-        return clip;
-      }
-      changed = true;
-      return { ...clip, background: { ...bg, uri } };
-    }),
+  // Batched: resolving the request's plates bumps subscribers
+  // once at the end, not once per clip artwork.
+  const clips = await withBundledUriNotifyBatch(() =>
+    Promise.all(
+      request.clips.map(async (clip) => {
+        const bg = clip.background;
+        if (!bg || bg.uri) return clip;
+        const entry = catalogEntryById(bg.catalogId);
+        // The aspect+animate-appropriate module, exactly what
+        // backgroundRequestForTake would have sent — never the
+        // picker still in place of a playing loop, and never the
+        // video file for a frozen (animate-off) loop poster.
+        const moduleId = backgroundModuleForAspect(
+          entry,
+          request.aspect,
+          bg.poster?.animate !== false,
+        );
+        if (!entry || moduleId === undefined) return clip;
+        const uri = await resolveBundledAssetUri(moduleId);
+        if (!uri) {
+          unresolved.add(entry.label);
+          return clip;
+        }
+        changed = true;
+        return { ...clip, background: { ...bg, uri } };
+      }),
+    ),
   );
   return {
     request: changed ? { ...request, clips } : request,
@@ -1728,9 +1840,11 @@ export async function resolveBundledBackgroundArtworkForRequest(
   };
 }
 
-/** Version counter that bumps each time a bundled background URI
- *  resolves. Editor/Export include it in their request-memo deps
- *  so a gradient-fallback build rebuilds with the real artwork. */
+/** Version counter that bumps once per BATCH of bundled
+ *  background URI resolutions (see notifyBundledUriResolved).
+ *  Editor/Export include it in their request-memo deps so a
+ *  gradient-fallback build rebuilds with the real artwork —
+ *  once for the whole set, not once per plate. */
 export function useBundledBackgroundAssetsVersion(): number {
   return useSyncExternalStore(
     (listener) => {

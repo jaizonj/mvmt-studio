@@ -4,7 +4,8 @@
  * Covers docs/TRANSITION-ENGINE.md §11 (unit half) and the showcase
  * contract in docs/TRANSITION-SHOWCASE.md:
  *  - catalog completeness: 18 classic + 14 music-native = 32, plus
- *    the 2 masked-native entries (34 total), every field sane;
+ *    the 2 masked-native entries (34 shipped), plus the 20
+ *    creative designed entries (54 total), every field sane;
  *  - progress params at 0 / 0.5 / 1 for every entry (easing +
  *    envelope endpoints are identity — no bleed, no flicker);
  *  - duration + param clamping, handle clamping;
@@ -43,6 +44,7 @@ const {
   resolveBackgroundMode,
   SHIPPED_TRANSITION_IDS,
   DESIGNED_TRANSITION_IDS,
+  CREATIVE_TRANSITION_IDS,
   isTransitionShipped,
   inertTransitionParams,
   transitionStatusNote,
@@ -76,28 +78,43 @@ const EXPECTED_CLASSIC = [
   'cross-dissolve', 'dip', 'whip-pan', 'zoom-blur', 'spin', 'slide', 'push',
   'wipe', 'iris', 'glitch', 'rgb-split', 'film-burn', 'light-leak',
   'morph-warp', 'kaleidoscope', 'pixelate', 'swirl', 'page-curl',
+  // Creative designed batch 2026-12-26, in catalog order.
+  'photo-polaroid', 'photo-stamp', 'photo-stack', 'torn-paper', 'sticker-peel',
 ];
 const EXPECTED_MUSIC = [
   'beat-drop-zoom', 'bass-shake', 'lyric-swipe', 'strobe-cut', 'vinyl-spin',
   'tape-rewind', 'neon-trail', 'mirror-flip', 'prism-split', 'echo-ghost',
   'tempo-ramp', 'flash-burst', 'split-wipe', 'shutter',
+  'scribble-wipe', 'inset-zoom', 'chalk-sketch', 'ink-splash',
+  'halftone-dissolve', 'mirror-shard', 'film-strip',
 ];
-const EXPECTED_MASKED = ['occlusion-wipe', 'location-jump-cut'];
+const EXPECTED_MASKED = [
+  'occlusion-wipe', 'location-jump-cut',
+  'outline-flash', 'hearts-burst', 'freeze-ghost', 'clone-split',
+  'silhouette', 'neon-trace', 'spray-stencil', 'echo-step-print',
+];
+const EXPECTED_CREATIVE = [
+  'outline-flash', 'hearts-burst', 'freeze-ghost', 'scribble-wipe',
+  'clone-split', 'inset-zoom', 'silhouette', 'photo-polaroid',
+  'photo-stamp', 'photo-stack', 'torn-paper', 'sticker-peel',
+  'chalk-sketch', 'ink-splash', 'halftone-dissolve', 'neon-trace',
+  'mirror-shard', 'film-strip', 'spray-stencil', 'echo-step-print',
+];
 
 // ---------------------------------------------------------------------------
 // Catalog completeness
 // ---------------------------------------------------------------------------
 
-test('catalog: exactly 32 classic+music entries, plus 2 masked-native (34 total)', () => {
+test('catalog: 34 shipped entries plus 20 creative designed (54 total)', () => {
   const byFamily = (family) => TRANSITION_CATALOG.filter((e) => e.family === family).map((e) => e.id);
   assert.deepEqual(byFamily('classic'), EXPECTED_CLASSIC);
   assert.deepEqual(byFamily('music'), EXPECTED_MUSIC);
   assert.deepEqual(byFamily('masked'), EXPECTED_MASKED);
-  assert.equal(EXPECTED_CLASSIC.length + EXPECTED_MUSIC.length, 32);
-  assert.equal(TRANSITION_CATALOG.length, 34);
+  assert.deepEqual([...CREATIVE_TRANSITION_IDS], EXPECTED_CREATIVE);
+  assert.equal(TRANSITION_CATALOG.length, 54);
   const ids = TRANSITION_CATALOG.map((e) => e.id);
   assert.equal(new Set(ids).size, ids.length, 'ids are unique');
-  assert.equal(TRANSITION_BY_ID.size, 34);
+  assert.equal(TRANSITION_BY_ID.size, 54);
   for (const id of ids) assert.equal(getTransition(id).id, id);
   assert.throws(() => getTransition('nope'));
   assert.equal(isTransitionId('whip-pan'), true);
@@ -159,7 +176,7 @@ test('catalog: every entry is complete and internally consistent', () => {
   }
 });
 
-test('catalog: 34 shipped (kernel+routing audited); legacy kinds alias', () => {
+test('catalog: 34 shipped + 20 designed (kernel+routing audited); legacy kinds alias', () => {
   // 2026-12-24 audit: core 15 + occlusion/location in
   // Transitions.swift, creative 15 in TransitionCreative.swift,
   // all routed via transitionInStyleKind. Status must stay
@@ -171,7 +188,10 @@ test('catalog: 34 shipped (kernel+routing audited); legacy kinds alias', () => {
   const shipped = TRANSITION_CATALOG.filter((e) => e.kernelStatus === 'shipped').map((e) => e.id);
   assert.equal(shipped.length, 34);
   assert.deepEqual([...SHIPPED_TRANSITION_IDS].sort(), [...shipped].sort());
-  assert.deepEqual(DESIGNED_TRANSITION_IDS, []);
+  // Creative batch: designed until Swift kernels + routing are
+  // audited. Flipping one to shipped must update this list, its
+  // nativeParams, and the Auto eligibility count below together.
+  assert.deepEqual([...DESIGNED_TRANSITION_IDS], EXPECTED_CREATIVE);
   for (const e of TRANSITION_CATALOG) {
     assert.equal(isTransitionShipped(e.id), e.kernelStatus === 'shipped', e.id);
   }
@@ -199,22 +219,44 @@ test('catalog: 34 shipped (kernel+routing audited); legacy kinds alias', () => {
     }
   }
   const inert = Object.fromEntries(
-    TRANSITION_CATALOG.filter((e) => inertTransitionParams(e).length > 0).map((e) => [
-      e.id,
-      inertTransitionParams(e),
-    ]),
+    TRANSITION_CATALOG.filter(
+      (e) => e.kernelStatus === 'shipped' && inertTransitionParams(e).length > 0,
+    ).map((e) => [e.id, inertTransitionParams(e)]),
   );
   assert.deepEqual(inert, {
     'lyric-swipe': ['followLyric'],
     'location-jump-cut': ['holdPerson'],
   });
+  // Designed kinds: no native params read yet, so every catalog
+  // param is inert (picker exposes none) and the fallback is a
+  // shipped kind the PREVIEW note discloses by name.
+  for (const id of EXPECTED_CREATIVE) {
+    const def = getTransition(id);
+    assert.deepEqual(def.nativeParams, [], `${id}: no native params yet`);
+    assert.deepEqual(
+      inertTransitionParams(def),
+      def.params.map((param) => param.key),
+      `${id}: all params inert until kernel ships`,
+    );
+    assert.ok(isTransitionShipped(def.fallbackId), `${id}: fallback shipped`);
+    assert.equal(
+      transitionStatusNote(def),
+      `Preview — renders as ${getTransition(def.fallbackId).name} until its kernel ships.`,
+      `${id}: PREVIEW note discloses fallback`,
+    );
+    assert.ok(def.params.length >= 2, `${id}: param contract present`);
+  }
   // Conditional kinds disclose; plain kinds need no note.
   assert.match(transitionStatusNote(getTransition('occlusion-wipe')), /person/);
   assert.match(transitionStatusNote(getTransition('location-jump-cut')), /background/);
   assert.equal(transitionStatusNote(getTransition('wipe')), undefined);
-  // Auto eligibility is the shipped set (crossfade spelling);
-  // the per-boundary rotation is a shipped subset.
+  // Scored-Auto eligibility is the shipped set (crossfade
+  // spelling) — designed kinds are never scorer picks; the
+  // per-boundary rotation is a shipped subset.
   assert.equal(AUTO_DEFAULT_KINDS.length, 34);
+  for (const id of EXPECTED_CREATIVE) {
+    assert.ok(!AUTO_DEFAULT_KINDS.includes(id), `${id} not scorer-eligible`);
+  }
   assert.ok(AUTO_DEFAULT_KINDS.includes('crossfade'));
   assert.ok(!AUTO_DEFAULT_KINDS.includes('cross-dissolve'));
   for (const kind of AUTO_ROTATION_KINDS) assert.ok(isTransitionShipped(kind), kind);
@@ -246,6 +288,59 @@ test('catalog: masked-native entries carry their mask/background contract', () =
       ['continuity', 'with-clip'],
       `${id}: frame-only background modes`,
     );
+  }
+});
+
+test('creative batch: mask/background contract, resolve + per-cut override sanitize', () => {
+  // Masked creative kinds read the person on either side and
+  // default to continuity; frame-graphic kinds are frame-only.
+  for (const id of ['outline-flash', 'hearts-burst', 'freeze-ghost', 'clone-split',
+    'silhouette', 'neon-trace', 'spray-stencil', 'echo-step-print']) {
+    const def = getTransition(id);
+    assert.equal(def.family, 'masked', id);
+    assert.equal(def.maskNeed, 'either', id);
+    assert.equal(def.gpuTier, 'mask', id);
+    assert.equal(def.defaultBackgroundMode, 'continuity', id);
+    assert.match(def.renderNote, /person/, `${id}: no-person degradation disclosed`);
+  }
+  for (const id of ['scribble-wipe', 'photo-polaroid', 'photo-stamp', 'photo-stack',
+    'torn-paper', 'sticker-peel', 'chalk-sketch', 'ink-splash',
+    'halftone-dissolve', 'mirror-shard', 'film-strip']) {
+    assert.deepEqual(
+      [...getTransition(id).backgroundModes].sort(),
+      ['continuity', 'with-clip'],
+      `${id}: frame-only background modes`,
+    );
+    assert.equal(getTransition(id).maskNeed, 'none', id);
+  }
+  assert.equal(getTransition('inset-zoom').maskNeed, 'none');
+  // Every creative kind resolves deterministically with complete
+  // default params, and a stored per-cut override (non-default
+  // param + locked) sanitises through the existing EDL mechanism
+  // exactly like a shipped kind — sparse, clamped, locked kept.
+  for (const id of EXPECTED_CREATIVE) {
+    const def = getTransition(id);
+    const a = resolveTransition({ kind: id, durationFrames: def.defaultDurationFrames, seed: 7 });
+    const b = resolveTransition({ kind: id, durationFrames: def.defaultDurationFrames, seed: 7 });
+    assert.deepEqual(a, b, `${id}: deterministic resolve`);
+    assert.equal(a.seed, 7, id);
+    const numeric = def.params.find((param) => param.kind === 'number');
+    const stored = sanitizeTransitionIn({
+      kind: id,
+      durationFrames: def.defaultDurationFrames,
+      params: { [numeric.key]: numeric.max + 100 },
+      locked: true,
+    });
+    assert.equal(stored.kind, id, `${id}: override kind kept`);
+    assert.equal(stored.locked, true, `${id}: override lock kept`);
+    assert.deepEqual(
+      stored.params,
+      numeric.max === numeric.default ? undefined : { [numeric.key]: numeric.max },
+      `${id}: override param clamped sparse`,
+    );
+    // Default-valued params drop back to sparse (no override noise).
+    const plain = sanitizeTransitionIn({ kind: id, durationFrames: def.defaultDurationFrames });
+    assert.deepEqual(plain, { kind: id, durationFrames: def.defaultDurationFrames }, id);
   }
 });
 
@@ -1224,7 +1319,15 @@ test('inspector: every primary numeric param is slider-ready or universal-owned'
   for (const entry of TRANSITION_CATALOG) {
     for (const spec of entry.params) {
       if (spec.kind !== 'number' || !spec.primary) continue;
-      assert.ok(entry.nativeParams.includes(spec.key), `${entry.id}.${spec.key} primary but inert`);
+      // Shipped: a primary param must be native-read or it is an
+      // inert slider. Designed: primary marks the future kernel
+      // contract; the inspector renders only nativeParams (none
+      // yet), so no slider exists until the kind ships.
+      if (entry.kernelStatus === 'shipped') {
+        assert.ok(entry.nativeParams.includes(spec.key), `${entry.id}.${spec.key} primary but inert`);
+      } else {
+        assert.deepEqual(entry.nativeParams, [], `${entry.id} designed: no native params`);
+      }
       if (spec.key === 'intensity' || spec.key === 'blur') continue;
       sliderParams += 1;
       assert.ok(Number.isFinite(spec.min) && Number.isFinite(spec.max) && spec.max > spec.min,
@@ -1306,7 +1409,7 @@ test('preview parity: every catalog kind reaches the preview request + native ro
   assert.match(moduleSwift, /avTry \{ videoComposition\.instructions = instructions \}/,
     'instructions reassigned after final field mutation (copy-on-set)');
 
-  assert.equal(TRANSITION_CATALOG.length, 34);
+  assert.equal(TRANSITION_CATALOG.length, 54);
   for (const entry of TRANSITION_CATALOG) {
     const edl = makeEdl([
       { id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 180 },

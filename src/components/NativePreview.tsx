@@ -89,6 +89,29 @@ const PREVIEW_MIN_FRAME_RATE = 60;
 const PREVIEW_MAX_CANVAS_PIXELS = 1080 * 1920;
 const PREVIEW_MAX_CANVAS_EDGE = 1920;
 
+/**
+ * Rebuild debounce (2026-12-26 P0): rapid edits (mask/transition/
+ * effect sliders) each changed requestKey and fired a native
+ * createPreview immediately, so several masked compositions built
+ * CONCURRENTLY — the crash/lag. Rebuilds are now serialized
+ * latest-only (see the build queue in the component): an edit
+ * burst coalesces for this long, a superseded pending build never
+ * starts, and at most ONE createPreview is ever in flight. The
+ * first build is exempt (nothing to coalesce, no frame to keep),
+ * so opening the editor still shows a preview immediately.
+ * Quality is untouched: previewRenderRequest still floors at
+ * 60fps with the full canvas budget above.
+ */
+export const PREVIEW_REBUILD_DEBOUNCE_MS = 180;
+
+interface PendingPreviewBuild {
+  /** Monotonic schedule sequence; only the latest may apply. */
+  seq: number;
+  request: CompositeRequest;
+  /** Earliest start (schedule time + debounce; first build: now). */
+  readyAt: number;
+}
+
 export function previewRenderRequest(
   request: CompositeRequest,
   canvasScale = 1,
@@ -203,6 +226,15 @@ export const NativePreview = memo(
   const lastPositionRef = useRef(0);
   const builtOnceRef = useRef(false);
   const buildingRef = useRef(false);
+  const pausedRef = useRef(paused);
+  // Serialized latest-only build queue (P0 above). All queue state
+  // lives in refs: scheduling a build must not re-render, and the
+  // timer/in-flight callbacks below close over stable refs only.
+  const mountedRef = useRef(true);
+  const buildSeqRef = useRef(0);
+  const pendingBuildRef = useRef<PendingPreviewBuild | null>(null);
+  const buildInFlightRef = useRef(false);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     onProgressRef.current = onProgress;
     onStatusRef.current = onStatus;
@@ -216,67 +248,180 @@ export const NativePreview = memo(
   // frame visible while the new composition builds async, then
   // swap in and emit 'ready'. Stale preview is never presented as
   // current: the editor shows an Updating indicator until ready.
+  //
+  // 2026-12-26 P0: that fired one createPreview per edit, so a
+  // slider drag built masked compositions concurrently (crash/lag;
+  // the old alive-flag only discarded results AFTER they finished).
+  // Builds are now a serialized latest-only queue:
+  //  - 180ms debounce: a burst coalesces into one build, and each
+  //    new edit overwrites the pending job, so a superseded build
+  //    is cancelled before it ever reaches native code.
+  //  - At most one createPreview in flight: an edit made during a
+  //    build waits as the single pending job (its debounce runs
+  //    concurrently, so a long build adds no extra delay).
+  //  - Stale in-flight builds cannot be aborted natively (no cancel
+  //    API), so on completion a superseded result is released
+  //    immediately — never swapped in, never emits ready/error,
+  //    never clears the loading state the newer build still owns.
+  //  - 'loading' is emitted on the idle->building transition at
+  //    schedule time (before the debounce) and held until the
+  //    LATEST build settles, so the Updating indicator never
+  //    flickers or clears mid-burst.
+  const clearDebounceTimer = () => {
+    if (debounceTimerRef.current !== null) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+  };
+
+  const startPendingBuild = async (): Promise<void> => {
+    if (!mountedRef.current || buildInFlightRef.current) return;
+    const job = pendingBuildRef.current;
+    if (!job) return;
+    pendingBuildRef.current = null;
+    buildInFlightRef.current = true;
+    const isStale = () => !mountedRef.current || job.seq !== buildSeqRef.current;
+    try {
+      const canvasScale = await previewCanvasScale();
+      // Superseded while resolving the tier: skip the native build
+      // entirely instead of building a composition nobody wants.
+      if (isStale()) return;
+      // Release the old preview BEFORE rebuilding when paused: the
+      // user is not watching motion, so a black frame under the
+      // Updating indicator is safe, and freeing the old masked
+      // composition first means two never coexist. Awaited, so the
+      // memory is actually back before createPreview allocates.
+      // While PLAYING the old preview keeps playing (smooth, no
+      // black flash) and is released after the swap below — still
+      // at most old + one building, never a concurrent pile-up.
+      if (pausedRef.current && previewIdRef.current) {
+        const previousId = previewIdRef.current;
+        previewIdRef.current = null;
+        setPreviewId(null);
+        await releasePreview(previousId).catch(() => undefined);
+        if (isStale()) return;
+      }
+      const id = await createPreview({
+        ...previewRenderRequest(job.request, canvasScale),
+        ...(compareRef.current ? { previewCompare: compareRef.current } : {}),
+        ...(posterMorphRef.current
+          ? { previewPosterMorph: posterMorphRef.current }
+          : {}),
+      });
+      if (isStale()) {
+        // Cancelled in effect: free it, keep loading for the newer
+        // pending build (kicked in finally), touch nothing visible.
+        await releasePreview(id).catch(() => undefined);
+        return;
+      }
+      const previousId = previewIdRef.current;
+      previewIdRef.current = id;
+      setPreviewId(id);
+      if (previousId && previousId !== id) {
+        void releasePreview(previousId).catch(() => undefined);
+      }
+      if (builtOnceRef.current && lastPositionRef.current > 0) {
+        void seekPreview(id, lastPositionRef.current).catch(() => undefined);
+      }
+      builtOnceRef.current = true;
+      buildingRef.current = false;
+      onStatusRef.current?.('ready');
+    } catch {
+      // A stale build's failure is not the user's error: the newer
+      // pending build still owns the loading state and the verdict.
+      if (!isStale()) {
+        buildingRef.current = false;
+        // Keep the working frame if we have one; only a build with
+        // no surviving preview (first build, or old released while
+        // paused) replaces preview with the fallback.
+        if (!previewIdRef.current) setFailed(true);
+        onStatusRef.current?.('error');
+      }
+    } finally {
+      buildInFlightRef.current = false;
+      // Latest-only pending, debounce already accounted: start it
+      // now if its window elapsed during this build, else arm the
+      // timer for the remainder.
+      // Assertion widens past TS narrowing the ref to null from
+      // the assignment at the top of this function — scheduling
+      // (another closure) may have set a pending job since.
+      const pending = pendingBuildRef.current as PendingPreviewBuild | null;
+      if (mountedRef.current && pending) {
+        const delay = Math.max(0, pending.readyAt - Date.now());
+        clearDebounceTimer();
+        debounceTimerRef.current = setTimeout(() => {
+          debounceTimerRef.current = null;
+          void startPendingBuild();
+        }, delay);
+      }
+    }
+  };
+
   useEffect(() => {
     if (!isCompositorAvailable()) return;
-    let alive = true;
+    mountedRef.current = true;
+    const seq = ++buildSeqRef.current;
     setFailed(false);
-    buildingRef.current = true;
-    onStatusRef.current?.('loading');
-    void (async () => {
-      try {
-        const canvasScale = await previewCanvasScale();
-        if (!alive) return;
-        const id = await createPreview({
-          ...previewRenderRequest(request, canvasScale),
-          ...(compareRef.current ? { previewCompare: compareRef.current } : {}),
-          ...(posterMorphRef.current
-            ? { previewPosterMorph: posterMorphRef.current }
-            : {}),
-        });
-        if (!alive) {
-          void releasePreview(id).catch(() => undefined);
-          return;
-        }
-        const previousId = previewIdRef.current;
-        previewIdRef.current = id;
-        setPreviewId(id);
-        if (previousId && previousId !== id) {
-          void releasePreview(previousId).catch(() => undefined);
-        }
-        if (builtOnceRef.current && lastPositionRef.current > 0) {
-          void seekPreview(id, lastPositionRef.current).catch(() => undefined);
-        }
-        builtOnceRef.current = true;
-        buildingRef.current = false;
-        onStatusRef.current?.('ready');
-      } catch {
-        if (alive) {
-          buildingRef.current = false;
-          // Keep the working frame if we have one; only a first
-          // build failure replaces preview with the fallback.
-          if (!previewIdRef.current) setFailed(true);
-          onStatusRef.current?.('error');
-        }
-      }
-    })();
-    return () => {
-      alive = false;
+    if (!buildingRef.current) {
+      buildingRef.current = true;
+      onStatusRef.current?.('loading');
+    }
+    // First build (or retry after a failed first build) starts
+    // immediately; every rebuild debounces. Overwriting the
+    // pending job is the cancellation of the superseded edit.
+    const isFirstBuild =
+      !builtOnceRef.current &&
+      !buildInFlightRef.current &&
+      !pendingBuildRef.current &&
+      !previewIdRef.current;
+    pendingBuildRef.current = {
+      seq,
+      request,
+      readyAt: Date.now() + (isFirstBuild ? 0 : PREVIEW_REBUILD_DEBOUNCE_MS),
     };
+    clearDebounceTimer();
+    if (!buildInFlightRef.current) {
+      debounceTimerRef.current = setTimeout(
+        () => {
+          debounceTimerRef.current = null;
+          void startPendingBuild();
+        },
+        isFirstBuild ? 0 : PREVIEW_REBUILD_DEBOUNCE_MS,
+      );
+    }
+    // No cleanup: the queue refs own the lifecycle. A requestKey
+    // change supersedes via the next schedule above; unmount
+    // teardown is the effect below. (Cancelling here would kill
+    // the pending job the next effect is about to replace anyway,
+    // and must never cancel the in-flight build's bookkeeping.)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requestKey, qualityMode]);
 
-  // Release on unmount only (rebuilds swap, above).
-  useEffect(
-    () => () => {
+  // Release on unmount only (rebuilds swap, above). Also cancels
+  // the pending job/timer and invalidates any in-flight build,
+  // whose completion then releases its own id (isStale path) —
+  // serialization holds even across a StrictMode remount, where
+  // the build effect above re-schedules as the new latest job.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      buildSeqRef.current += 1;
+      pendingBuildRef.current = null;
+      buildingRef.current = false;
+      clearDebounceTimer();
       const id = previewIdRef.current;
       previewIdRef.current = null;
       if (id) void releasePreview(id).catch(() => undefined);
-    },
-    [],
-  );
+    };
+  }, []);
 
-  // Play/pause follows the prop — a control, not a rebuild.
+  // Play/pause follows the prop — a control, not a rebuild. The
+  // ref copy is read at build start (after the debounce), so a
+  // pause-then-edit in the same render still releases the old
+  // preview before rebuilding.
   useEffect(() => {
+    pausedRef.current = paused;
     if (previewId) void setPreviewPaused(previewId, paused).catch(() => undefined);
   }, [previewId, paused]);
 

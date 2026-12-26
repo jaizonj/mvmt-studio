@@ -14,6 +14,10 @@ const {
   PERSON_RENDER_MODES,
   PERSON_EFFECT_MODES,
   PERSON_RENDER_MODE_META,
+  ARTISTIC_EFFECT_MODES,
+  isArtisticEffectMode,
+  artisticEffectSpec,
+  MASK_TAB_EFFECT_GROUPS,
   NEW_OUTLINE_EFFECT_MODES,
   INSET_EFFECT_MODES,
   CLONE_EFFECT_MODES,
@@ -172,6 +176,11 @@ test('mode list: normal + exactly the effect modes, meta covers all', () => {
     'recursive-inset', 'inset-clone',
     // Clone effects (2026-12-26 clone+opacity contract).
     'twin-clone', 'triple-clone', 'mirror-clone',
+    // Standalone artistic effects (2026-12-26 Mask-tab contract).
+    'torn-paper', 'sticker-peel', 'chalk-sketch', 'ink-splash',
+    'halftone-dissolve', 'neon-trace', 'mirror-shard', 'film-strip',
+    'spray-stencil', 'echo-step-print', 'photo-polaroid',
+    'photo-stamp', 'photo-stack', 'outline-flash',
   ]);
   assert.deepEqual(PERSON_RENDER_MODES, ['normal', ...PERSON_EFFECT_MODES]);
   assert.deepEqual(
@@ -209,12 +218,13 @@ test('outline effects: 12 new modes + 2 insets + 5 older outline-capable, native
   assert.deepEqual(INSET_EFFECT_MODES, ['recursive-inset', 'inset-clone']);
   assert.deepEqual(CLONE_EFFECT_MODES, ['twin-clone', 'triple-clone', 'mirror-clone']);
   assert.deepEqual(OUTLINE_EFFECT_MODES, [
+    ...ARTISTIC_EFFECT_MODES,
     ...NEW_OUTLINE_EFFECT_MODES,
     ...INSET_EFFECT_MODES,
     ...CLONE_EFFECT_MODES,
     'neon-outline', 'sticker', 'halftone', 'echo-clone', 'rgb-split',
   ]);
-  assert.equal(OUTLINE_EFFECT_MODES.length, 22);
+  assert.equal(OUTLINE_EFFECT_MODES.length, 36);
   for (const mode of OUTLINE_EFFECT_MODES) assert.ok(isOutlineEffectMode(mode), mode);
   assert.equal(isOutlineEffectMode('silhouette'), false);
   assert.equal(isOutlineEffectMode('normal'), false);
@@ -645,6 +655,7 @@ test('bridge contract: payload keys/modes == Swift record == bridge type', () =>
     ...NEW_OUTLINE_EFFECT_MODES,
     ...INSET_EFFECT_MODES,
     ...CLONE_EFFECT_MODES,
+    ...ARTISTIC_EFFECT_MODES,
   ].sort();
   assert.deepEqual(payloadModes.sort(), expectedPayloadModes, 'payload mode ids');
   for (const mode of swiftModes) {
@@ -798,7 +809,12 @@ test('splatter: deterministic hash, amount is the erosion reach', () => {
 });
 
 test('photo modes keep the filmed pixel as subject colour', () => {
-  for (const mode of ['neon-outline', 'rgb-split', 'ink-splatter', 'sticker', 'echo-clone']) {
+  for (const mode of [
+    'neon-outline', 'rgb-split', 'ink-splatter', 'sticker', 'echo-clone',
+    'torn-paper', 'sticker-peel', 'ink-splash', 'neon-trace',
+    'mirror-shard', 'film-strip', 'photo-polaroid', 'photo-stamp',
+    'photo-stack', 'outline-flash',
+  ]) {
     const cfg = PERSON_RENDER_DEFAULTS[mode];
     assert.equal(subjectColorHex(cfg, 1, 0, 0), '#FF0000', mode);
     assert.equal(subjectMixFactor(cfg, 1, 1, 1), 0, mode);
@@ -894,4 +910,90 @@ test('clone effects: defaults, pinned copy count, geometry, payload aliases', ()
   assert.ok(Math.abs(mirror[0].opacity - 0.2) < 1e-9);
   assert.deepEqual(clonePersonLayers(PERSON_RENDER_DEFAULTS['echo-clone']), []);
   assert.deepEqual(clonePersonLayers(PERSON_RENDER_DEFAULTS.normal), []);
+});
+
+test('artistic effects: 14 standalone Mask-tab modes, payload = JS id, filmed', () => {
+  assert.deepEqual(ARTISTIC_EFFECT_MODES, [
+    'torn-paper', 'sticker-peel', 'chalk-sketch', 'ink-splash',
+    'halftone-dissolve', 'neon-trace', 'mirror-shard', 'film-strip',
+    'spray-stencil', 'echo-step-print', 'photo-polaroid',
+    'photo-stamp', 'photo-stack', 'outline-flash',
+  ]);
+  // Already-present families stay single copies in the Mask list.
+  for (const mode of [
+    'hearts', 'freeze-ghost', 'scribble', 'twin-clone', 'triple-clone',
+    'mirror-clone', 'recursive-inset', 'inset-clone', 'silhouette-flash',
+  ]) {
+    assert.equal(
+      OUTLINE_EFFECT_MODES.filter((m) => m === mode).length, 1, mode);
+  }
+  assert.equal(new Set(OUTLINE_EFFECT_MODES).size, OUTLINE_EFFECT_MODES.length);
+  // Groups: artistic / outline / clone & inset, union = Mask list.
+  assert.deepEqual(MASK_TAB_EFFECT_GROUPS.map((g) => g.title),
+    ['Artistic', 'Outline', 'Clone & inset']);
+  assert.deepEqual(
+    MASK_TAB_EFFECT_GROUPS.flatMap((g) => [...g.modes]).sort(),
+    [...OUTLINE_EFFECT_MODES].sort(),
+  );
+  assert.deepEqual([...MASK_TAB_EFFECT_GROUPS[0].modes], ARTISTIC_EFFECT_MODES);
+
+  for (const mode of ARTISTIC_EFFECT_MODES) {
+    assert.ok(isArtisticEffectMode(mode), mode);
+    assert.ok(isOutlineEffectMode(mode), `${mode} per-cut over original plate`);
+    const d = PERSON_RENDER_DEFAULTS[mode];
+    assert.deepEqual(sanitizePersonRender({ mode }), d, mode);
+    assert.deepEqual(sanitizePersonRender(d), d, `${mode} idempotent`);
+    const payload = personRenderPayload({ mode });
+    assert.equal(payload.mode, mode, 'native id = JS id');
+    assert.equal(NATIVE_PERSON_RENDER_MODE[mode], mode);
+    assert.equal(payload.filmedSubject, true, mode);
+    assert.equal(payload.hollow, false, mode);
+    assert.equal(payload.color, d.neonColor, `${mode} primary colour`);
+    assert.equal(payload.outlineWidth, d.neonOutlineWidth, mode);
+    assert.equal(
+      personRenderPayload({ mode, neonColor: '#112233' }).color,
+      '#112233', mode);
+    const meta = PERSON_RENDER_MODE_META.find((m) => m.mode === mode);
+    assert.ok(meta && meta.label && meta.blurb, mode);
+    const spec = artisticEffectSpec(d);
+    assert.equal(spec.mode, mode);
+    assert.equal(spec.primaryColor, d.neonColor, mode);
+    assert.equal(spec.intensity, d.splatterAmount, mode);
+    assert.equal(spec.repeats, d.echoCount, mode);
+  }
+  assert.equal(isArtisticEffectMode('hearts'), false);
+  assert.equal(artisticEffectSpec(PERSON_RENDER_DEFAULTS.hearts), null);
+
+  // Alias spot checks native mirrors.
+  assert.equal(PERSON_RENDER_DEFAULTS['torn-paper'].neonColor, '#F4E9D8');
+  assert.ok(PERSON_RENDER_DEFAULTS['sticker-peel'].echoOffsetX > 0, 'peel corner');
+  assert.equal(PERSON_RENDER_DEFAULTS['chalk-sketch'].neonGlowRadius, 0);
+  assert.ok(PERSON_RENDER_DEFAULTS['ink-splash'].splatterScale > 1, 'big droplets');
+  const dissolve = personRenderPayload({ mode: 'halftone-dissolve' });
+  assert.equal(dissolve.paperFill, true);
+  assert.equal(dissolve.highlightColor, '#F4E9D8', 'paper colour');
+  assert.equal(dissolve.halftoneScale, 16);
+  assert.ok(PERSON_RENDER_DEFAULTS['neon-trace'].neonGlowIntensity >= 1);
+  assert.equal(PERSON_RENDER_DEFAULTS['mirror-shard'].echoCount, 6, 'shards');
+  assert.equal(PERSON_RENDER_DEFAULTS['film-strip'].echoCount, 4, 'frames');
+  assert.equal(PERSON_RENDER_DEFAULTS['spray-stencil'].levels, 2);
+  assert.equal(PERSON_RENDER_DEFAULTS['echo-step-print'].echoCount, 5, 'steps');
+  for (const mode of ['photo-polaroid', 'photo-stamp', 'photo-stack']) {
+    const spec = artisticEffectSpec(PERSON_RENDER_DEFAULTS[mode]);
+    assert.ok(spec.intensity > 0.4 && spec.intensity < 0.75, `${mode} print scale`);
+    assert.notEqual(spec.tiltDeg, 0, `${mode} tilt`);
+  }
+  assert.equal(PERSON_RENDER_DEFAULTS['photo-stack'].echoCount, 3, 'stacked prints');
+  assert.ok(PERSON_RENDER_DEFAULTS['outline-flash'].neonGlowRadius >= 40);
+
+  // Tone-derived artistic subjects (swatch math).
+  const chalk = PERSON_RENDER_DEFAULTS['chalk-sketch'];
+  assert.equal(subjectColorHex(chalk, 0, 0, 0), chalk.shadowColor);
+  assert.equal(subjectColorHex(chalk, 1, 1, 1), chalk.highlightColor);
+  const spray = { ...PERSON_RENDER_DEFAULTS['spray-stencil'], softness: 0 };
+  assert.equal(subjectColorHex(spray, 0, 0, 0), spray.shadowColor);
+  assert.equal(subjectColorHex(spray, 1, 1, 1), spray.highlightColor);
+  const hd = PERSON_RENDER_DEFAULTS['halftone-dissolve'];
+  assert.equal(subjectColorHex(hd, 0, 0, 0), hd.halftoneInkColor);
+  assert.equal(subjectColorHex(hd, 1, 1, 1), hd.halftonePaperColor);
 });

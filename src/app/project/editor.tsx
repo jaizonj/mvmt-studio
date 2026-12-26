@@ -2,6 +2,7 @@ import Ionicons from '@expo/vector-icons/Ionicons';
 import { Image } from 'expo-image';
 import { router, useFocusEffect } from 'expo-router';
 import {
+  forwardRef,
   useCallback,
   useEffect,
   useMemo,
@@ -65,7 +66,6 @@ import { applyAutoEffectPreset } from '../../lib/autoEffects';
 import type { PersonRenderConfig } from '../../lib/posterStencil';
 import {
   backgroundRequestForTake,
-  prepareBundledBackgroundAssets,
   prepareBundledBackgroundAssetsForTakes,
   resolveTakeEffects,
   useBundledBackgroundAssetsVersion,
@@ -74,6 +74,7 @@ import {
   withPerTakeLooks,
 } from '../../lib/backgrounds';
 import { previewSizeForAspect, renderCanvasForAspect } from '../../lib/framing';
+import { DEFAULT_MASK_POSTER } from '../../lib/backgroundKinds';
 import { announce } from '../../lib/announce';
 import { hapticImpact, hapticSelection, hapticShuffle, hapticSnap, hapticTick, hapticWarning } from '../../lib/haptics';
 import {
@@ -582,12 +583,15 @@ export default function EditorScreen() {
  * still preparing, preview renders the interim live matte; the
  * chip says so instead of letting it pass as final, and the
  * preview rebuilds onto the precomputed matte when ready
- * (maskStatusKey in the preview key). Own subscription so
+ * (the mask epoch in the preview key). Own subscription so
  * progress ticks re-render only this chip, not the editor.
  */
 function MaskPreparingChip({ takeIds }: { takeIds: readonly string[] }) {
   const states = usePersonMaskStates(takeIds);
-  const preparing = states.filter((s) => s.status === 'preparing');
+  // Idle counts: a required mask queued behind another take has
+  // not started yet, but the preview is still frozen/interim
+  // until it settles — the chip must say so, not stay silent.
+  const preparing = states.filter((s) => s.status === 'preparing' || s.status === 'idle');
   if (preparing.length === 0) return null;
   const progress = Math.min(...preparing.map((s) => s.progress));
   const pausedThermal = preparing.some((s) => s.stage === 'paused-thermal');
@@ -601,6 +605,57 @@ function MaskPreparingChip({ takeIds }: { takeIds: readonly string[] }) {
       </Text>
     </View>
   );
+}
+
+/**
+ * Poster-morph leaf (2026-12-26): the animate-switch morph
+ * amount updates at requestAnimationFrame rate. Subscribing in
+ * EditorWorkspace re-rendered the WHOLE editor (timeline, tab
+ * panel, every section) per morph frame; the subscription now
+ * lives in this leaf, so a morph tick re-renders only the
+ * native preview host it feeds. Layout/props are otherwise the
+ * NativePreview wiring verbatim.
+ */
+const ALL_POSTER_TAKE_IDS: string[] = [];
+const PosterMorphPreview = forwardRef<
+  NativePreviewHandle,
+  Omit<React.ComponentProps<typeof NativePreview>, 'posterMorph'>
+>(function PosterMorphPreview(props, ref) {
+  const posterMorph = usePosterAnimationMorph();
+  return (
+    <NativePreview
+      {...props}
+      ref={ref}
+      posterMorph={
+        posterMorph
+          ? { amount: posterMorph.amount, takeIds: posterMorph.takeIds ?? ALL_POSTER_TAKE_IDS }
+          : null
+      }
+    />
+  );
+});
+
+/**
+ * Cheap preview key (2026-12-26): the old key JSON.stringify'd
+ * the entire composition request (every clip, background,
+ * transition, look) into a multi-KB string on every request
+ * rebuild, and NativePreview compared/carried that string.
+ * The request object is already memo-built per edit, so its
+ * identity IS the change signal: assign each request object a
+ * small monotonic id (WeakMap, so dead requests collect) and
+ * key on id + retry nonce + mask-settled epoch. O(1), short
+ * string, same rebuild semantics for real edits.
+ */
+const previewRequestIds = new WeakMap<object, number>();
+let nextPreviewRequestId = 1;
+function previewKeyFor(request: object, nonce: number, maskEpoch: number): string {
+  let id = previewRequestIds.get(request);
+  if (id === undefined) {
+    id = nextPreviewRequestId;
+    nextPreviewRequestId += 1;
+    previewRequestIds.set(request, id);
+  }
+  return `p${id}#${nonce}#m${maskEpoch}`;
 }
 
 function EditorWorkspace() {
@@ -1947,24 +2002,63 @@ function EditorWorkspace() {
   // version bump rebuilds the preview request so a gradient-
   // fallback build swaps in the real still/loop when it lands.
   const bundledBackgroundAssetsVersion = useBundledBackgroundAssetsVersion();
-  // Pre-resolve bundled artwork on editor open: ambient locations
-  // (first selection) plus every catalog plate this project's
-  // takes actually use, so the preview carries real artwork URIs
-  // instead of the gradient bridge (cached/deduped in
-  // backgrounds.ts; the version bump above rebuilds the preview
-  // when a URI lands). Re-runs when a take's catalog background
-  // changes. A plate that still fails to resolve is NAMED in a
-  // chip over the preview — never a silent gradient (export
-  // stops outright on the same failure).
+  // Pre-resolve ONLY the bundled artwork this preview needs
+  // (2026-12-26): editor open used to resolve the entire ambient
+  // catalog (every location, both orientations, stills) plus
+  // every variant of every take's plate, then rebuild the
+  // preview once per URI that landed. Now: plates of takes in
+  // the current cut only, the single aspect+animate variant the
+  // request builder will send, one batched version bump for the
+  // set (backgrounds.ts). Ambient/poster shelves resolve on
+  // demand when actually picked (bundledAssetUriSync kick +
+  // batched notify; the Mask panel still warms its own shelf).
+  // Re-runs when the cut's takes, a needed plate, its animate
+  // state, or the aspect changes. A needed plate that still
+  // fails to resolve is NAMED in a chip over the preview —
+  // never a silent gradient (export stops outright on the same
+  // failure).
   const [unresolvedArtworkLabels, setUnresolvedArtworkLabels] = useState<string[]>([]);
-  const catalogBackgroundKey = takes
-    .map((t) => t.background?.posterId ?? t.background?.locationId ?? '')
-    .join('|');
+  // Which needed-plate set has finished resolving (success or
+  // named failure). The mask-freeze release below waits for it,
+  // so mask-ready + artwork landing swap in ONE rebuild instead
+  // of matte-first-gradient-then-artwork.
+  const [artworkSettledKey, setArtworkSettledKey] = useState('');
+  const previewTakeIds = useMemo(
+    () => [...new Set((previewEdl?.segments ?? []).map((seg) => seg.takeId))],
+    [previewEdl],
+  );
+  // A forced-mask cut on a plate-less take renders the default
+  // poster — that plate is needed too, though no take names it.
+  const needsDefaultMaskPoster = useMemo(
+    () =>
+      (previewEdl?.segments ?? []).some(
+        (seg) =>
+          seg.maskEnabled === true &&
+          !resolveTakeEffects(takes.find((t) => t.id === seg.takeId)).background,
+      ),
+    [previewEdl, takes],
+  );
+  const catalogBackgroundKey = useMemo(
+    () =>
+      [
+        studio.framing.aspect,
+        needsDefaultMaskPoster ? DEFAULT_MASK_POSTER.posterId : '',
+        ...previewTakeIds.map((id) => {
+          const bg = takes.find((t) => t.id === id)?.background;
+          return `${id}:${bg?.posterId ?? bg?.locationId ?? ''}:${bg?.poster?.animate === false ? 'still' : 'anim'}`;
+        }),
+      ].join('|'),
+    [studio.framing.aspect, needsDefaultMaskPoster, previewTakeIds, takes],
+  );
   useEffect(() => {
-    void prepareBundledBackgroundAssets();
     let alive = true;
-    void prepareBundledBackgroundAssetsForTakes(takes).then((labels) => {
+    void prepareBundledBackgroundAssetsForTakes(takes, {
+      aspect: studio.framing.aspect,
+      takeIds: previewTakeIds,
+      ...(needsDefaultMaskPoster ? { catalogIds: [DEFAULT_MASK_POSTER.posterId] } : {}),
+    }).then((labels) => {
       if (!alive) return;
+      setArtworkSettledKey(catalogBackgroundKey);
       setUnresolvedArtworkLabels((prev) =>
         prev.join('|') === labels.join('|') ? prev : labels,
       );
@@ -1972,8 +2066,9 @@ function EditorWorkspace() {
     return () => {
       alive = false;
     };
-    // catalogBackgroundKey is the takes' catalog-plate identity;
-    // takes itself only supplies the plate ids.
+    // catalogBackgroundKey is the needed plates' identity (cut
+    // takes + plate + animate + aspect); takes/previewTakeIds
+    // only supply the ids it already encodes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [catalogBackgroundKey]);
 
@@ -2053,62 +2148,160 @@ function EditorWorkspace() {
     bundledBackgroundAssetsVersion,
     studio.keyframes,
   ]);
-  // Animate-switch morph (preview ONLY): while the Background
-  // panel switch flips, the amount drives the LIVE native
-  // channel on the existing preview (NativePreview posterMorph
-  // prop -> setPreviewPosterMorph at rAF rate) for still and
-  // loop posters alike — morph frames never enter the request,
-  // so they never rebuild the composition. Export never sees
-  // it: its payload carries the animate bool and plays the
-  // native per-run bloom ramp.
-  const posterMorph = usePosterAnimationMorph();
+  // Animate-switch morph (preview ONLY) is subscribed in the
+  // PosterMorphPreview leaf below — never here: its amount ticks
+  // at rAF rate and must not re-render the whole editor. Morph
+  // frames ride the live native channel, never the request, so
+  // they never rebuild the composition; export never sees them.
   const previewRequest = previewBuild.request;
   const previewMissingTake = previewBuild.missingTakeIds.length > 0;
+
+  // ---- Mask prep: single owner, freeze, rebuild once ----------
   // Person masks this cut reads — backgrounds AND masked
   // transitions (continuity/person-only/occlusion/background-cut)
   // on background-less clips (masking critic P1-1: those were
   // never prepared, so preview+export rendered live Vision
-  // forever). Prepare on any cut change; deduped/queued inside,
-  // cache hits are instant. Export gates on the same set.
+  // forever). Export gates on the same set.
+  //
+  // Enabling a mask used to fire three preview rebuilds: the
+  // background patch itself, the bundled-artwork URI landing,
+  // and each take's mask flipping ready (per-take ready bits in
+  // the preview key) — on top of prep being re-triggered from
+  // the store, the Mask panel, and this screen. This block is
+  // now the editor's single prep owner:
+  //  - it triggers prep ONCE per required set (id+uri identity;
+  //    selection changes no longer re-trigger, and the store /
+  //    panel triggers dedupe onto the same queued job inside
+  //    personMasks — one job per take, whoever asked first);
+  //  - while any required mask is unsettled the preview PAUSES
+  //    and FREEZES on the last settled composition (edits made
+  //    during prep coalesce instead of rebuilding); with no
+  //    prior composition (editor open) the interim live-matte
+  //    preview shows, paused, under the preparing chip;
+  //  - when the whole required set settles (ready, or
+  //    failed/cancelled/deferred — never freeze forever), the
+  //    latest request swaps in with ONE rebuild (mask epoch in
+  //    the key) and playback resumes if it was playing.
   const requiredMaskTakeIds = useMemo(
     () => (previewRequest ? maskRequiredTakeIds(previewRequest.clips) : []),
     [previewRequest],
   );
-  const requiredMaskKey = requiredMaskTakeIds.join('|');
+  // Only takes that exist can prepare; a dangling clone id must
+  // not freeze the preview waiting on a job that never runs.
+  const presentRequiredMaskTakeIds = useMemo(
+    () => requiredMaskTakeIds.filter((id) => takes.some((t) => t.id === id)),
+    [requiredMaskTakeIds, takes],
+  );
+  const requiredMaskKey = presentRequiredMaskTakeIds
+    .map((id) => `${id}@${takes.find((t) => t.id === id)?.uri ?? ''}`)
+    .join('|');
+  const maskPrepOwnerRef = useRef('');
   useEffect(() => {
-    if (requiredMaskTakeIds.length > 0) {
-      preparePersonMasksForTakeIds(takes, requiredMaskTakeIds, selected?.takeId ?? null);
+    if (!requiredMaskKey) {
+      maskPrepOwnerRef.current = '';
+      return;
     }
-    // requiredMaskKey is the ids' identity; takes only resolves
-    // uris. selected take re-runs to boost its queued job to high
-    // priority (visible take first); dedupe makes repeats cheap.
+    if (maskPrepOwnerRef.current === requiredMaskKey) return;
+    maskPrepOwnerRef.current = requiredMaskKey;
+    preparePersonMasksForTakeIds(
+      takes,
+      presentRequiredMaskTakeIds,
+      selected?.takeId ?? null,
+    );
+    // requiredMaskKey is the required set's identity (ids +
+    // uris); takes/selected only resolve uris and the visible
+    // take's queue priority at trigger time.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [requiredMaskKey, selected?.takeId]);
-  // Status-only snapshot (no progress): flips preparing -> ready/
-  // failed rebuild the preview onto the precomputed matte (the
-  // same cache export gates on) instead of leaving the interim
-  // live matte on screen until some unrelated edit.
-  const maskReadyKey = () =>
-    requiredMaskTakeIds
-      .map((id) => (getPersonMaskState(id).status === 'ready' ? '1' : '0'))
-      .join('');
-  const maskStatusKey = useSyncExternalStore(
+  }, [requiredMaskKey]);
+  // Aggregate settled snapshot (no progress, no per-take bits):
+  // progress ticks never re-render the editor (the chip owns
+  // those), and individual ready flips do not rebuild — only
+  // the whole set settling does, once, via the epoch below.
+  const maskSettledSnapshot = () =>
+    presentRequiredMaskTakeIds.every((id) => {
+      const status = getPersonMaskState(id).status;
+      return status !== 'idle' && status !== 'preparing';
+    });
+  const maskSettled = useSyncExternalStore(
     subscribePersonMaskStates,
-    maskReadyKey,
-    maskReadyKey,
+    maskSettledSnapshot,
+    maskSettledSnapshot,
   );
-  // Memoized (perf audit 2026-12-24): stringifying the whole
-  // composition request on EVERY render meant re-serializing every
-  // clip/look/lyric field at 4Hz during playback and per scrub move,
-  // though the request identity only changes when the edit does.
-  const previewKey = useMemo(
-    () =>
-      previewRequest
-        ? `${JSON.stringify(previewRequest)}#${previewNonce}#masks:${maskStatusKey}`
-        : '',
-    [previewRequest, previewNonce, maskStatusKey],
-  );
-
+  const maskPrepPending = presentRequiredMaskTakeIds.length > 0 && !maskSettled;
+  // Mask epoch: +1 exactly when a required set goes unsettled ->
+  // settled, so the interim/frozen preview rebuilds onto the
+  // precomputed matte once (same cache export gates on) instead
+  // of waiting for an unrelated edit. Render-phase adjustment,
+  // same pattern as lastTabLayout above.
+  const [maskEpochState, setMaskEpochState] = useState({
+    key: '',
+    settled: true,
+    epoch: 0,
+  });
+  if (maskEpochState.key !== requiredMaskKey || maskEpochState.settled !== maskSettled) {
+    setMaskEpochState((prev) => ({
+      key: requiredMaskKey,
+      settled: maskSettled,
+      epoch:
+        prev.epoch +
+        (!prev.settled && maskSettled && prev.key === requiredMaskKey ? 1 : 0),
+    }));
+  }
+  const maskEpoch = maskEpochState.epoch;
+  // The composition actually on screen. While prep is pending
+  // and a previous composition exists, it stays frozen (same
+  // request object + key, so NativePreview does not rebuild);
+  // the latest request swaps in once, when the set settles.
+  type DisplayedPreview = {
+    request: NonNullable<typeof previewRequest>;
+    nonce: number;
+    epoch: number;
+    key: string;
+  };
+  const [displayedPreview, setDisplayedPreview] = useState<DisplayedPreview | null>(null);
+  const artworkPending = artworkSettledKey !== catalogBackgroundKey;
+  const displayedStale =
+    displayedPreview !== null &&
+    previewRequest !== null &&
+    (displayedPreview.request !== previewRequest ||
+      displayedPreview.nonce !== previewNonce ||
+      displayedPreview.epoch !== maskEpoch);
+  const freezePreview =
+    displayedStale &&
+    (maskPrepPending ||
+      // Mask just settled (epoch moved past the displayed
+      // composition) but its plate artwork is still resolving:
+      // hold the freeze for that one swap. Artwork-only changes
+      // (aspect/animate flips, epoch already current) do not
+      // freeze — they keep their live morph/gradient bridge.
+      (artworkPending && displayedPreview.epoch !== maskEpoch));
+  if (!previewRequest) {
+    if (displayedPreview) setDisplayedPreview(null);
+  } else if (
+    !freezePreview &&
+    (displayedPreview?.request !== previewRequest ||
+      displayedPreview.nonce !== previewNonce ||
+      displayedPreview.epoch !== maskEpoch)
+  ) {
+    setDisplayedPreview({
+      request: previewRequest,
+      nonce: previewNonce,
+      epoch: maskEpoch,
+      key: previewKeyFor(previewRequest, previewNonce, maskEpoch),
+    });
+  }
+  const shownPreview = freezePreview
+    ? displayedPreview
+    : previewRequest
+      ? displayedPreview?.request === previewRequest
+        ? displayedPreview
+        : null
+      : null;
+  // Pause during prep without touching the user's play intent:
+  // underlying `paused` is theirs (transport toggles during prep
+  // queue the intent), effective paused is what the preview and
+  // transport show, and playback resumes on settle if it was on.
+  const effectivePaused = paused || maskPrepPending;
   const handleProgress = useCallback(
     (pos: number, playing: boolean) => {
       // While the user scrubs the ruler, their finger owns the displayed
@@ -2467,26 +2660,25 @@ function EditorWorkspace() {
       <GestureDetector gesture={previewGesture}>
       <Animated.View
         style={[styles.previewFrame, { width: previewWidth, height: previewHeight }, previewFrameStyle]}>
-        {previewRequest ? (
+        {shownPreview ? (
           <>
-            <NativePreview
+            {/* Leaf: poster-morph rAF ticks re-render only this
+                wrapper + NativePreview, never the whole editor.
+                shownPreview is the frozen composition while mask
+                prep is pending (see mask owner above). */}
+            <PosterMorphPreview
               ref={previewRef}
-              request={previewRequest}
-              requestKey={previewKey}
-              paused={paused}
+              request={shownPreview.request}
+              requestKey={shownPreview.key}
+              paused={effectivePaused}
               compare={effectiveCompare}
-              posterMorph={
-                posterMorph
-                  ? { amount: posterMorph.amount, takeIds: posterMorph.takeIds ?? [] }
-                  : null
-              }
               onProgress={handleProgress}
               onStatus={handleStatus}
               style={StyleSheet.absoluteFill}
             />
             {/* Watermark/lyrics stamp the CUT, not a raw take preview. */}
             <WatermarkOverlay enabled={watermarkOn && mode !== 'takes'} width={previewWidth} height={previewHeight} />
-            <MaskPreparingChip takeIds={requiredMaskTakeIds} />
+            <MaskPreparingChip takeIds={presentRequiredMaskTakeIds} />
             {frameOpen ? <FramingGuides framing={studio.framing} draft={framingDraft} /> : null}
             {effectiveCompare.mode === 'split' ? (
               <View
@@ -2513,7 +2705,7 @@ function EditorWorkspace() {
                   {mode === 'takes' ? 'Preparing preview…' : 'Updating preview…'}
                 </Text>
               </View>
-            ) : mode === 'takes' && paused ? (
+            ) : mode === 'takes' && paused && !maskPrepPending ? (
               // Ref 05: centred material play button over the take.
               <Pressable
                 style={styles.previewOverlay}
@@ -2565,8 +2757,8 @@ function EditorWorkspace() {
     <TransportBar
       positionStore={positionStore}
       totalSeconds={previewTotalSeconds}
-      paused={paused}
-      disabled={!previewRequest}
+      paused={effectivePaused}
+      disabled={!shownPreview}
       onToggle={togglePlay}
     />
     </>
@@ -3323,7 +3515,7 @@ function EditorWorkspace() {
                 bare
                 regionStartFrame={regionStartFrame}
                 positionStore={positionStore}
-                isPlaying={!paused}
+                isPlaying={!effectivePaused}
                 onSeek={handleLyricsSeek}
                 onPlay={handleLyricsPlay}
                 onPause={handleLyricsPause}

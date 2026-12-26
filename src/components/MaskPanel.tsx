@@ -3,7 +3,7 @@ import Slider from '@react-native-community/slider';
 import { Image } from 'expo-image';
 import { File } from 'expo-file-system';
 import { LinearGradient } from 'expo-linear-gradient';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 import Animated, {
   interpolate,
@@ -78,6 +78,7 @@ import {
   type PreviewCompareState,
 } from '../lib/previewCompare';
 import {
+  MASK_TAB_EFFECT_GROUPS,
   MAX_PERSON_EFFECT_LAYERS,
   OUTLINE_EFFECT_MODES,
   PERSON_EFFECT_BLENDS,
@@ -165,6 +166,27 @@ const OUTLINE_FALLBACK_META: Record<string, { label: string; blurb: string }> = 
   'silhouette-flash': { label: 'Flash', blurb: 'Silhouette flashing over you' },
 };
 
+// Keyed by PersonRenderMode (not just PersonEffectMode) so a
+// stored 'normal' outlineEffect can be looked up too — it
+// misses and falls back to the raw mode label at the call site.
+const OUTLINE_META_BY_MODE = new Map<
+  PersonRenderMode,
+  { mode: PersonRenderMode; label: string; blurb: string }
+>(
+  OUTLINE_MODE_IDS.map((mode) => {
+    const meta = PERSON_RENDER_MODE_META.find((m) => m.mode === mode);
+    const fallback = OUTLINE_FALLBACK_META[mode];
+    return [
+      mode,
+      {
+        mode,
+        label: meta?.label ?? fallback?.label ?? mode,
+        blurb: meta?.blurb ?? fallback?.blurb ?? '',
+      },
+    ] as const;
+  }),
+);
+
 /** A fresh config for an outline mode, from that mode's defaults
  *  (neon defaults as the base until a mode's own land). */
 const OUTLINE_ICONS: Record<string, keyof typeof Ionicons.glyphMap> = {
@@ -190,7 +212,62 @@ const OUTLINE_ICONS: Record<string, keyof typeof Ionicons.glyphMap> = {
   'twin-clone': 'people-outline',
   'triple-clone': 'people-outline',
   'mirror-clone': 'swap-horizontal-outline',
+  'torn-paper': 'cut-outline',
+  'sticker-peel': 'layers-outline',
+  'chalk-sketch': 'pencil-outline',
+  'ink-splash': 'water-outline',
+  'halftone-dissolve': 'grid-outline',
+  'neon-trace': 'trail-sign-outline',
+  'mirror-shard': 'diamond-outline',
+  'film-strip': 'film-outline',
+  'spray-stencil': 'color-wand-outline',
+  'echo-step-print': 'footsteps-outline',
+  'photo-polaroid': 'image-outline',
+  'photo-stamp': 'ticket-outline',
+  'photo-stack': 'albums-outline',
+  'outline-flash': 'sunny-outline',
 };
+
+/** One Mask-tab effect tile, memoised: the grid is 36 tiles and
+ *  only the selected tile changes on a pick. */
+const MaskEffectTile = memo(function MaskEffectTile({
+  mode,
+  label,
+  blurb,
+  selected,
+  scope,
+  onApply,
+}: {
+  mode: string;
+  label: string;
+  blurb: string;
+  selected: boolean;
+  scope: 'cut' | 'all';
+  onApply?: (config: PersonRenderConfig | null, scope: 'cut' | 'all') => void;
+}) {
+  return (
+    <Pressable
+      onPress={() => {
+        if (!selected) hapticSelection();
+        onApply?.(outlineConfigFor(mode), scope);
+      }}
+      accessibilityRole="button"
+      accessibilityLabel={`${label} mask effect${blurb ? `. ${blurb}` : ''}, ${scope === 'all' ? 'all cuts' : 'this cut'}`}
+      accessibilityState={{ selected }}
+      style={[styles.outlineTile, selected && styles.outlineTileSelected]}>
+      <Ionicons
+        name={OUTLINE_ICONS[mode] ?? 'person-outline'}
+        size={20}
+        color={selected ? colors.accent : colors.labelSecondary}
+      />
+      <Text
+        style={[styles.outlineTileLabel, selected && styles.outlineTileLabelSelected]}
+        numberOfLines={1}>
+        {label}
+      </Text>
+    </Pressable>
+  );
+});
 
 function outlineConfigFor(mode: string): PersonRenderConfig {
   const defaults = (
@@ -215,7 +292,7 @@ function outlineConfigFor(mode: string): PersonRenderConfig {
  * size, person effect, light & shadow, poster motion, more
  * backgrounds, quality) sits in collapsible sections below.
  */
-export function MaskPanel({
+export const MaskPanel = memo(function MaskPanel({
   selectedTakeId,
   compare = PREVIEW_COMPARE_OFF,
   onCompareChange,
@@ -797,29 +874,20 @@ export function MaskPanel({
   ) : null;
 
   const effectiveOutlineScope: 'cut' | 'all' = hasSelectedCut ? outlineScope : 'all';
-  const outlineMeta = OUTLINE_MODE_IDS.map((mode) => {
-    const meta = PERSON_RENDER_MODE_META.find((m) => m.mode === mode);
-    const fallback = OUTLINE_FALLBACK_META[mode];
-    return {
-      mode,
-      label: meta?.label ?? fallback?.label ?? mode,
-      blurb: meta?.blurb ?? fallback?.blurb ?? '',
-    };
-  });
   const outlineStateLabel =
     outlineEffect === null
       ? 'None on this cut'
       : outlineEffect
-        ? (outlineMeta.find((m) => m.mode === outlineEffect.mode)?.label ??
+        ? (OUTLINE_META_BY_MODE.get(outlineEffect.mode)?.label ??
           outlineEffect.mode)
         : 'Inherits take';
 
   return (
     <View>
       {/* Primary: outline effects over the original room. */}
-      <Text style={styles.outlineTitle}>Outline effects</Text>
+      <Text style={styles.outlineTitle}>Mask effects</Text>
       <Text style={styles.caption}>
-        An effect around you, room untouched — no background swap needed.
+        Artistic, outline and clone effects on you, room untouched — no background swap needed.
         {outlineEffect && outlineOnly ? ` Now: ${outlineStateLabel}.` : ''}
       </Text>
       {hasSelectedCut ? (
@@ -830,7 +898,7 @@ export function MaskPanel({
           ]}
           value={outlineScope}
           onChange={(v) => setOutlineScope(v === 'all' ? 'all' : 'cut')}
-          accessibilityLabel="Apply outline effect to"
+          accessibilityLabel="Apply mask effect to"
         />
       ) : (
         <Text style={styles.caption}>
@@ -844,7 +912,7 @@ export function MaskPanel({
             onApplyOutlineEffect?.(null, effectiveOutlineScope);
           }}
           accessibilityRole="button"
-          accessibilityLabel={`No outline effect, ${effectiveOutlineScope === 'all' ? 'all cuts' : 'this cut'}`}
+          accessibilityLabel={`No mask effect, ${effectiveOutlineScope === 'all' ? 'all cuts' : 'this cut'}`}
           accessibilityState={{ selected: outlineEffect === null }}
           style={[
             styles.outlineTile,
@@ -864,36 +932,28 @@ export function MaskPanel({
             None
           </Text>
         </Pressable>
-        {outlineMeta.map(({ mode, label, blurb }) => {
-          const selected = outlineEffect?.mode === mode;
-          return (
-            <Pressable
-              key={mode}
-              onPress={() => {
-                if (!selected) hapticSelection();
-                onApplyOutlineEffect?.(outlineConfigFor(mode), effectiveOutlineScope);
-              }}
-              accessibilityRole="button"
-              accessibilityLabel={`${label} outline effect${blurb ? `. ${blurb}` : ''}, ${effectiveOutlineScope === 'all' ? 'all cuts' : 'this cut'}`}
-              accessibilityState={{ selected }}
-              style={[styles.outlineTile, selected && styles.outlineTileSelected]}>
-              <Ionicons
-                name={OUTLINE_ICONS[mode] ?? 'person-outline'}
-                size={20}
-                color={selected ? colors.accent : colors.labelSecondary}
-              />
-              <Text
-                style={[
-                  styles.outlineTileLabel,
-                  selected && styles.outlineTileLabelSelected,
-                ]}
-                numberOfLines={1}>
-                {label}
-              </Text>
-            </Pressable>
-          );
-        })}
       </View>
+      {MASK_TAB_EFFECT_GROUPS.map((group) => (
+        <View key={group.title}>
+          <Text style={styles.outlineGroupTitle}>{group.title}</Text>
+          <View style={styles.outlineGrid}>
+            {group.modes.map((mode) => {
+              const meta = OUTLINE_META_BY_MODE.get(mode);
+              return (
+                <MaskEffectTile
+                  key={mode}
+                  mode={mode}
+                  label={meta?.label ?? mode}
+                  blurb={meta?.blurb ?? ''}
+                  selected={outlineEffect?.mode === mode}
+                  scope={effectiveOutlineScope}
+                  onApply={onApplyOutlineEffect}
+                />
+              );
+            })}
+          </View>
+        </View>
+      ))}
       {outlineEffect !== undefined && onClearOutlineEffect ? (
         <Pressable
           onPress={() => {
@@ -1992,7 +2052,7 @@ export function MaskPanel({
       ) : null}
     </View>
   );
-}
+});
 
 /**
  * The Animate switch: a morphing pill — track fills teal, the
@@ -2217,6 +2277,12 @@ function ToggleRow({
 
 const styles = StyleSheet.create({
   outlineTitle: { fontSize: 17, fontWeight: '600', color: colors.label },
+  outlineGroupTitle: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: colors.labelSecondary,
+    marginTop: spacing.lg,
+  },
   outlineGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',

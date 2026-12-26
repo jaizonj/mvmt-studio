@@ -604,6 +604,30 @@ enum MvmtTransitionKind: String {
   // enters from both sides, outgoing centre band shrinks).
   case flashBurst = "flash-burst"
   case splitWipe = "split-wipe"
+  // Mask/photo set (2026-12-26, TransitionCreative.swift):
+  // person-mask effects with whole-frame fallbacks when no
+  // matte is usable. Photo kinds flash + masked snapshot card
+  // over the revealing incoming shot.
+  case outlineFlash = "outline-flash"
+  case heartsBurst = "hearts-burst"
+  case freezeGhost = "freeze-ghost"
+  case scribbleWipe = "scribble-wipe"
+  case cloneSplit = "clone-split"
+  case insetZoom = "inset-zoom"
+  case silhouette
+  case photoPolaroid = "photo-polaroid"
+  case photoStamp = "photo-stamp"
+  case photoStack = "photo-stack"
+  case tornPaper = "torn-paper"
+  case stickerPeel = "sticker-peel"
+  case chalkSketch = "chalk-sketch"
+  case inkSplash = "ink-splash"
+  case halftoneDissolve = "halftone-dissolve"
+  case neonTrace = "neon-trace"
+  case mirrorShard = "mirror-shard"
+  case filmStrip = "film-strip"
+  case sprayStencil = "spray-stencil"
+  case echoStepPrint = "echo-step-print"
 
   /// The creative subset, delegated to CreativeTransitionEngine.
   var creativeKind: CreativeTransitionKind? {
@@ -639,7 +663,30 @@ enum MvmtTransitionKind: String {
     }
   }
 
-  var needsPersonMask: Bool { self == .occlusionWipe || self == .locationJumpCut }
+  /// Kinds whose blend reads the staged person masks. The
+  /// 2026-12-26 set requests BOTH sides where the effect's
+  /// identity is the subject (masked family + photo cards,
+  /// whose snapshot is the masked subject) and falls back to
+  /// whole-frame when a matte is unusable, so a missing mask
+  /// degrades the look, never the frame. The remaining kinds
+  /// (scribble/inset/torn/sticker/chalk/ink/halftone/mirror/
+  /// film) only accent with a mask when the stage already
+  /// produced one (background/continuity) — forcing Vision for
+  /// an accent would break the prepare-gate discipline. JS
+  /// must mirror this set in MASKED_TRANSITION_KINDS
+  /// (src/lib/edl.ts) or these windows pay live Vision and
+  /// export is not gated on the precomputed matte.
+  var needsPersonMask: Bool {
+    switch self {
+    case .occlusionWipe, .locationJumpCut,
+      .outlineFlash, .heartsBurst, .freezeGhost, .cloneSplit,
+      .silhouette, .photoPolaroid, .photoStamp, .photoStack,
+      .neonTrace, .sprayStencil, .echoStepPrint:
+      return true
+    default:
+      return false
+    }
+  }
 
   /// Easing host-side (architecture §4.2): legacy kinds keep
   /// their historical linear timing even on the GPU path.
@@ -3140,9 +3187,12 @@ final class MvmtTransitionRenderer {
     let w = extent.width
     let h = extent.height
 
-    // Creative catalog: whole-frame effects over the staged
-    // pair. frameIndex is progress on a fixed 48-step grid —
-    // deterministic frame time, identical preview/export.
+    // Creative catalog: effects over the staged pair (the
+    // mask/photo set also reads the staged person masks; nil
+    // mask = whole-frame fallback inside the engine).
+    // frameIndex is progress on a fixed 48-step grid —
+    // deterministic frame time, identical preview/export. This
+    // is the ONE blend path both preview and export run.
     if let creative = kind.creativeKind {
       return creativeEngine.render(
         kind: creative, outgoing: out, incoming: inc,
@@ -3151,7 +3201,8 @@ final class MvmtTransitionRenderer {
         params: transition.params, direction: direction,
         focal: transition.focalPoint(extent: extent),
         motionBlur: transition.motionBlur,
-        colorHex: transition.colorHex
+        colorHex: transition.colorHex,
+        outgoingMask: outgoingMask, incomingMask: incomingMask
       ).composited(over: base).cropped(to: extent)
     }
 
@@ -3648,7 +3699,12 @@ final class MvmtTransitionRenderer {
     case .filmBurn, .lightLeak, .morphWarp, .kaleidoscope,
       .beatDropZoom, .bassShake, .lyricSwipe, .strobeCut,
       .vinylSpin, .tapeRewind, .neonTrail, .echoGhost,
-      .tempoRamp, .shutter, .pageCurl:
+      .tempoRamp, .shutter, .pageCurl,
+      .outlineFlash, .heartsBurst, .freezeGhost, .scribbleWipe,
+      .cloneSplit, .insetZoom, .silhouette, .photoPolaroid,
+      .photoStamp, .photoStack, .tornPaper, .stickerPeel,
+      .chalkSketch, .inkSplash, .halftoneDissolve, .neonTrace,
+      .mirrorShard, .filmStrip, .sprayStencil, .echoStepPrint:
       // Unreachable: delegated above. Crossfade is the defined
       // fallback if that ever changes.
       return crossfade(out, inc, progress: p, extent: extent)

@@ -112,6 +112,49 @@
  *   'mirror-clone'    — a pair, the right copy horizontally flipped
  * ('echo-clone' above is the offset silhouette trail.)
 
+ * Standalone artistic effects (2026-12-26, Mask-tab contract):
+ * fourteen more per-cut maskEffects over the ORIGINAL room plate
+ * (they join OUTLINE_EFFECT_MODES, so the Mask tab lists them and
+ * a cut carrying one renders over the exact plate; as a take
+ * effect they render over the take's plate). Native mode strings
+ * are the SAME ids. No new config/payload fields — the existing
+ * fields alias uniformly (artisticEffectSpec below is the
+ * normalised read; native mirrors it):
+ *   neonColor = primary graphic/paper/frame/ink colour (payload
+ *     `color`), neonOutlineWidth = edge/stroke/frame width px
+ *     @1080w, glow pair = outer glow or soft drop-shadow,
+ *     splatterAmount = intensity/coverage 0..1 (photo modes:
+ *     print scale as a fraction of frame width), splatterScale =
+ *     texture/feature scale, echoCount = repeats (steps, traces,
+ *     shards, frames, stacked prints), echoOffsetX/Y = repeat /
+ *     shadow / peel direction px @1080w, echoOpacity = repeat /
+ *     shadow opacity, echoColor = secondary colour,
+ *     stickerOutlineColor/Width mirror the frame/die-cut edge,
+ *     shadow/highlight = ink/paper tones, threshold/contrast/
+ *     levels/softness/invert = tone curve (chalk/spray/halftone/
+ *     step-print), halftone* = halftone-dissolve screen,
+ *     rgbOffset/rgbAngle = shard facet offset / photo tilt deg.
+ *   'torn-paper'       — filmed person on a torn cream paper
+ *                        cut-out, ragged edge + lifted shadow
+ *   'sticker-peel'     — die-cut sticker, one corner peeling up
+ *   'chalk-sketch'     — chalk hatch sketch of the person
+ *   'ink-splash'       — ink splash bursting from the silhouette
+ *   'halftone-dissolve'— person dissolving into halftone dots
+ *   'neon-trace'       — neon line tracing + trailing the outline
+ *   'mirror-shard'     — person fractured into mirror shards
+ *   'film-strip'       — person repeated down a film strip frame
+ *   'spray-stencil'    — spray-paint stencil, overspray grain
+ *   'echo-step-print'  — stepped poster-print echo copies
+ *   'photo-polaroid'   — instant-photo print, thick bottom frame
+ *   'photo-stamp'      — postage-stamp print, perforated edge
+ *   'photo-stack'      — fanned stack of photo prints
+ *   'outline-flash'    — bright outline flash ring (distinct
+ *                        from silhouette-flash's fill flash and
+ *                        outline-pulse's breathing ring)
+ * (hearts / freeze-ghost / scribble / twin-triple-mirror clone /
+ * recursive-inset + inset-clone / silhouette already existed and
+ * stay as they are.)
+ *
  * This file is the shared spec: config shape, defaults, hydration
  * guard, colour presets for the picker, and the exact tone math.
  * The native record uses different mode ids / field names —
@@ -167,7 +210,21 @@ export type PersonRenderMode =
   | 'inset-clone'
   | 'twin-clone'
   | 'triple-clone'
-  | 'mirror-clone';
+  | 'mirror-clone'
+  | 'torn-paper'
+  | 'sticker-peel'
+  | 'chalk-sketch'
+  | 'ink-splash'
+  | 'halftone-dissolve'
+  | 'neon-trace'
+  | 'mirror-shard'
+  | 'film-strip'
+  | 'spray-stencil'
+  | 'echo-step-print'
+  | 'photo-polaroid'
+  | 'photo-stamp'
+  | 'photo-stack'
+  | 'outline-flash';
 
 /** Every mode that actually restyles the person ('normal' = off). */
 export type PersonEffectMode = Exclude<PersonRenderMode, 'normal'>;
@@ -272,6 +329,20 @@ export const PERSON_RENDER_MODES: readonly PersonRenderMode[] = [
   'twin-clone',
   'triple-clone',
   'mirror-clone',
+  'torn-paper',
+  'sticker-peel',
+  'chalk-sketch',
+  'ink-splash',
+  'halftone-dissolve',
+  'neon-trace',
+  'mirror-shard',
+  'film-strip',
+  'spray-stencil',
+  'echo-step-print',
+  'photo-polaroid',
+  'photo-stamp',
+  'photo-stack',
+  'outline-flash',
 ];
 
 export const PERSON_EFFECT_MODES: readonly PersonEffectMode[] = [
@@ -302,6 +373,20 @@ export const PERSON_EFFECT_MODES: readonly PersonEffectMode[] = [
   'twin-clone',
   'triple-clone',
   'mirror-clone',
+  'torn-paper',
+  'sticker-peel',
+  'chalk-sketch',
+  'ink-splash',
+  'halftone-dissolve',
+  'neon-trace',
+  'mirror-shard',
+  'film-strip',
+  'spray-stencil',
+  'echo-step-print',
+  'photo-polaroid',
+  'photo-stamp',
+  'photo-stack',
+  'outline-flash',
 ];
 
 export function isPersonEffectMode(value: unknown): value is PersonEffectMode {
@@ -371,7 +456,56 @@ export const CLONE_COPY_COUNT: Readonly<Record<CloneEffectMode, number>> = {
   'mirror-clone': 2,
 };
 
+/** The fourteen standalone artistic effects added 2026-12-26
+ *  (native mode strings are these same ids; alias fields in the
+ *  file header). Mask-tab first group. */
+export type ArtisticEffectMode =
+  | 'torn-paper'
+  | 'sticker-peel'
+  | 'chalk-sketch'
+  | 'ink-splash'
+  | 'halftone-dissolve'
+  | 'neon-trace'
+  | 'mirror-shard'
+  | 'film-strip'
+  | 'spray-stencil'
+  | 'echo-step-print'
+  | 'photo-polaroid'
+  | 'photo-stamp'
+  | 'photo-stack'
+  | 'outline-flash';
+
+export const ARTISTIC_EFFECT_MODES: readonly ArtisticEffectMode[] = [
+  'torn-paper',
+  'sticker-peel',
+  'chalk-sketch',
+  'ink-splash',
+  'halftone-dissolve',
+  'neon-trace',
+  'mirror-shard',
+  'film-strip',
+  'spray-stencil',
+  'echo-step-print',
+  'photo-polaroid',
+  'photo-stamp',
+  'photo-stack',
+  'outline-flash',
+];
+
+export function isArtisticEffectMode(
+  value: unknown,
+): value is ArtisticEffectMode {
+  return (
+    typeof value === 'string' &&
+    (ARTISTIC_EFFECT_MODES as readonly string[]).includes(value)
+  );
+}
+
+/** Every Mask-tab per-cut effect, picker order: artistic first,
+ *  then outline, inset, clone, and the older outline-capable
+ *  five. Same list as OUTLINE_EFFECT_MODES (kept name). */
 export const OUTLINE_EFFECT_MODES: readonly PersonEffectMode[] = [
+  ...ARTISTIC_EFFECT_MODES,
   ...NEW_OUTLINE_EFFECT_MODES,
   ...INSET_EFFECT_MODES,
   ...CLONE_EFFECT_MODES,
@@ -380,6 +514,29 @@ export const OUTLINE_EFFECT_MODES: readonly PersonEffectMode[] = [
   'halftone',
   'echo-clone',
   'rgb-split',
+];
+
+export interface MaskTabEffectGroup {
+  title: string;
+  modes: readonly PersonEffectMode[];
+}
+
+/** Mask-tab picker groups (simple UI): artistic, outline,
+ *  clone & inset. Union is exactly OUTLINE_EFFECT_MODES. */
+export const MASK_TAB_EFFECT_GROUPS: readonly MaskTabEffectGroup[] = [
+  { title: 'Artistic', modes: ARTISTIC_EFFECT_MODES },
+  {
+    title: 'Outline',
+    modes: [
+      ...NEW_OUTLINE_EFFECT_MODES,
+      'neon-outline',
+      'sticker',
+      'halftone',
+      'echo-clone',
+      'rgb-split',
+    ],
+  },
+  { title: 'Clone & inset', modes: [...CLONE_EFFECT_MODES, ...INSET_EFFECT_MODES] },
 ];
 
 export function isOutlineEffectMode(value: unknown): value is PersonEffectMode {
@@ -425,6 +582,20 @@ export const PERSON_RENDER_MODE_META: readonly PersonRenderModeMeta[] = [
   { mode: 'twin-clone', label: 'Twin Clone', blurb: 'You, duplicated side by side' },
   { mode: 'triple-clone', label: 'Triple Clone', blurb: 'Three of you in a row' },
   { mode: 'mirror-clone', label: 'Mirror Clone', blurb: 'A flipped twin beside you' },
+  { mode: 'torn-paper', label: 'Torn Paper', blurb: 'Torn paper cut-out of you' },
+  { mode: 'sticker-peel', label: 'Sticker Peel', blurb: 'Die-cut sticker peeling up' },
+  { mode: 'chalk-sketch', label: 'Chalk Sketch', blurb: 'Chalk hatch sketch of you' },
+  { mode: 'ink-splash', label: 'Ink Splash', blurb: 'Ink bursting from your shape' },
+  { mode: 'halftone-dissolve', label: 'Halftone Fade', blurb: 'Dissolving into halftone dots' },
+  { mode: 'neon-trace', label: 'Neon Trace', blurb: 'Neon line tracing your outline' },
+  { mode: 'mirror-shard', label: 'Mirror Shard', blurb: 'Fractured into mirror shards' },
+  { mode: 'film-strip', label: 'Film Strip', blurb: 'You repeated down a film strip' },
+  { mode: 'spray-stencil', label: 'Spray Stencil', blurb: 'Spray-paint stencil with overspray' },
+  { mode: 'echo-step-print', label: 'Echo Print', blurb: 'Stepped poster-print echoes' },
+  { mode: 'photo-polaroid', label: 'Polaroid', blurb: 'Instant-photo print of you' },
+  { mode: 'photo-stamp', label: 'Photo Stamp', blurb: 'Postage-stamp print of you' },
+  { mode: 'photo-stack', label: 'Photo Stack', blurb: 'A fanned stack of photo prints' },
+  { mode: 'outline-flash', label: 'Outline Flash', blurb: 'Bright flash ring on your outline' },
 ];
 
 /** Default posterize palette — black/red/orange/cream poster ramp. */
@@ -625,6 +796,123 @@ export const PERSON_RENDER_DEFAULTS: Record<PersonRenderMode, PersonRenderConfig
     neonOutlineWidth: 4, neonGlowRadius: 12, neonGlowIntensity: 0.3,
     echoCount: 2, echoOffsetX: 0, echoOffsetY: 0, echoOpacity: 1,
     splatterAmount: 0.42, splatterScale: 0.9,
+  }),
+  // Standalone artistic effects: alias fields per the file
+  // header — neon = primary colour + edge/frame width + glow/
+  // shadow, splatterAmount intensity (photo: print scale),
+  // splatterScale texture scale, echo repeats/offset/opacity.
+  'torn-paper': withMode('torn-paper', {
+    color: '#F4E9D8', neonColor: '#F4E9D8', echoColor: '#101014',
+    stickerOutlineColor: '#F4E9D8', stickerOutlineWidth: 10,
+    neonOutlineWidth: 10, neonGlowRadius: 18, neonGlowIntensity: 0.35,
+    splatterAmount: 0.65, splatterScale: 1.1,
+    echoCount: 1, echoOffsetX: 18, echoOffsetY: 12, echoOpacity: 0.35,
+  }),
+  'sticker-peel': withMode('sticker-peel', {
+    color: '#FFFFFF', neonColor: '#FFFFFF', echoColor: '#101014',
+    stickerOutlineColor: '#FFFFFF', stickerOutlineWidth: 16,
+    neonOutlineWidth: 16, neonGlowRadius: 22, neonGlowIntensity: 0.4,
+    splatterAmount: 0.45, splatterScale: 1,
+    echoCount: 1, echoOffsetX: 36, echoOffsetY: -28, echoOpacity: 0.45,
+  }),
+  'chalk-sketch': withMode('chalk-sketch', {
+    color: '#FFFFFF', neonColor: '#FFFFFF', echoColor: '#FFFFFF',
+    shadowColor: '#20242A', highlightColor: '#FFFFFF',
+    stickerOutlineColor: '#FFFFFF', stickerOutlineWidth: 5,
+    neonOutlineWidth: 5, neonGlowRadius: 0, neonGlowIntensity: 0,
+    threshold: 0.5, contrast: 1.6, levels: 3, softness: 0.3,
+    splatterAmount: 0.7, splatterScale: 0.7,
+    echoCount: 1, echoOffsetX: 0, echoOffsetY: 0, echoOpacity: 0.8,
+  }),
+  'ink-splash': withMode('ink-splash', {
+    color: '#101014', neonColor: '#101014', splatterColor: '#101014',
+    echoColor: '#101014', stickerOutlineColor: '#101014',
+    stickerOutlineWidth: 6,
+    neonOutlineWidth: 6, neonGlowRadius: 8, neonGlowIntensity: 0.25,
+    splatterAmount: 0.8, splatterScale: 1.5,
+    echoCount: 5, echoOffsetX: 0, echoOffsetY: 0, echoOpacity: 0.85,
+  }),
+  'halftone-dissolve': withMode('halftone-dissolve', {
+    color: '#101014', neonColor: '#101014', echoColor: '#101014',
+    halftoneInkColor: '#101014', halftonePaperColor: '#F4E9D8',
+    halftoneDotSize: 16, halftoneAngle: 45,
+    stickerOutlineColor: '#101014', stickerOutlineWidth: 4,
+    neonOutlineWidth: 4, neonGlowRadius: 0, neonGlowIntensity: 0,
+    contrast: 1.35, softness: 0.2,
+    splatterAmount: 0.75, splatterScale: 1,
+    echoCount: 1, echoOffsetX: -48, echoOffsetY: 0, echoOpacity: 0.9,
+  }),
+  'neon-trace': withMode('neon-trace', {
+    color: '#00E5FF', neonColor: '#00E5FF', echoColor: '#00E5FF',
+    stickerOutlineColor: '#00E5FF', stickerOutlineWidth: 5,
+    neonOutlineWidth: 5, neonGlowRadius: 44, neonGlowIntensity: 1,
+    splatterAmount: 0.55, splatterScale: 0.8,
+    echoCount: 4, echoOffsetX: -42, echoOffsetY: 0, echoOpacity: 0.55,
+  }),
+  'mirror-shard': withMode('mirror-shard', {
+    color: '#FFFFFF', neonColor: '#FFFFFF', echoColor: '#BFE3FF',
+    stickerOutlineColor: '#FFFFFF', stickerOutlineWidth: 4,
+    neonOutlineWidth: 4, neonGlowRadius: 20, neonGlowIntensity: 0.5,
+    rgbOffset: 18, rgbAngle: -30,
+    splatterAmount: 0.65, splatterScale: 1.2,
+    echoCount: 6, echoOffsetX: 0, echoOffsetY: 0, echoOpacity: 0.75,
+  }),
+  'film-strip': withMode('film-strip', {
+    color: '#101014', neonColor: '#101014', echoColor: '#101014',
+    stickerOutlineColor: '#F4E9D8', stickerOutlineWidth: 6,
+    neonOutlineWidth: 14, neonGlowRadius: 12, neonGlowIntensity: 0.3,
+    splatterAmount: 0.5, splatterScale: 1,
+    echoCount: 4, echoOffsetX: 0, echoOffsetY: 0, echoOpacity: 1,
+  }),
+  'spray-stencil': withMode('spray-stencil', {
+    color: '#101014', neonColor: '#101014', splatterColor: '#101014',
+    echoColor: '#101014', shadowColor: '#101014',
+    highlightColor: '#F4E9D8',
+    stickerOutlineColor: '#101014', stickerOutlineWidth: 3,
+    neonOutlineWidth: 3, neonGlowRadius: 6, neonGlowIntensity: 0.2,
+    threshold: 0.5, contrast: 2.4, levels: 2, softness: 0.25,
+    splatterAmount: 0.7, splatterScale: 1.3,
+    echoCount: 1, echoOffsetX: 0, echoOffsetY: 0, echoOpacity: 0.85,
+  }),
+  'echo-step-print': withMode('echo-step-print', {
+    color: '#FF2E88', neonColor: '#FF2E88', echoColor: '#FF2E88',
+    shadowColor: '#2D1B4E', highlightColor: '#FFD9A0',
+    stickerOutlineColor: '#FF2E88', stickerOutlineWidth: 4,
+    neonOutlineWidth: 4, neonGlowRadius: 10, neonGlowIntensity: 0.25,
+    contrast: 1.8, levels: 4, softness: 0.1,
+    splatterAmount: 0.6, splatterScale: 1,
+    echoCount: 5, echoOffsetX: -44, echoOffsetY: 20, echoOpacity: 0.5,
+  }),
+  'photo-polaroid': withMode('photo-polaroid', {
+    color: '#FFFFFF', neonColor: '#FFFFFF', echoColor: '#101014',
+    stickerOutlineColor: '#FFFFFF', stickerOutlineWidth: 18,
+    neonOutlineWidth: 18, neonGlowRadius: 24, neonGlowIntensity: 0.35,
+    rgbOffset: 0, rgbAngle: -4,
+    splatterAmount: 0.62, splatterScale: 1,
+    echoCount: 1, echoOffsetX: 0, echoOffsetY: 8, echoOpacity: 1,
+  }),
+  'photo-stamp': withMode('photo-stamp', {
+    color: '#FFFFFF', neonColor: '#FFFFFF', echoColor: '#101014',
+    stickerOutlineColor: '#FFFFFF', stickerOutlineWidth: 10,
+    neonOutlineWidth: 10, neonGlowRadius: 10, neonGlowIntensity: 0.25,
+    rgbOffset: 0, rgbAngle: 3,
+    splatterAmount: 0.5, splatterScale: 0.8,
+    echoCount: 1, echoOffsetX: 0, echoOffsetY: 0, echoOpacity: 1,
+  }),
+  'photo-stack': withMode('photo-stack', {
+    color: '#FFFFFF', neonColor: '#FFFFFF', echoColor: '#101014',
+    stickerOutlineColor: '#FFFFFF', stickerOutlineWidth: 14,
+    neonOutlineWidth: 14, neonGlowRadius: 20, neonGlowIntensity: 0.3,
+    rgbOffset: 0, rgbAngle: -6,
+    splatterAmount: 0.58, splatterScale: 1,
+    echoCount: 3, echoOffsetX: 28, echoOffsetY: -18, echoOpacity: 1,
+  }),
+  'outline-flash': withMode('outline-flash', {
+    color: '#FFE93D', neonColor: '#FFE93D', echoColor: '#FFE93D',
+    stickerOutlineColor: '#FFE93D', stickerOutlineWidth: 8,
+    neonOutlineWidth: 8, neonGlowRadius: 48, neonGlowIntensity: 1,
+    splatterAmount: 0.7, splatterScale: 1,
+    echoCount: 2, echoOffsetX: 0, echoOffsetY: 0, echoOpacity: 0.8,
   }),
 };
 
@@ -991,7 +1279,22 @@ export type NativePersonRenderMode =
   // Clone effects (2026-12-26): same ids natively, no alias.
   | 'twin-clone'
   | 'triple-clone'
-  | 'mirror-clone';
+  | 'mirror-clone'
+  // Standalone artistic effects (2026-12-26): same ids.
+  | 'torn-paper'
+  | 'sticker-peel'
+  | 'chalk-sketch'
+  | 'ink-splash'
+  | 'halftone-dissolve'
+  | 'neon-trace'
+  | 'mirror-shard'
+  | 'film-strip'
+  | 'spray-stencil'
+  | 'echo-step-print'
+  | 'photo-polaroid'
+  | 'photo-stamp'
+  | 'photo-stack'
+  | 'outline-flash';
 
 /** JS effect mode → native mode id. Identity except the three
  *  descriptive JS ids (neon-outline/ink-splatter/echo-clone);
@@ -1028,6 +1331,20 @@ export const NATIVE_PERSON_RENDER_MODE: Record<
   'twin-clone': 'twin-clone',
   'triple-clone': 'triple-clone',
   'mirror-clone': 'mirror-clone',
+  'torn-paper': 'torn-paper',
+  'sticker-peel': 'sticker-peel',
+  'chalk-sketch': 'chalk-sketch',
+  'ink-splash': 'ink-splash',
+  'halftone-dissolve': 'halftone-dissolve',
+  'neon-trace': 'neon-trace',
+  'mirror-shard': 'mirror-shard',
+  'film-strip': 'film-strip',
+  'spray-stencil': 'spray-stencil',
+  'echo-step-print': 'echo-step-print',
+  'photo-polaroid': 'photo-polaroid',
+  'photo-stamp': 'photo-stamp',
+  'photo-stack': 'photo-stack',
+  'outline-flash': 'outline-flash',
 };
 
 /**
@@ -1135,7 +1452,8 @@ export function personRenderPayload(
       : c.mode === 'neon-outline' ||
           (NEW_OUTLINE_EFFECT_MODES as readonly string[]).includes(c.mode) ||
           (INSET_EFFECT_MODES as readonly string[]).includes(c.mode) ||
-          isCloneEffectMode(c.mode)
+          isCloneEffectMode(c.mode) ||
+          isArtisticEffectMode(c.mode)
         ? c.neonColor // outline graphic / inset border / clone outline colour
         : c.mode === 'ink-splatter'
           ? c.splatterColor
@@ -1151,7 +1469,7 @@ export function personRenderPayload(
     shadowColor: c.mode === 'posterize' ? palette[0] : c.shadowColor,
     midColor: paletteMid,
     highlightColor:
-      c.mode === 'halftone'
+      c.mode === 'halftone' || c.mode === 'halftone-dissolve'
         ? c.halftonePaperColor
         : c.mode === 'posterize'
           ? palette[palette.length - 1]
@@ -1165,7 +1483,7 @@ export function personRenderPayload(
     opacity: c.opacity,
     halftoneScale: c.halftoneDotSize,
     halftoneAngle: c.halftoneAngle,
-    paperFill: c.mode === 'halftone',
+    paperFill: c.mode === 'halftone' || c.mode === 'halftone-dissolve',
     outlineWidth:
       c.mode === 'sticker' ? c.stickerOutlineWidth : c.neonOutlineWidth,
     // Legacy approximation; exact fields below win on new native.
@@ -1181,7 +1499,8 @@ export function personRenderPayload(
       c.mode === 'ink-splatter' ||
       (NEW_OUTLINE_EFFECT_MODES as readonly string[]).includes(c.mode) ||
       (INSET_EFFECT_MODES as readonly string[]).includes(c.mode) ||
-      isCloneEffectMode(c.mode),
+      isCloneEffectMode(c.mode) ||
+      isArtisticEffectMode(c.mode),
     splitAmount: c.rgbOffset,
     splitAngle: c.rgbAngle,
     splatterScale: Math.min(
@@ -1269,14 +1588,21 @@ export function subjectMixFactor(
     case 'stencil':
     case 'duotone':
     case 'halftone':
-    case 'posterize': {
+    case 'posterize':
+    case 'chalk-sketch':
+    case 'spray-stencil':
+    case 'halftone-dissolve':
+    case 'echo-step-print': {
       const t = toneValue(luma709(r, g, b), config.threshold, config.contrast);
       const v =
         config.mode === 'stencil' || config.mode === 'posterize'
           ? posterizeValue(t, config.levels, config.softness)
-          : config.mode === 'duotone'
+          : config.mode === 'duotone' || config.mode === 'chalk-sketch'
             ? duotoneValue(t)
-            : 1 - t; // halftone ink coverage: dark pixel → full ink
+            : config.mode === 'halftone' ||
+                config.mode === 'halftone-dissolve'
+              ? 1 - t // halftone ink coverage: dark pixel → full ink
+              : posterizeValue(t, config.levels, config.softness);
       return config.invert ? 1 - v : v;
     }
     default:
@@ -1295,7 +1621,8 @@ export function subjectColorHex(
   switch (config.mode) {
     case 'silhouette':
       return config.color;
-    case 'halftone': {
+    case 'halftone':
+    case 'halftone-dissolve': {
       // Average ink/paper mix at this coverage (dots average out).
       const coverage = subjectMixFactor(config, r, g, b);
       const paper = hexToRgb(config.halftonePaperColor);
@@ -1312,7 +1639,10 @@ export function subjectColorHex(
       return paletteColorForBand(config.posterizePalette, band, config.levels);
     }
     case 'stencil':
-    case 'duotone': {
+    case 'duotone':
+    case 'chalk-sketch':
+    case 'spray-stencil':
+    case 'echo-step-print': {
       const v = subjectMixFactor(config, r, g, b);
       const shadow = hexToRgb(config.shadowColor);
       const highlight = hexToRgb(config.highlightColor);
@@ -1455,6 +1785,55 @@ export function clonePersonLayers(config: PersonRenderConfig): ClonePersonLayer[
     flipped: config.mode === 'mirror-clone' && index === count - 1,
     opacity,
   }));
+}
+
+/** Normalised read of a standalone artistic config — the alias
+ *  table in the file header as data, mirrored natively. Null for
+ *  non-artistic modes. `intensity` is splatterAmount (photo
+ *  modes: print scale fraction), `repeats` echoCount, `tiltDeg`
+ *  rgbAngle for photo modes / shard facet angle for
+ *  mirror-shard, else 0. */
+export interface ArtisticEffectSpec {
+  mode: ArtisticEffectMode;
+  primaryColor: string;
+  secondaryColor: string;
+  edgeWidthPx: number;
+  glowRadiusPx: number;
+  glowIntensity: number;
+  intensity: number;
+  featureScale: number;
+  repeats: number;
+  offsetXPx: number;
+  offsetYPx: number;
+  repeatOpacity: number;
+  tiltDeg: number;
+  opacity: number;
+}
+
+export function artisticEffectSpec(
+  config: PersonRenderConfig,
+): ArtisticEffectSpec | null {
+  if (!isArtisticEffectMode(config.mode)) return null;
+  const photo =
+    config.mode === 'photo-polaroid' ||
+    config.mode === 'photo-stamp' ||
+    config.mode === 'photo-stack';
+  return {
+    mode: config.mode,
+    primaryColor: config.neonColor,
+    secondaryColor: config.echoColor,
+    edgeWidthPx: config.neonOutlineWidth,
+    glowRadiusPx: config.neonGlowRadius,
+    glowIntensity: clamp01(config.neonGlowIntensity),
+    intensity: clamp01(config.splatterAmount),
+    featureScale: config.splatterScale,
+    repeats: clampInt(config.echoCount, 1, 1, 6),
+    offsetXPx: config.echoOffsetX,
+    offsetYPx: config.echoOffsetY,
+    repeatOpacity: clamp01(config.echoOpacity),
+    tiltDeg: photo || config.mode === 'mirror-shard' ? config.rgbAngle : 0,
+    opacity: clamp01(config.opacity),
+  };
 }
 
 /**

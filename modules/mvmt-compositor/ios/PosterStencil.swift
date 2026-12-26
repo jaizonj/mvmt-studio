@@ -105,6 +105,50 @@ import Foundation
 //   carry every copy. Layout is a pure function of mode +
 //   config + quantised matte centroid: deterministic,
 //   preview = export.
+//   standalone artistic modes (2026-12-26, Mask-tab contract;
+//   native ids = JS ids, alias fields per posterStencil.ts
+//   header / artisticEffectSpec): 'torn-paper' filmed person
+//   on a noise-torn paper cut-out (dilated matte through the
+//   splatter dissolve) + lifted shadow, 'sticker-peel'
+//   die-cut sticker whose matte edge lifts into a shaded
+//   peel flap toward the echo-offset corner, 'chalk-sketch'
+//   duotone chalk ramp + hatch/grain + chalk contour,
+//   'ink-splash' ink burst layers (splatter dissolve on a
+//   wide dilation) behind the filmed person, 'halftone-
+//   dissolve' ink dots on paper inside the matte dissolving
+//   into scattered dots outside it, 'neon-trace' bright
+//   contour ring + fading translated trail rings + glow,
+//   'mirror-shard' person fractured into hash-offset mirror
+//   facets with bright facet edges (each facet gated by the
+//   matte at its own offset), 'film-strip' the finished
+//   frame repeated down a sprocket-holed strip over the
+//   plate, 'spray-stencil' two-tone stencil + overspray
+//   grain outside the edge, 'echo-step-print' posterized
+//   person over stepped solid print echoes, 'photo-
+//   polaroid' / 'photo-stamp' / 'photo-stack' framed prints
+//   of the finished frame (thick polaroid foot / perforated
+//   stamp edge / fanned stack, tilt = splitAngle), and
+//   'outline-flash' filmed person + white-hot outline ring
+//   flashing on the beat/time phase (fill untouched, unlike
+//   silhouette-flash). Alias read: color = primary paper/
+//   frame/ink, outlineWidth = edge/frame width, glow pair =
+//   glow or print shadow, splatterAmount = intensity
+//   (photo/film: print/strip scale fraction), splatterScale
+//   = texture scale (18 x feature scale), echoCount =
+//   repeats (capped per mode: ink layers 3, stack 4, film
+//   cells 6, trace trails 6), echoOffset/echoAngle = repeat/
+//   shadow/peel direction, echoOpacity = repeat/shadow
+//   opacity, shadow/highlight = ink/paper tones, threshold/
+//   contrast/levels/softness/invert = tone curve, halftone*
+//   = dissolve screen, splitAmount/splitAngle = shard facet
+//   offset / photo tilt. Photo/film modes stage like the
+//   insets (foreground = opaque finished frame, prints
+//   contain plate pixels); the rest are premultiplied
+//   subject layers. All hash/geometry inputs are config +
+//   canvas + quantised centroid + EDL time: deterministic,
+//   preview = export, every loop/radius bounded, any kernel
+//   failure returns nil and the caller renders the original
+//   masked composite.
 //   Animation time arrives as a resolved param from the EDL
 //   clock (staged timeSeconds/bpm) — deterministic, preview =
 //   export, never wall clock. Near-black `color` is replaced by
@@ -129,7 +173,12 @@ import Foundation
 // neon/splatter/echo — see the translation note above):
 //   'normal' | 'silhouette' | 'stencil' | 'duotone' | 'posterize'
 //   | 'halftone' | 'neon' | 'rgb-split' | 'splatter' | 'sticker'
-//   | 'echo'
+//   | 'echo' | outline/inset/clone ids (header) | 'torn-paper'
+//   | 'sticker-peel' | 'chalk-sketch' | 'ink-splash'
+//   | 'halftone-dissolve' | 'neon-trace' | 'mirror-shard'
+//   | 'film-strip' | 'spray-stencil' | 'echo-step-print'
+//   | 'photo-polaroid' | 'photo-stamp' | 'photo-stack'
+//   | 'outline-flash'
 //
 // Bridge fields (PersonRenderRecord below; CompositePersonRender
 // in modules/mvmt-compositor/src/index.ts). App payloads always
@@ -307,7 +356,12 @@ struct PersonRenderRecord: Record {
   /// 'dotted-contour' | 'flame-outline' | 'electric-outline' |
   /// 'sparkle-trail' | 'outline-pulse' | 'silhouette-flash' |
   /// 'recursive-inset' | 'inset-clone' | 'twin-clone' |
-  /// 'triple-clone' | 'mirror-clone' ('normal' = absent).
+  /// 'triple-clone' | 'mirror-clone' | 'torn-paper' |
+  /// 'sticker-peel' | 'chalk-sketch' | 'ink-splash' |
+  /// 'halftone-dissolve' | 'neon-trace' | 'mirror-shard' |
+  /// 'film-strip' | 'spray-stencil' | 'echo-step-print' |
+  /// 'photo-polaroid' | 'photo-stamp' | 'photo-stack' |
+  /// 'outline-flash' ('normal' = absent).
   @Field
   var mode: String = "normal"
 
@@ -460,7 +514,12 @@ struct PersonRenderRecord: Record {
       "scribble", "doodle", "rgb-outline", "dotted-contour",
       "flame-outline", "electric-outline", "sparkle-trail",
       "outline-pulse", "silhouette-flash", "recursive-inset",
-      "inset-clone", "twin-clone", "triple-clone", "mirror-clone":
+      "inset-clone", "twin-clone", "triple-clone", "mirror-clone",
+      "torn-paper", "sticker-peel", "chalk-sketch", "ink-splash",
+      "halftone-dissolve", "neon-trace", "mirror-shard",
+      "film-strip", "spray-stencil", "echo-step-print",
+      "photo-polaroid", "photo-stamp", "photo-stack",
+      "outline-flash":
       return true
     default:
       return false
@@ -504,6 +563,20 @@ struct PersonRenderResolved {
     case twinClone = 24
     case tripleClone = 25
     case mirrorClone = 26
+    case tornPaper = 27
+    case stickerPeel = 28
+    case chalkSketch = 29
+    case inkSplash = 30
+    case halftoneDissolve = 31
+    case neonTrace = 32
+    case mirrorShard = 33
+    case filmStrip = 34
+    case sprayStencil = 35
+    case echoStepPrint = 36
+    case photoPolaroid = 37
+    case photoStamp = 38
+    case photoStack = 39
+    case outlineFlash = 40
   }
 
   var mode: Mode
@@ -542,6 +615,14 @@ struct PersonRenderResolved {
   /// red samples at +offset, blue at −offset.
   var splitDX: CGFloat
   var splitDY: CGFloat
+  /// Raw splitAngle degrees (screen-space): shard facet axis /
+  /// photo print tilt, where splitAmount may be 0.
+  var angleDeg: Double
+  /// Texture/feature scale alias (payload splatterScale px =
+  /// 18 x scale), clamped to the JS range.
+  var featureScale: Double {
+    min(3, max(0.25, Double(splatterCellPx) / (18 * scale)))
+  }
   var splatterCellPx: Float
   var splatterAmount: Float
   var seed: Float
@@ -583,6 +664,20 @@ struct PersonRenderResolved {
     case "twin-clone": mode = .twinClone
     case "triple-clone": mode = .tripleClone
     case "mirror-clone": mode = .mirrorClone
+    case "torn-paper": mode = .tornPaper
+    case "sticker-peel": mode = .stickerPeel
+    case "chalk-sketch": mode = .chalkSketch
+    case "ink-splash": mode = .inkSplash
+    case "halftone-dissolve": mode = .halftoneDissolve
+    case "neon-trace": mode = .neonTrace
+    case "mirror-shard": mode = .mirrorShard
+    case "film-strip": mode = .filmStrip
+    case "spray-stencil": mode = .sprayStencil
+    case "echo-step-print": mode = .echoStepPrint
+    case "photo-polaroid": mode = .photoPolaroid
+    case "photo-stamp": mode = .photoStamp
+    case "photo-stack": mode = .photoStack
+    case "outline-flash": mode = .outlineFlash
     default: mode = .duotone
     }
     // Per-mode fallbacks match the header's recommended JS
@@ -590,15 +685,19 @@ struct PersonRenderResolved {
     // designed palette, not to black.
     let primaryFallback: String
     switch mode {
-    case .neon, .splatter, .hearts, .doodle, .outlinePulse:
+    case .neon, .splatter, .hearts, .doodle, .outlinePulse,
+      .echoStepPrint:
       primaryFallback = "#FF2E88"
     case .sticker, .chalkOutline, .scribble, .dottedContour,
       .recursiveInset, .insetClone, .twinClone, .tripleClone,
-      .mirrorClone:
+      .mirrorClone, .stickerPeel, .chalkSketch, .mirrorShard,
+      .photoPolaroid, .photoStamp, .photoStack:
       primaryFallback = "#FFFFFF"
+    case .tornPaper: primaryFallback = "#F4E9D8"
     case .flameOutline: primaryFallback = "#FF6A00"
-    case .electricOutline, .freezeGhost: primaryFallback = "#33CCFF"
-    case .sparkleTrail: primaryFallback = "#FFD166"
+    case .electricOutline, .freezeGhost, .neonTrace:
+      primaryFallback = "#33CCFF"
+    case .sparkleTrail, .outlineFlash: primaryFallback = "#FFE93D"
     default: primaryFallback = "#101014"
     }
     primary =
@@ -610,7 +709,7 @@ struct PersonRenderResolved {
     // primary for these modes): substitute the designed colour.
     switch mode {
     case .hearts, .chalkOutline, .flameOutline, .electricOutline,
-      .sparkleTrail, .outlinePulse:
+      .sparkleTrail, .outlinePulse, .neonTrace, .outlineFlash:
       let luma = 0.2126 * primary.x + 0.7152 * primary.y
         + 0.0722 * primary.z
       if luma < 0.08, let designed = Self.vector(hex: primaryFallback) {
@@ -640,9 +739,10 @@ struct PersonRenderResolved {
     threshold = Float(Self.clamp(record.threshold, fallback: 0.5, 0...1))
     let contrastFallback: Double
     switch mode {
-    case .stencil, .splatter: contrastFallback = 2.2
-    case .posterize: contrastFallback = 1.6
-    case .halftone: contrastFallback = 1.4
+    case .stencil, .splatter, .sprayStencil: contrastFallback = 2.2
+    case .posterize, .chalkSketch, .echoStepPrint:
+      contrastFallback = 1.6
+    case .halftone, .halftoneDissolve: contrastFallback = 1.4
     case .duotone: contrastFallback = 1.15
     default: contrastFallback = 1
     }
@@ -656,7 +756,15 @@ struct PersonRenderResolved {
     invert = record.invert ? 1 : 0
     opacity = Float(Self.clamp(record.opacity, fallback: 1, 0...1))
 
-    scale = max(0.25, (canvasWidth.isFinite ? canvasWidth : 1080) / 1080)
+    // Scale capped at 4: every pixel param below (outline, glow
+    // sigma, split/echo offsets) is multiplied by it and sizes
+    // morphology/blur kernels — unbounded scale = unbounded GPU
+    // allocation on a corrupt canvas width (jetsam hardening).
+    scale = min(
+      4,
+      max(
+        0.25,
+        (canvasWidth.isFinite && canvasWidth > 0 ? canvasWidth : 1080) / 1080))
     halftoneCellPx = Float(
       Self.clamp(record.halftoneScale, fallback: 14, 4...48) * scale)
     let halftoneRad =
@@ -690,6 +798,7 @@ struct PersonRenderResolved {
       Self.clamp(record.splitAngle, fallback: 0, -180...180) * .pi / 180
     splitDX = CGFloat(splitPx * cos(splitRad))
     splitDY = CGFloat(-splitPx * sin(splitRad))
+    angleDeg = Self.clamp(record.splitAngle, fallback: 0, -180...180)
     splatterCellPx = Float(
       Self.clamp(record.splatterScale, fallback: 18, 4...64) * scale)
     splatterAmount = Float(
@@ -719,6 +828,10 @@ struct PersonRenderResolved {
 
   /// '#RRGGBB' → vec3 colour vector, nil when malformed.
   static func vector(hex: String) -> CIVector? {
+    // Bound the input before trimming/scanning: a bridge payload
+    // carrying a megabyte "hex" string must not be walked per
+    // frame. Legit values are '#RRGGBB' plus stray whitespace.
+    guard hex.count <= 16 else { return nil }
     var text = hex.trimmingCharacters(in: .whitespaces)
     if text.hasPrefix("#") { text.removeFirst() }
     guard text.count == 6, let value = UInt32(text, radix: 16) else { return nil }
@@ -749,8 +862,75 @@ final class PosterStencilRenderer {
   /// Downsample render for the inset-clone matte centroid
   /// (same synchronous-small-render pattern as ProCompositor's
   /// plate stats). Only touched on the compositor queue, under
-  /// the transition renderer's render lock.
-  private let centroidContext = CIContext(options: [.useSoftwareRenderer: false])
+  /// the transition renderer's render lock. Intermediates are
+  /// not cached: a 24×24 stats render must not pin full-canvas
+  /// alpha intermediates in the context cache between frames.
+  private let centroidContext = CIContext(options: [
+    .useSoftwareRenderer: false, .cacheIntermediates: false,
+  ])
+  /// Last refined alpha(s), keyed by mask/guide object identity
+  /// + params fingerprint. A layered stack (≤3 layers) stages
+  /// every layer through the SAME matte/guide objects in one
+  /// frame graph; without this each layer re-ran the ~25-pass
+  /// MaskEdgeRefiner pipeline. Bounded to 2 entries (own +
+  /// clone matte); the alpha graph retains its mask/guide, so
+  /// an identity can never be recycled while its entry lives,
+  /// and the next frame's new objects simply miss + replace.
+  private var alphaMemo: [AlphaMemoEntry] = []
+
+  private struct AlphaMemoEntry {
+    var maskID: ObjectIdentifier
+    var guideID: ObjectIdentifier
+    var clone: Bool
+    var extent: CGRect
+    var edge: Double
+    var contractPx: Double
+    var softenScale: Double
+    var snapStrength: Double
+    var guidedRefinement: Bool
+    var edgePreserveUpsample: Bool
+    var fineDetail: Bool
+    var alpha: CIImage
+  }
+
+  private func refinedAlphaMemoized(
+    mask: CIImage, guide: CIImage, guideKey: CIImage,
+    params: MaskEdgeParams,
+    resolved: MaskEdgeResolved, clone: Bool, extent: CGRect
+  ) -> CIImage? {
+    // Key on the UNCROPPED guide object: stagedImpl crops the
+    // guide per layer, and each crop is a fresh CIImage whose
+    // identity would miss the memo every time.
+    let maskID = ObjectIdentifier(mask)
+    let guideID = ObjectIdentifier(guideKey)
+    if let hit = alphaMemo.first(where: {
+      $0.maskID == maskID && $0.guideID == guideID && $0.clone == clone
+        && $0.extent == extent && $0.edge == params.edge
+        && $0.contractPx == params.contractPx
+        && $0.softenScale == params.softenScale
+        && $0.snapStrength == params.snapStrength
+        && $0.guidedRefinement == params.guidedRefinement
+        && $0.edgePreserveUpsample == params.edgePreserveUpsample
+        && $0.fineDetail == params.fineDetail
+    }) {
+      return hit.alpha
+    }
+    guard
+      let alpha = (clone ? cloneRefiner : refiner).refinedAlpha(
+        mask: mask, guide: guide, params: params,
+        resolved: resolved, extent: extent)
+    else { return nil }
+    alphaMemo.append(
+      AlphaMemoEntry(
+        maskID: maskID, guideID: guideID, clone: clone, extent: extent,
+        edge: params.edge, contractPx: params.contractPx,
+        softenScale: params.softenScale, snapStrength: params.snapStrength,
+        guidedRefinement: params.guidedRefinement,
+        edgePreserveUpsample: params.edgePreserveUpsample,
+        fineDetail: params.fineDetail, alpha: alpha))
+    if alphaMemo.count > 2 { alphaMemo.removeFirst(alphaMemo.count - 2) }
+    return alpha
+  }
 
   /// One clip after the poster stage: `foreground` is the styled
   /// person premultiplied over transparency (what background-
@@ -800,10 +980,63 @@ final class PosterStencilRenderer {
     cloneMask: CIImage? = nil,
     extent: CGRect
   ) -> Staged? {
-    guard let config = PersonRenderResolved(
-        render, canvasWidth: Double(extent.width)),
-      extent.width > 0, extent.height > 0
+    // Per-frame discipline: temporaries drain in an
+    // autoreleasepool instead of accumulating in the compositor
+    // queue's pool, and any validate-and-raise from a filter /
+    // kernel apply reads as nil — the caller then renders the
+    // normal masked composite / original frame, never black.
+    var result: Staged?
+    let exception = MvmtExceptionGuard.catching {
+      result = autoreleasepool {
+        self.stagedImpl(
+          foreground: foreground, mask: mask, background: background,
+          render: render, edge: edge, edgeDetail: edgeDetail,
+          fineDetail: fineDetail, tier: tier, slot: slot,
+          timeSeconds: timeSeconds, bpm: bpm,
+          beatOffsetSeconds: beatOffsetSeconds,
+          cloneForeground: cloneForeground, cloneMask: cloneMask,
+          extent: extent)
+      }
+    }
+    return exception == nil ? result : nil
+  }
+
+  private func stagedImpl(
+    foreground: CIImage,
+    mask: CIImage,
+    background: CIImage,
+    render: PersonRenderRecord?,
+    edge: Double,
+    edgeDetail: CompositeEdgeDetailRecord? = nil,
+    fineDetail: Bool = false,
+    tier: PreviewQualityTier = .full,
+    slot: Int = 0,
+    timeSeconds: Double = 0,
+    bpm: Double? = nil,
+    beatOffsetSeconds: Double = 0,
+    cloneForeground: CIImage? = nil,
+    cloneMask: CIImage? = nil,
+    extent: CGRect
+  ) -> Staged? {
+    // Bounded canvas (an infinite extent passes a plain > 0
+    // check and sizes unbounded GPU intermediates) and bounded
+    // slot (slot keys the purpose-filter cache; an unbounded
+    // slot stream would grow it without limit). Layer stacks
+    // send slot 0…2; 0…7 leaves headroom.
+    guard extent.origin.x.isFinite, extent.origin.y.isFinite,
+      extent.width.isFinite, extent.height.isFinite,
+      extent.width > 0, extent.height > 0,
+      extent.width <= MaskEdgeRefiner.maxCanvasEdge,
+      extent.height <= MaskEdgeRefiner.maxCanvasEdge,
+      extent.width * extent.height <= MaskEdgeRefiner.maxCanvasPixels,
+      let config = PersonRenderResolved(
+        render, canvasWidth: Double(extent.width))
     else { return nil }
+    let slot = min(7, max(0, slot))
+    let timeSeconds = timeSeconds.isFinite
+      ? min(86_400, max(0, timeSeconds)) : 0
+    let beatOffsetSeconds = beatOffsetSeconds.isFinite
+      ? beatOffsetSeconds : 0
 
     let fg = foreground.cropped(to: extent)
     let bg = background.cropped(to: extent)
@@ -834,9 +1067,9 @@ final class PosterStencilRenderer {
       softenScale: params.softenScale, fineDetail: fineDetail,
       canvasWidth: Double(extent.width))
     guard
-      let alpha = refiner.refinedAlpha(
-        mask: mask, guide: fg, params: params, resolved: resolved,
-        extent: extent)
+      let alpha = refinedAlphaMemoized(
+        mask: mask, guide: fg, guideKey: foreground, params: params,
+        resolved: resolved, clone: false, extent: extent)
     else { return nil }
 
     switch config.mode {
@@ -853,19 +1086,27 @@ final class PosterStencilRenderer {
       // refiner. Failure drops to own-person copies.
       var cloneAlpha: CIImage?
       if let cloneForeground, let cloneMask {
-        cloneAlpha = cloneRefiner.refinedAlpha(
+        cloneAlpha = refinedAlphaMemoized(
           mask: cloneMask, guide: cloneForeground.cropped(to: extent),
-          params: params, resolved: resolved, extent: extent)
+          guideKey: cloneForeground, params: params,
+          resolved: resolved, clone: true, extent: extent)
       }
       return stagedClone(
         fg: fg, alpha: alpha,
         cloneFg: cloneAlpha != nil ? cloneForeground?.cropped(to: extent) : nil,
         cloneAlpha: cloneAlpha,
         bg: bg, config: config, slot: slot, extent: extent)
+    case .filmStrip, .photoPolaroid, .photoStamp, .photoStack:
+      return stagedPrint(
+        fg: fg, alpha: alpha, bg: bg, config: config, slot: slot,
+        extent: extent)
     case .halftone, .neon, .rgbSplit, .splatter, .sticker, .echo,
       .hearts, .chalkOutline, .freezeGhost, .scribble, .doodle,
       .rgbOutline, .dottedContour, .flameOutline, .electricOutline,
-      .sparkleTrail, .outlinePulse, .silhouetteFlash:
+      .sparkleTrail, .outlinePulse, .silhouetteFlash,
+      .tornPaper, .stickerPeel, .chalkSketch, .inkSplash,
+      .halftoneDissolve, .neonTrace, .mirrorShard, .sprayStencil,
+      .echoStepPrint, .outlineFlash:
       guard
         let premultiplied = premultipliedSubject(
           fg: fg, alpha: alpha, config: config, slot: slot,
@@ -1148,7 +1389,9 @@ final class PosterStencilRenderer {
     for index in 0..<count {
       let isCloneCopy = cloneLayer != nil
         && (count == 3 ? index != 1 : index == count - 1)
-      let layer = isCloneCopy ? cloneLayer! : ownLayer
+      // No force-unwrap: a clone copy without a clone layer
+      // (impossible by construction) degrades to the own layer.
+      let layer = isCloneCopy ? (cloneLayer ?? ownLayer) : ownLayer
       let anchor = isCloneCopy ? cloneCenter : ownCenter
       let offsetX = (Double(index) - Double(count - 1) / 2)
         * spacing * Double(extent.width)
@@ -1267,6 +1510,11 @@ final class PosterStencilRenderer {
     opacity: Float, config: PersonRenderResolved,
     purpose: String, extent: CGRect
   ) -> CIImage {
+    // Degenerate box geometry drops the inset, keeps the frame.
+    guard scale.isFinite, scale >= 0.05, scale <= 1,
+      center.x.isFinite, center.y.isFinite,
+      borderPx.isFinite, borderPx >= 0, borderPx <= 256
+    else { return result }
     let innerRect = CGRect(
       x: center.x - extent.width * scale / 2,
       y: center.y - extent.height * scale / 2,
@@ -1336,9 +1584,12 @@ final class PosterStencilRenderer {
   /// render fails — the caller uses the fixed drift home. No
   /// temporal state: same frame + config = same centroid.
   private func matteCentroid(alpha: CIImage, extent: CGRect) -> CGPoint? {
-    guard extent.width.isFinite, extent.height.isFinite,
+    guard extent.origin.x.isFinite, extent.origin.y.isFinite,
+      extent.width.isFinite, extent.height.isFinite,
       extent.width > 0, extent.height > 0,
-      extent.width <= 8192, extent.height <= 8192
+      extent.width <= MaskEdgeRefiner.maxCanvasEdge,
+      extent.height <= MaskEdgeRefiner.maxCanvasEdge,
+      extent.width * extent.height <= MaskEdgeRefiner.maxCanvasPixels
     else { return nil }
     let side = 24
     let scaled = alpha
@@ -1350,12 +1601,14 @@ final class PosterStencilRenderer {
     var bytes = [UInt8](repeating: 0, count: side * side * 4)
     let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)
     _ = MvmtExceptionGuard.catching { [self] in
-      bytes.withUnsafeMutableBytes { raw in
-        guard let base = raw.baseAddress else { return }
-        centroidContext.render(
-          scaled, toBitmap: base, rowBytes: side * 4,
-          bounds: CGRect(x: 0, y: 0, width: side, height: side),
-          format: .RGBA8, colorSpace: colorSpace)
+      autoreleasepool {
+        bytes.withUnsafeMutableBytes { raw in
+          guard let base = raw.baseAddress else { return }
+          centroidContext.render(
+            scaled, toBitmap: base, rowBytes: side * 4,
+            bounds: CGRect(x: 0, y: 0, width: side, height: side),
+            format: .RGBA8, colorSpace: colorSpace)
+        }
       }
     }
     var weightSum = 0.0
@@ -1565,12 +1818,21 @@ final class PosterStencilRenderer {
         timeSeconds: timeSeconds, bpm: bpm,
         beatOffsetSeconds: beatOffsetSeconds, extent: extent)
 
+    case .tornPaper, .stickerPeel, .chalkSketch, .inkSplash,
+      .halftoneDissolve, .neonTrace, .mirrorShard, .sprayStencil,
+      .echoStepPrint, .outlineFlash:
+      return artisticSubject(
+        fg: fg, alpha: alpha, config: config, slot: slot,
+        timeSeconds: timeSeconds, bpm: bpm,
+        beatOffsetSeconds: beatOffsetSeconds, extent: extent)
+
     case .silhouette, .stencil, .duotone, .posterize,
       .recursiveInset, .insetClone, .twinClone, .tripleClone,
-      .mirrorClone:
-      // Ramp modes stage via stagedRamp, inset/clone modes via
-      // stagedInset/stagedClone (all need the plate); never
-      // reached here.
+      .mirrorClone, .filmStrip, .photoPolaroid, .photoStamp,
+      .photoStack:
+      // Ramp modes stage via stagedRamp, inset/clone/print
+      // modes via stagedInset/stagedClone/stagedPrint (all
+      // need the plate); never reached here.
       return nil
     }
   }
@@ -1748,6 +2010,822 @@ final class PosterStencilRenderer {
     }
   }
 
+  // MARK: Standalone artistic modes (2026-12-26)
+
+  /// Solid colour frame in canvas space (paper / ink / ring
+  /// subjects for the premultiply + splatter kernels).
+  private func solidFrame(_ color: CIVector, extent: CGRect) -> CIImage {
+    CIImage(
+      color: CIColor(red: color.x, green: color.y, blue: color.z)
+    ).cropped(to: extent)
+  }
+
+  /// Solid colour through a grayscale alpha image (rgb = alpha,
+  /// the matte convention), premultiplied over transparency.
+  private func solidLayer(
+    color: CIVector, alpha: CIImage, opacity: Float, extent: CGRect
+  ) -> CIImage? {
+    PosterStencilKernels.premultiply?.apply(
+      extent: extent,
+      roiCallback: { _, rect in rect },
+      arguments: [
+        solidFrame(color, extent: extent), alpha,
+        NSNumber(value: opacity),
+      ])?.cropped(to: extent)
+  }
+
+  /// Filmed person through the matte, premultiplied.
+  private func filmedLayer(
+    fg: CIImage, alpha: CIImage, extent: CGRect
+  ) -> CIImage? {
+    PosterStencilKernels.premultiply?.apply(
+      extent: extent,
+      roiCallback: { _, rect in rect },
+      arguments: [fg, alpha, NSNumber(value: Float(1))])?
+      .cropped(to: extent)
+  }
+
+  /// Matte edge band (dilated minus matte) as grayscale.
+  private func bandLayer(
+    dilated: CIImage, alpha: CIImage, extent: CGRect
+  ) -> CIImage? {
+    PosterStencilKernels.band?.apply(
+      extent: extent,
+      roiCallback: { _, rect in rect },
+      arguments: [dilated, alpha])?.cropped(to: extent)
+  }
+
+  /// Splatter-kernel layer: subject colour with a hash-dissolved
+  /// edge + droplets, driven by a blurred-alpha proximity image.
+  /// Reused for the torn-paper cut-out and the ink burst, where
+  /// the "subject" is a solid paper/ink frame and the alpha is a
+  /// dilated matte — the dissolve then eats the paper/ink edge.
+  private func splatterLayer(
+    subject: CIImage, alpha: CIImage, prox: CIImage, ink: CIVector,
+    cellPx: Float, amount: Float, config: PersonRenderResolved,
+    extent: CGRect
+  ) -> CIImage? {
+    PosterStencilKernels.splatter?.apply(
+      extent: extent,
+      roiCallback: { _, rect in rect },
+      arguments: [
+        CISampler(image: subject),
+        CISampler(image: alpha),
+        CISampler(image: prox),
+        ink,
+        NSNumber(value: cellPx),
+        NSNumber(value: amount),
+        NSNumber(value: config.seed),
+        CIVector(x: extent.origin.x, y: extent.origin.y),
+      ])?.cropped(to: extent)
+  }
+
+  /// Standalone artistic subject modes: ONE premultiplied layer
+  /// over transparency (caller composites over the plate /
+  /// scales opacity), like the expansion modes. Alias fields
+  /// per the header; every radius/loop is bounded and any
+  /// essential kernel/filter failure returns nil so the caller
+  /// renders the original masked composite. Filmed colour is
+  /// only ever multiplied by the matte at the position it was
+  /// sampled (mirror-shard gates each facet by its own offset
+  /// matte); paper/ink/ring colours are synthesised constants.
+  private func artisticSubject(
+    fg: CIImage, alpha: CIImage, config: PersonRenderResolved,
+    slot: Int, timeSeconds: Double, bpm: Double?,
+    beatOffsetSeconds: Double, extent: CGRect
+  ) -> CIImage? {
+    let scale = config.scale
+    let intensity = Double(config.splatterAmount)
+    let feature = config.featureScale
+    // Repeat/shadow opacity alias; absent (legacy payloads)
+    // reads as the designed mid value, never invisible.
+    let aux: Float = config.echoOpacity >= 0
+      ? min(1, config.echoOpacity) : 0.45
+    let origin = CIVector(x: extent.origin.x, y: extent.origin.y)
+    let tone = CIVector(
+      x: CGFloat(config.threshold), y: CGFloat(config.contrast),
+      z: CGFloat(config.levels), w: CGFloat(config.softness))
+
+    switch config.mode {
+    case .tornPaper:
+      // Paper cut-out: matte dilated by a paper margin, its
+      // edge torn by the splatter hash dissolve (+ paper
+      // flecks), lifted shadow offset along the echo direction
+      // (capped so a stale echo offset cannot detach it),
+      // filmed person on top.
+      let margin = min(
+        64 * scale,
+        max(config.outlinePx, 20 * scale) * (0.7 + 0.6 * intensity))
+      let shadowCap = CGFloat(48 * scale)
+      guard
+        let dilated = morphology(
+          purpose: "art|\(slot)|dilate", alpha, radius: margin,
+          dilate: true, extent: extent),
+        let prox = blur(
+          purpose: "art|\(slot)|prox", dilated,
+          sigma: max(4, margin * 0.55), extent: extent),
+        let shadowBlur = blur(
+          purpose: "art|\(slot)|shadow",
+          translated(
+            dilated,
+            dx: min(shadowCap, max(-shadowCap, config.echoDX)),
+            dy: min(shadowCap, max(-shadowCap, config.echoDY)),
+            extent: extent),
+          sigma: max(3, 10 * scale), extent: extent),
+        let shadow = solidLayer(
+          color: config.shadow, alpha: shadowBlur, opacity: aux,
+          extent: extent),
+        let paper = splatterLayer(
+          subject: solidFrame(config.primary, extent: extent),
+          alpha: dilated, prox: prox, ink: config.primary,
+          cellPx: Float(18 * scale * feature),
+          amount: config.splatterAmount, config: config,
+          extent: extent),
+        let person = filmedLayer(fg: fg, alpha: alpha, extent: extent)
+      else { return nil }
+      return person.composited(over: paper.composited(over: shadow))
+        .cropped(to: extent)
+
+    case .stickerPeel:
+      // Die-cut sticker (sticker kernel: ring + shadow + filmed
+      // person) with a peel flap over the matte edge in the
+      // echo-offset corner sector: shaded underside, bright
+      // fold crease, lifted tip past the ring, cast shadow on
+      // the person just inside the fold (peelFlap kernel).
+      let width = config.outlinePx >= 2 * scale
+        ? min(config.outlinePx, 32 * scale) : 16 * scale
+      guard
+        let dilated = morphology(
+          purpose: "art|\(slot)|dilate", alpha, radius: width,
+          dilate: true, extent: extent),
+        let band = bandLayer(
+          dilated: dilated, alpha: alpha, extent: extent),
+        let prox = blur(
+          purpose: "art|\(slot)|prox", alpha,
+          sigma: max(4, width * 1.1), extent: extent),
+        let shadow = blur(
+          purpose: "art|\(slot)|shadow",
+          translated(
+            dilated, dx: 0, dy: CGFloat(-width * 0.5), extent: extent),
+          sigma: max(2, width * 0.7), extent: extent),
+        let base = PosterStencilKernels.sticker?.apply(
+          extent: extent,
+          roiCallback: { _, rect in rect },
+          arguments: [
+            fg, alpha, dilated, shadow, config.primary,
+            NSNumber(value: aux),
+          ])?.cropped(to: extent)
+      else { return nil }
+      let center = matteCentroid(alpha: alpha, extent: extent)
+        ?? CGPoint(x: extent.midX, y: extent.midY)
+      var dirX = Double(config.echoDX)
+      var dirY = Double(config.echoDY)
+      let dirLen = (dirX * dirX + dirY * dirY).squareRoot()
+      if dirLen < 4 {
+        // Designed corner: up-right on screen (CI y up).
+        dirX = 0.7
+        dirY = 0.7
+      } else {
+        dirX /= dirLen
+        dirY /= dirLen
+      }
+      guard
+        let flap = PosterStencilKernels.peelFlap?.apply(
+          extent: extent,
+          roiCallback: { _, rect in rect },
+          arguments: [
+            CISampler(image: alpha),
+            CISampler(image: band),
+            CISampler(image: prox),
+            config.primary,
+            config.shadow,
+            CIVector(
+              x: center.x - extent.origin.x,
+              y: center.y - extent.origin.y),
+            CIVector(x: CGFloat(dirX), y: CGFloat(dirY)),
+            NSNumber(value: aux),
+            origin,
+          ])?.cropped(to: extent)
+      else { return nil }
+      return flap.composited(over: base).cropped(to: extent)
+
+    case .chalkSketch, .sprayStencil:
+      // Tone-sketch kernel: chalk = duotone ramp + hatch/grain
+      // + grain-broken chalk contour; spray = stencil ramp +
+      // overspray speckle outside the edge + grain inside.
+      let designed = config.mode == .chalkSketch ? 5.0 : 3.0
+      let width = config.outlinePx >= 2 * scale
+        ? min(config.outlinePx, 28 * scale) : designed * scale
+      guard
+        let dilated = morphology(
+          purpose: "art|\(slot)|dilate", alpha, radius: width,
+          dilate: true, extent: extent),
+        let band = bandLayer(
+          dilated: dilated, alpha: alpha, extent: extent),
+        let prox = blur(
+          purpose: "art|\(slot)|prox", alpha,
+          sigma: config.mode == .sprayStencil
+            ? max(6, 26 * scale * feature)
+            : max(4, width * 1.6),
+          extent: extent)
+      else { return nil }
+      let cellPx = Float(
+        (config.mode == .chalkSketch ? 11 : 7) * scale * feature)
+      return PosterStencilKernels.toneSketch?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: [
+          CISampler(image: fg),
+          CISampler(image: alpha),
+          CISampler(image: band),
+          CISampler(image: prox),
+          config.primary,
+          config.shadow,
+          config.highlight,
+          NSNumber(value: config.mode.rawValue),
+          NSNumber(value: cellPx),
+          NSNumber(value: config.splatterAmount),
+          origin,
+          tone,
+          NSNumber(value: config.invert),
+        ])?.cropped(to: extent)
+
+    case .inkSplash:
+      // Ink burst behind the filmed person: up to 3 splatter-
+      // dissolved ink layers on wide dilations (echoCount
+      // repeats, capped), each smaller/fainter/offset, plus an
+      // ink ring over the person's edge so the splash bites
+      // into the silhouette instead of only haloing it.
+      let layers = min(3, max(1, config.echoCount))
+      let offsets: [(Double, Double)] = [(0, 0), (14, -10), (-16, 8)]
+      var bursts: CIImage?
+      for index in 0..<layers {
+        let step = Double(index)
+        let radius = min(
+          96 * scale,
+          (30 + 26 * intensity) * scale * (1 - 0.22 * step))
+        guard
+          let dilated = morphology(
+            purpose: "art|\(slot)|inkDilate\(index)", alpha,
+            radius: radius, dilate: true, extent: extent),
+          let prox = blur(
+            purpose: "art|\(slot)|inkProx\(index)", dilated,
+            sigma: max(5, radius * 0.5), extent: extent),
+          var burst = splatterLayer(
+            subject: solidFrame(config.primary, extent: extent),
+            alpha: dilated, prox: prox, ink: config.primary,
+            cellPx: Float((30 - 6 * step) * scale * feature),
+            amount: config.splatterAmount, config: config,
+            extent: extent)
+        else { return nil }
+        burst = translated(
+          burst,
+          dx: CGFloat(offsets[index].0 * scale),
+          dy: CGFloat(offsets[index].1 * scale),
+          extent: extent)
+        if index > 0 {
+          guard
+            let faded = PosterStencilKernels.scaleOpacity?.apply(
+              extent: extent,
+              roiCallback: { _, rect in rect },
+              arguments: [
+                burst,
+                NSNumber(value: aux * Float(1 - 0.25 * step)),
+              ])?.cropped(to: extent)
+          else { return nil }
+          burst = faded
+        }
+        bursts = bursts.map {
+          burst.composited(over: $0).cropped(to: extent)
+        } ?? burst
+      }
+      guard let bursts,
+        let person = filmedLayer(fg: fg, alpha: alpha, extent: extent)
+      else { return nil }
+      var result = person.composited(over: bursts).cropped(to: extent)
+      // Edge ring is garnish: its failure drops the ring only.
+      if let dilated = morphology(
+          purpose: "art|\(slot)|inkRing", alpha,
+          radius: max(3, config.outlinePx), dilate: true,
+          extent: extent),
+        let band = bandLayer(
+          dilated: dilated, alpha: alpha, extent: extent),
+        let ring = solidLayer(
+          color: config.primary, alpha: band, opacity: 0.85,
+          extent: extent)
+      {
+        result = ring.composited(over: result).cropped(to: extent)
+      }
+      return result
+
+    case .halftoneDissolve, .mirrorShard:
+      // Dissolve/shard kernel: halftone dots on paper inside
+      // the matte dissolving into scattered dots outside it,
+      // or hash-offset mirror facets with bright facet edges.
+      let proxSigma = config.mode == .halftoneDissolve
+        ? max(4, Double(config.halftoneCellPx) * 1.1)
+        : max(4, 18 * scale)
+      guard
+        let prox = blur(
+          purpose: "art|\(slot)|prox", alpha, sigma: proxSigma,
+          extent: extent)
+      else { return nil }
+      let cellPx = config.mode == .halftoneDissolve
+        ? config.halftoneCellPx
+        : Float(96 * scale * feature)
+      let angleRad = config.angleDeg * .pi / 180
+      let misc = CIVector(
+        x: CGFloat(config.mode == .halftoneDissolve
+          ? Double(config.halftoneCos) : cos(angleRad)),
+        y: CGFloat(config.mode == .halftoneDissolve
+          ? Double(config.halftoneSin) : sin(angleRad)),
+        z: config.splitDX, w: config.splitDY)
+      let pad = CGFloat(cellPx) * 1.5
+      return PosterStencilKernels.dissolveShard?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect.insetBy(dx: -pad, dy: -pad) },
+        arguments: [
+          CISampler(image: fg),
+          CISampler(image: alpha),
+          CISampler(image: prox),
+          config.primary,
+          config.highlight,
+          config.shadow,
+          NSNumber(value: config.mode.rawValue),
+          NSNumber(value: cellPx),
+          NSNumber(value: config.splatterAmount),
+          origin,
+          misc,
+          tone,
+          NSNumber(value: config.invert),
+          NSNumber(value: aux),
+        ])?.cropped(to: extent)
+
+    case .neonTrace:
+      // Bright contour ring + up to 6 fading trail rings
+      // stepped along the echo direction + glow under both,
+      // filmed person inside (neonTrace kernel).
+      let width = config.outlinePx >= 2 * scale
+        ? min(config.outlinePx, 24 * scale) : 5 * scale
+      guard
+        let dilated = morphology(
+          purpose: "art|\(slot)|dilate", alpha, radius: width,
+          dilate: true, extent: extent),
+        let band = bandLayer(
+          dilated: dilated, alpha: alpha, extent: extent),
+        let glow = blur(
+          purpose: "art|\(slot)|glow", band,
+          sigma: config.glowSigmaPx > 0.5
+            ? config.glowSigmaPx : max(3, width * 1.6),
+          extent: extent)
+      else { return nil }
+      var arguments: [Any] = [fg, alpha, band, glow]
+      for copy in 1...6 {
+        arguments.append(
+          translated(
+            band,
+            dx: config.echoDX * CGFloat(copy),
+            dy: config.echoDY * CGFloat(copy),
+            extent: extent))
+      }
+      arguments.append(config.primary)
+      arguments.append(config.highlight)
+      arguments.append(
+        NSNumber(value: Float(min(6, max(1, config.echoCount)))))
+      arguments.append(NSNumber(value: aux))
+      arguments.append(NSNumber(value: config.glowStrength))
+      return PosterStencilKernels.neonTrace?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: arguments)?.cropped(to: extent)
+
+    case .echoStepPrint:
+      // Stepped poster print: posterized person (subject
+      // kernel ramp) over solid print echoes stepped along
+      // the echo direction (echo kernel, exact opacity).
+      guard
+        let subject = PosterStencilKernels.subject?.apply(
+          extent: extent,
+          roiCallback: { _, rect in rect },
+          arguments: [
+            fg,
+            NSNumber(
+              value: PersonRenderResolved.Mode.posterize.rawValue),
+            config.shadow,
+            config.highlight,
+            config.mid,
+            NSNumber(value: config.threshold),
+            NSNumber(value: config.contrast),
+            NSNumber(value: config.levels),
+            NSNumber(value: config.softness),
+            NSNumber(value: config.invert),
+          ])?.cropped(to: extent)
+      else { return nil }
+      var arguments: [Any] = [subject, alpha]
+      for copy in 1...6 {
+        arguments.append(
+          translated(
+            alpha,
+            dx: config.echoDX * CGFloat(copy),
+            dy: config.echoDY * CGFloat(copy),
+            extent: extent))
+      }
+      arguments.append(config.primary)
+      arguments.append(NSNumber(value: Float(config.echoCount)))
+      arguments.append(NSNumber(value: config.echoDecay))
+      arguments.append(NSNumber(value: config.echoOpacity))
+      return PosterStencilKernels.echo?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: arguments)?.cropped(to: extent)
+
+    case .outlineFlash:
+      // Filmed person (fill untouched) + outline ring that
+      // expands narrow -> wide and flashes white-hot on the
+      // beat when bpm is sent, else a 0.8 s time period —
+      // same phase math as silhouette-flash, ring only.
+      let width = config.outlinePx >= 2 * scale
+        ? min(config.outlinePx, 28 * scale) : 8 * scale
+      guard
+        let dilated = morphology(
+          purpose: "art|\(slot)|dilate", alpha, radius: width,
+          dilate: true, extent: extent),
+        let band = bandLayer(
+          dilated: dilated, alpha: alpha, extent: extent),
+        let dilatedWide = morphology(
+          purpose: "art|\(slot)|dilateWide", alpha,
+          radius: width * 2.4 + 4 * scale, dilate: true,
+          extent: extent),
+        let wideBand = bandLayer(
+          dilated: dilatedWide, alpha: alpha, extent: extent),
+        let glow = blur(
+          purpose: "art|\(slot)|glow", wideBand,
+          sigma: config.glowSigmaPx > 0.5
+            ? config.glowSigmaPx : max(3, width * 1.6),
+          extent: extent)
+      else { return nil }
+      let time = timeSeconds.isFinite ? max(0, timeSeconds) : 0
+      let phase: Double
+      if let bpm, bpm.isFinite, bpm > 20, bpm < 300 {
+        let beats = (time - beatOffsetSeconds) * bpm / 60
+        phase = beats - floor(beats)
+      } else {
+        phase = (time / 0.8).truncatingRemainder(dividingBy: 1)
+      }
+      let flash: Float = phase < 0.22
+        ? Float(pow(sin(.pi * phase / 0.22), 1.5)) : 0
+      return PosterStencilKernels.outlineFlash?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: [
+          fg, alpha, band, wideBand, glow, config.primary,
+          config.highlight, NSNumber(value: flash),
+          NSNumber(value: aux),
+          NSNumber(value: config.glowStrength),
+        ])?.cropped(to: extent)
+
+    default:
+      return nil
+    }
+  }
+
+  /// Print modes (photo-polaroid / photo-stamp / photo-stack /
+  /// film-strip): base = person as filmed over the plate, then
+  /// framed print(s) / a film strip of that finished frame
+  /// composited over it — the inset construction, so the
+  /// foreground is the opaque finished frame (prints contain
+  /// plate pixels). splatterAmount = print/strip scale as a
+  /// fraction of frame width, outlineWidth = frame width,
+  /// glow pair = print shadow, echoCount = stack prints (cap
+  /// 4) / film cells (cap 6), echoOffset = print centre
+  /// offset / stack fan step, splitAngle = print tilt degrees
+  /// (positive = clockwise on screen). Geometry is a pure
+  /// function of config + extent: preview = export.
+  private func stagedPrint(
+    fg: CIImage, alpha: CIImage, bg: CIImage,
+    config: PersonRenderResolved, slot: Int, extent: CGRect
+  ) -> Staged? {
+    guard
+      let base = PosterStencilKernels.blend?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: [fg, alpha, bg, NSNumber(value: config.opacity)]
+      )?.cropped(to: extent)
+    else { return nil }
+
+    let scale = config.scale
+    let designedFraction: Double
+    switch config.mode {
+    case .photoPolaroid: designedFraction = 0.62
+    case .photoStamp: designedFraction = 0.5
+    case .photoStack: designedFraction = 0.58
+    default: designedFraction = 0.5
+    }
+    let fraction = (0.2...0.9).contains(Double(config.splatterAmount))
+      ? Double(config.splatterAmount) : designedFraction
+    let framePx = CGFloat(
+      config.outlinePx >= 2 * scale
+        ? min(config.outlinePx, 32 * scale) : 14 * scale)
+    let frameColor = CIColor(
+      red: config.primary.x, green: config.primary.y,
+      blue: config.primary.z)
+    // Glow alias = soft drop shadow strength multiplier.
+    let shadowMul = Float(
+      min(1, max(0.25, Double(config.glowStrength) + 0.3)))
+    // Centre offset (echo alias), capped inside the frame.
+    let centerDX = min(
+      extent.width * 0.15, max(-extent.width * 0.15, config.echoDX))
+    let centerDY = min(
+      extent.height * 0.15, max(-extent.height * 0.15, config.echoDY))
+    let homeCenter = CGPoint(
+      x: extent.midX + centerDX, y: extent.midY + centerDY)
+
+    var result = base
+    switch config.mode {
+    case .filmStrip:
+      result = filmStripLayer(
+        base: base, center: homeCenter, fraction: fraction,
+        config: config, slot: slot, shadowMul: shadowMul,
+        extent: extent
+      ).composited(over: result).cropped(to: extent)
+
+    case .photoPolaroid, .photoStamp, .photoStack:
+      let prints = config.mode == .photoStack
+        ? min(4, max(1, config.echoCount)) : 1
+      // Farthest print first so the top print (index 0) lands
+      // last; each deeper print fans along the echo step,
+      // tilts further and shrinks slightly.
+      for index in stride(from: prints - 1, through: 0, by: -1) {
+        let step = Double(index)
+        var outerW = CGFloat(fraction) * extent.width
+          * CGFloat(1 - 0.03 * step)
+        var frame = framePx
+        var bottom: CGFloat
+        var imageH: CGFloat
+        switch config.mode {
+        case .photoPolaroid:
+          imageH = outerW * 0.94
+          bottom = frame * 3.4
+        case .photoStamp:
+          imageH = outerW * 1.22 - frame * 2
+          bottom = frame
+        default: // photo-stack: classic photo print
+          imageH = outerW * 0.9
+          bottom = frame * 2.2
+        }
+        var outerH = imageH + frame + bottom
+        let maxH = extent.height * 0.92
+        if outerH > maxH {
+          let k = maxH / outerH
+          outerW *= k
+          imageH *= k
+          frame *= k
+          bottom *= k
+          outerH = maxH
+        }
+        let fanCapX = extent.width * 0.12
+        let fanCapY = extent.height * 0.12
+        let center = CGPoint(
+          x: homeCenter.x + min(
+            fanCapX,
+            max(-fanCapX, config.echoDX * CGFloat(index))),
+          y: homeCenter.y + min(
+            fanCapY,
+            max(-fanCapY, config.echoDY * CGFloat(index))))
+        let print = printLayer(
+          base: base, center: center,
+          outer: CGSize(width: outerW, height: outerH),
+          framePx: frame, bottomPx: bottom,
+          frameColor: frameColor,
+          tiltDeg: config.angleDeg + step * 5,
+          perforate: config.mode == .photoStamp,
+          shadowMul: shadowMul,
+          purpose: "print|\(slot)|\(index)",
+          config: config, extent: extent)
+        result = print.composited(over: result).cropped(to: extent)
+      }
+
+    default:
+      return nil
+    }
+    let composited = result.cropped(to: extent)
+    return Staged(foreground: composited, composited: composited)
+  }
+
+  /// Source frame cover-cropped into a rect (uniform scale
+  /// about the frame centre, centre crop) — print/strip cells
+  /// keep the frame aspect without letterboxing.
+  private func coverImage(
+    _ source: CIImage, into rect: CGRect, extent: CGRect
+  ) -> CIImage {
+    guard rect.width > 1, rect.height > 1,
+      extent.width > 1, extent.height > 1
+    else { return CIImage(color: .clear).cropped(to: extent) }
+    let s = max(rect.width / extent.width, rect.height / extent.height)
+    let transform = CGAffineTransform(
+      translationX: -extent.midX, y: -extent.midY)
+      .concatenating(CGAffineTransform(scaleX: s, y: s))
+      .concatenating(CGAffineTransform(
+        translationX: rect.midX, y: rect.midY))
+    return source.transformed(by: transform).cropped(to: rect)
+  }
+
+  /// One framed print over transparency: soft shadow, frame
+  /// rect, cover-cropped frame image inside it (bottom frame
+  /// thicker for polaroid/stack), optional perforated stamp
+  /// edge, whole print tilted about its centre. Degenerate
+  /// geometry drops the print (clear layer), never the frame.
+  private func printLayer(
+    base: CIImage, center: CGPoint, outer: CGSize,
+    framePx: CGFloat, bottomPx: CGFloat, frameColor: CIColor,
+    tiltDeg: Double, perforate: Bool, shadowMul: Float,
+    purpose: String, config: PersonRenderResolved, extent: CGRect
+  ) -> CIImage {
+    let clear = CIImage(color: .clear).cropped(to: extent)
+    guard outer.width.isFinite, outer.height.isFinite,
+      outer.width >= 40, outer.height >= 40,
+      center.x.isFinite, center.y.isFinite,
+      framePx.isFinite, framePx >= 0, framePx <= 128,
+      bottomPx.isFinite, bottomPx >= 0, bottomPx <= 256
+    else { return clear }
+    let outerRect = CGRect(
+      x: center.x - outer.width / 2, y: center.y - outer.height / 2,
+      width: outer.width, height: outer.height)
+    // CI y up: the thick foot is the LOW-y frame band.
+    let imageRect = CGRect(
+      x: outerRect.minX + framePx,
+      y: outerRect.minY + bottomPx,
+      width: outerRect.width - framePx * 2,
+      height: outerRect.height - framePx - bottomPx)
+    guard imageRect.width >= 20, imageRect.height >= 20
+    else { return clear }
+
+    let scale = config.scale
+    let shadowRect = outerRect.offsetBy(
+      dx: CGFloat(8 * scale), dy: CGFloat(-10 * scale))
+    let shadowBase = CIImage(
+      color: CIColor(red: 0, green: 0, blue: 0, alpha: 0.35))
+      .cropped(to: shadowRect)
+      .composited(over: clear)
+      .cropped(to: extent)
+    var layer = blur(
+      purpose: "\(purpose)|shadow", shadowBase,
+      sigma: Double(max(3, framePx * 0.7)), extent: extent)
+      ?? shadowBase
+    if shadowMul < 0.999,
+      let faded = PosterStencilKernels.scaleOpacity?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: [layer, NSNumber(value: shadowMul)])
+    {
+      layer = faded.cropped(to: extent)
+    }
+    layer = CIImage(color: frameColor).cropped(to: outerRect)
+      .composited(over: layer)
+    layer = coverImage(base, into: imageRect, extent: extent)
+      .composited(over: layer)
+      .cropped(to: extent)
+    if perforate {
+      // Perforation failure drops the holes only, never the
+      // print. Rect is in destCoord-origin space for the
+      // kernel; pitch scales with the texture alias.
+      let pitch = CGFloat(20 * scale * config.featureScale)
+      if let punched = PosterStencilKernels.perforate?.apply(
+          extent: extent,
+          roiCallback: { _, rect in rect },
+          arguments: [
+            layer,
+            CIVector(
+              x: outerRect.minX - extent.origin.x,
+              y: outerRect.minY - extent.origin.y,
+              z: outerRect.width, w: outerRect.height),
+            NSNumber(value: Float(pitch)),
+            NSNumber(value: Float(pitch * 0.32)),
+            CIVector(x: extent.origin.x, y: extent.origin.y),
+          ])?.cropped(to: extent)
+      {
+        layer = punched
+      }
+    }
+    let tilt = tiltDeg.isFinite
+      ? min(45, max(-45, tiltDeg)) : 0
+    if abs(tilt) > 0.01 {
+      // Positive tilt = clockwise on screen; CI rotation is
+      // counter-clockwise in y-up coords, hence the negation.
+      let transform = CGAffineTransform(
+        translationX: -center.x, y: -center.y)
+        .concatenating(CGAffineTransform(
+          rotationAngle: CGFloat(-tilt * .pi / 180)))
+        .concatenating(CGAffineTransform(
+          translationX: center.x, y: center.y))
+      layer = layer.transformed(by: transform).cropped(to: extent)
+    }
+    return layer.cropped(to: extent)
+  }
+
+  /// Film strip over transparency: dark strip (primary),
+  /// sprocket holes (highlight) down both margins, the
+  /// finished frame repeated into echoCount cells (2...6)
+  /// with thin highlight cell borders, soft shadow, optional
+  /// tilt. Bounded rect loops (<= 6 cells, <= 36 sprockets).
+  private func filmStripLayer(
+    base: CIImage, center: CGPoint, fraction: Double,
+    config: PersonRenderResolved, slot: Int, shadowMul: Float,
+    extent: CGRect
+  ) -> CIImage {
+    let clear = CIImage(color: .clear).cropped(to: extent)
+    let scale = config.scale
+    let stripW = min(
+      extent.width * 0.8,
+      max(extent.width * 0.3, CGFloat(fraction) * extent.width))
+    let stripH = extent.height * 0.94
+    guard stripW >= 60, stripH >= 80,
+      center.x.isFinite, center.y.isFinite
+    else { return clear }
+    let stripRect = CGRect(
+      x: center.x - stripW / 2, y: center.y - stripH / 2,
+      width: stripW, height: stripH)
+    let margin = max(CGFloat(18 * scale), stripW * 0.09)
+    let cells = min(6, max(2, config.echoCount))
+    let cellH = stripH / CGFloat(cells)
+    let gap = CGFloat(6 * scale)
+    let stripColor = CIColor(
+      red: config.primary.x, green: config.primary.y,
+      blue: config.primary.z)
+    let holeColor = CIColor(
+      red: config.highlight.x, green: config.highlight.y,
+      blue: config.highlight.z)
+
+    let shadowRect = stripRect.offsetBy(
+      dx: CGFloat(8 * scale), dy: CGFloat(-10 * scale))
+    let shadowBase = CIImage(
+      color: CIColor(red: 0, green: 0, blue: 0, alpha: 0.35))
+      .cropped(to: shadowRect)
+      .composited(over: clear)
+      .cropped(to: extent)
+    var layer = blur(
+      purpose: "film|\(slot)|shadow", shadowBase,
+      sigma: Double(max(3, 10 * scale)), extent: extent)
+      ?? shadowBase
+    if shadowMul < 0.999,
+      let faded = PosterStencilKernels.scaleOpacity?.apply(
+        extent: extent,
+        roiCallback: { _, rect in rect },
+        arguments: [layer, NSNumber(value: shadowMul)])
+    {
+      layer = faded.cropped(to: extent)
+    }
+    layer = CIImage(color: stripColor).cropped(to: stripRect)
+      .composited(over: layer)
+    // Sprocket holes: 3 per cell down each margin.
+    let holeW = margin * 0.45
+    let holeH = cellH / 3 * 0.42
+    for row in 0..<(cells * 3) {
+      let holeY = stripRect.minY
+        + (CGFloat(row) + 0.5) * (stripH / CGFloat(cells * 3))
+        - holeH / 2
+      for side in 0..<2 {
+        let holeX = side == 0
+          ? stripRect.minX + (margin - holeW) / 2
+          : stripRect.maxX - margin + (margin - holeW) / 2
+        layer = CIImage(color: holeColor)
+          .cropped(
+            to: CGRect(
+              x: holeX, y: holeY, width: holeW, height: holeH))
+          .composited(over: layer)
+      }
+    }
+    // Frame cells, bottom cell first (paint order irrelevant,
+    // cells never overlap).
+    for cell in 0..<cells {
+      let cellRect = CGRect(
+        x: stripRect.minX + margin,
+        y: stripRect.minY + CGFloat(cell) * cellH + gap / 2,
+        width: stripW - margin * 2,
+        height: cellH - gap)
+      guard cellRect.width >= 20, cellRect.height >= 16
+      else { continue }
+      layer = CIImage(color: holeColor)
+        .cropped(to: cellRect.insetBy(dx: -2, dy: -2))
+        .composited(over: layer)
+      layer = coverImage(base, into: cellRect, extent: extent)
+        .composited(over: layer)
+    }
+    layer = layer.cropped(to: extent)
+    let tilt = config.angleDeg.isFinite
+      ? min(45, max(-45, config.angleDeg)) : 0
+    if abs(tilt) > 0.01 {
+      let transform = CGAffineTransform(
+        translationX: -center.x, y: -center.y)
+        .concatenating(CGAffineTransform(
+          rotationAngle: CGFloat(-tilt * .pi / 180)))
+        .concatenating(CGAffineTransform(
+          translationX: center.x, y: center.y))
+      layer = layer.transformed(by: transform).cropped(to: extent)
+    }
+    return layer.cropped(to: extent)
+  }
+
   /// Convenience for callers that only need the finished frame
   /// (no continuity split). Same nil-fallback contract.
   func composite(
@@ -1779,15 +2857,30 @@ final class PosterStencilRenderer {
     blendMode: Float,
     extent: CGRect
   ) -> CIImage? {
-    PosterStencilKernels.layerBlend?.apply(
-      extent: extent,
-      roiCallback: { _, rect in rect },
-      arguments: [
-        accumulated.cropped(to: extent),
-        premultipliedSubject.cropped(to: extent),
-        NSNumber(value: Float(max(0, min(1, opacity)))),
-        NSNumber(value: blendMode),
-      ])?.cropped(to: extent)
+    guard extent.width.isFinite, extent.height.isFinite,
+      extent.width > 0, extent.height > 0,
+      extent.width <= MaskEdgeRefiner.maxCanvasEdge,
+      extent.height <= MaskEdgeRefiner.maxCanvasEdge,
+      extent.width * extent.height <= MaskEdgeRefiner.maxCanvasPixels
+    else { return nil }
+    let safeOpacity = opacity.isFinite ? max(0, min(1, opacity)) : 0
+    let safeBlend = blendMode.isFinite
+      ? max(0, min(3, blendMode)) : 0
+    var result: CIImage?
+    let exception = MvmtExceptionGuard.catching {
+      result = autoreleasepool {
+        PosterStencilKernels.layerBlend?.apply(
+          extent: extent,
+          roiCallback: { _, rect in rect },
+          arguments: [
+            accumulated.cropped(to: extent),
+            premultipliedSubject.cropped(to: extent),
+            NSNumber(value: Float(safeOpacity)),
+            NSNumber(value: safeBlend),
+          ])?.cropped(to: extent)
+      }
+    }
+    return exception == nil ? result : nil
   }
 
   /// Plain mix of two opaque frames (effect-intensity keyframe:
@@ -1795,13 +2888,26 @@ final class PosterStencilRenderer {
   func mixFrames(
     _ a: CIImage, _ b: CIImage, amount: Double, extent: CGRect
   ) -> CIImage? {
-    PosterStencilKernels.imageMix?.apply(
-      extent: extent,
-      roiCallback: { _, rect in rect },
-      arguments: [
-        a.cropped(to: extent), b.cropped(to: extent),
-        NSNumber(value: Float(max(0, min(1, amount)))),
-      ])?.cropped(to: extent)
+    guard extent.width.isFinite, extent.height.isFinite,
+      extent.width > 0, extent.height > 0,
+      extent.width <= MaskEdgeRefiner.maxCanvasEdge,
+      extent.height <= MaskEdgeRefiner.maxCanvasEdge,
+      extent.width * extent.height <= MaskEdgeRefiner.maxCanvasPixels
+    else { return nil }
+    let safeAmount = amount.isFinite ? max(0, min(1, amount)) : 0
+    var result: CIImage?
+    let exception = MvmtExceptionGuard.catching {
+      result = autoreleasepool {
+        PosterStencilKernels.imageMix?.apply(
+          extent: extent,
+          roiCallback: { _, rect in rect },
+          arguments: [
+            a.cropped(to: extent), b.cropped(to: extent),
+            NSNumber(value: Float(safeAmount)),
+          ])?.cropped(to: extent)
+      }
+    }
+    return exception == nil ? result : nil
   }
 
   // MARK: Purpose-slotted filters (slot discipline, see header)
@@ -1809,7 +2915,10 @@ final class PosterStencilRenderer {
   private func filter(purpose: String, name: String) -> CIFilter? {
     if let cached = filters[purpose] { return cached }
     let created = CIFilter(name: name)
-    if let created { filters[purpose] = created }
+    // Bounded cache (slot is clamped in stagedImpl, purposes are
+    // fixed literals): past the cap the fresh filter is used
+    // uncached rather than growing retained input graphs.
+    if let created, filters.count < 128 { filters[purpose] = created }
     return created
   }
 
@@ -1820,8 +2929,14 @@ final class PosterStencilRenderer {
     configure: (CIFilter) -> Void
   ) -> CIImage? {
     guard let filter = filter(purpose: purpose, name: name) else { return nil }
-    configure(filter)
-    return filter.outputImage?.cropped(to: extent)
+    // setValue/outputImage validate-and-raise on bad state; a
+    // raise reads as a failed stage (nil), never an abort.
+    var output: CIImage?
+    let exception = MvmtExceptionGuard.catching {
+      configure(filter)
+      output = filter.outputImage?.cropped(to: extent)
+    }
+    return exception == nil ? output : nil
   }
 
   /// Gaussian blur of a grayscale matte/band image. Input is
@@ -1831,10 +2946,13 @@ final class PosterStencilRenderer {
   private func blur(
     purpose: String, _ image: CIImage, sigma: Double, extent: CGRect
   ) -> CIImage? {
-    guard sigma > 0.05 else { return image }
+    guard sigma.isFinite, sigma > 0.05 else { return image }
+    // Sigma sizes the blur intermediate; the largest authored
+    // glow sigma is ~143px at scale 4, capped to 96 here.
+    let clamped = min(sigma, 96)
     return apply(purpose: purpose, name: "CIGaussianBlur", extent: extent) { filter in
       filter.setValue(image.clampedToExtent(), forKey: kCIInputImageKey)
-      filter.setValue(NSNumber(value: sigma), forKey: kCIInputRadiusKey)
+      filter.setValue(NSNumber(value: clamped), forKey: kCIInputRadiusKey)
     }
   }
 
@@ -1843,14 +2961,17 @@ final class PosterStencilRenderer {
     purpose: String, _ image: CIImage, radius: Double, dilate: Bool,
     extent: CGRect
   ) -> CIImage? {
-    guard radius > 0.05 else { return image }
+    guard radius.isFinite, radius > 0.05 else { return image }
+    // Radius sizes the morphology kernel; authored outlines top
+    // out at 48px × scale 4 = 192, capped to 128 here.
+    let clamped = min(radius, 128)
     return apply(
       purpose: purpose,
       name: dilate ? "CIMorphologyMaximum" : "CIMorphologyMinimum",
       extent: extent
     ) { filter in
       filter.setValue(image.clampedToExtent(), forKey: kCIInputImageKey)
-      filter.setValue(NSNumber(value: radius), forKey: kCIInputRadiusKey)
+      filter.setValue(NSNumber(value: clamped), forKey: kCIInputRadiusKey)
     }
   }
 
@@ -2554,6 +3675,376 @@ enum PosterStencilKernels {
       premult = decorCol * da + premult * (1.0 - da);
       outA = da + outA * (1.0 - da);
       return vec4(premult, clamp(outA, 0.0, 1.0));
+    }
+    """)
+
+  /// Sticker peel flap: premultiplied overlay composited over
+  /// the sticker base. In the peel sector (direction from the
+  /// quantised matte centroid toward the echo-offset corner)
+  /// the die-cut ring becomes a shaded sticker underside, a
+  /// bright fold crease runs along the matte edge, the tip
+  /// lifts past the ring where proximity says "just outside",
+  /// and a soft cast shadow darkens the person inside the
+  /// fold. Outside the sector / away from the edge it is
+  /// exactly transparent.
+  static let peelFlap = CIKernel(source: """
+    kernel vec4 personPeelFlap(sampler alpha, sampler band,
+                               sampler prox, vec3 primary,
+                               vec3 shadow, vec2 center,
+                               vec2 dir, float aux, vec2 origin) {
+      vec2 dc = destCoord() - origin;
+      float a = clamp(sample(alpha, samplerCoord(alpha)).r, 0.0, 1.0);
+      float b = smoothstep(0.04, 0.55,
+                           clamp(sample(band, samplerCoord(band)).r,
+                                 0.0, 1.0));
+      float p = clamp(sample(prox, samplerCoord(prox)).r, 0.0, 1.0);
+      vec2 rel = dc - center;
+      float cosang = dot(rel / max(length(rel), 1.0), dir);
+      float sector = smoothstep(0.50, 0.85, cosang);
+      float strength = 0.35 + 0.65 * clamp(aux, 0.0, 1.0);
+      // Cast shadow on the person just inside the fold.
+      float innerShadow = a * sector
+        * smoothstep(0.52, 0.66, p)
+        * (1.0 - smoothstep(0.78, 0.96, p)) * 0.38 * strength;
+      vec3 premult = shadow * innerShadow;
+      float outA = innerShadow;
+      // Underside: ring sector + lifted tip past the ring,
+      // shaded toward a cool sticker-back tone at the tip.
+      float tip = sector * (1.0 - a)
+        * smoothstep(0.015, 0.07, p)
+        * (1.0 - smoothstep(0.10, 0.24, p)) * 0.95;
+      float flapA = max(b * sector, tip) * strength;
+      vec3 underside = mix(primary, vec3(0.78, 0.82, 0.88),
+                           clamp(b * 0.55 + tip * 0.8, 0.0, 1.0));
+      premult = underside * flapA + premult * (1.0 - flapA);
+      outA = flapA + outA * (1.0 - flapA);
+      // Bright fold crease along the matte edge in-sector.
+      float crease = sector * smoothstep(0.40, 0.50, p)
+        * (1.0 - smoothstep(0.50, 0.60, p)) * 0.85 * strength;
+      premult = vec3(1.0, 1.0, 1.0) * crease
+        + premult * (1.0 - crease);
+      outA = crease + outA * (1.0 - crease);
+      return vec4(premult, clamp(outA, 0.0, 1.0));
+    }
+    """)
+
+  /// Tone sketch modes (chalk-sketch 29, spray-stencil 35):
+  /// synthesised subject from luminance only (chalk duotone
+  /// ramp shadow -> highlight with hatch strokes + grain +
+  /// grain-broken chalk contour + dust; spray two-tone
+  /// stencil ramp with hash-eroded edge, in-subject grain and
+  /// overspray speckle/halo outside the matte, gated by the
+  /// blurred-matte proximity). Tone math mirrors the subject
+  /// kernel / posterStencil.ts; hash is cell coords + mode
+  /// only. Premultiplied.
+  static let toneSketch = CIKernel(source: """
+    kernel vec4 personToneSketch(sampler fg, sampler alpha,
+                                 sampler band, sampler prox,
+                                 vec3 primary, vec3 shadow,
+                                 vec3 highlight, float mode,
+                                 float cellPx, float intensity,
+                                 vec2 origin, vec4 tone,
+                                 float invert) {
+      vec2 dc = destCoord() - origin;
+      float a = clamp(sample(alpha, samplerCoord(alpha)).r, 0.0, 1.0);
+      float b = smoothstep(0.04, 0.55,
+                           clamp(sample(band, samplerCoord(band)).r,
+                                 0.0, 1.0));
+      float p = clamp(sample(prox, samplerCoord(prox)).r, 0.0, 1.0);
+      vec3 subj = sample(fg, samplerCoord(fg)).rgb;
+      float luma = dot(subj, vec3(0.2126, 0.7152, 0.0722));
+      float t = clamp((luma - tone.x) * tone.y + 0.5, 0.0, 1.0);
+      float amt = clamp(intensity, 0.0, 1.0);
+      vec2 cell = floor(dc / cellPx);
+      float seedOff = mode * 0.317;
+      vec3 p3 = fract(vec3(cell.x, cell.y, cell.x) * 0.1031
+                      + vec3(seedOff, seedOff, seedOff));
+      float pd = dot(p3, vec3(p3.y, p3.z, p3.x)
+                     + vec3(33.33, 33.33, 33.33));
+      p3 = p3 + vec3(pd, pd, pd);
+      float h1 = fract((p3.x + p3.y) * p3.z);
+      float h2 = fract((p3.y + p3.z) * p3.x + 0.371);
+      vec3 premult = vec3(0.0, 0.0, 0.0);
+      float outA = 0.0;
+      if (mode < 29.5) {
+        // Chalk sketch: duotone ramp, hatch strokes lighten
+        // with tone, grain breaks the darks, chalk contour.
+        float v = clamp(t + 0.5 * (t * t * (3.0 - 2.0 * t) - t),
+                        0.0, 1.0);
+        if (invert > 0.5) { v = 1.0 - v; }
+        vec3 col = mix(shadow, highlight, v);
+        float line1 = smoothstep(0.55, 0.95,
+          0.5 + 0.5 * sin((dc.x + dc.y) * 6.2831 / (cellPx * 2.2)));
+        float line2 = smoothstep(0.60, 0.97,
+          0.5 + 0.5 * sin((dc.x - dc.y) * 6.2831 / (cellPx * 3.1)
+                          + 1.7));
+        float hatch = max(line1, line2 * 0.7)
+          * (0.25 + 0.75 * v) * amt;
+        col = mix(col, highlight, hatch * 0.55);
+        col = mix(col, shadow,
+                  smoothstep(0.72, 0.95, h1) * 0.35 * (1.0 - v * 0.5));
+        premult = col * a;
+        outA = a;
+        float dust = step(0.94, h2) * smoothstep(0.02, 0.12, p)
+          * (1.0 - smoothstep(0.30, 0.55, p)) * (1.0 - a) * 0.5;
+        premult = primary * dust + premult * (1.0 - dust);
+        outA = dust + outA * (1.0 - dust);
+        float ring = b * (0.45 + 0.55 * smoothstep(0.15, 0.85, h2))
+          * (0.5 + 0.5 * amt);
+        premult = primary * ring + premult * (1.0 - ring);
+        outA = ring + outA * (1.0 - ring);
+      } else {
+        // Spray stencil: posterized ramp, grain, eroded edge,
+        // overspray speckle + faint halo outside the matte.
+        float bands = max(tone.z, 2.0);
+        float x = t * (bands - 1.0) + 0.5;
+        float i = min(bands - 1.0, floor(x));
+        float f = x - floor(x);
+        float g = 0.0;
+        if (tone.w > 0.0 && f > 1.0 - tone.w) {
+          float u = (f - (1.0 - tone.w)) / tone.w;
+          g = u * u * (3.0 - 2.0 * u);
+        }
+        float v = clamp((i + g) / (bands - 1.0), 0.0, 1.0);
+        if (invert > 0.5) { v = 1.0 - v; }
+        vec3 col = mix(shadow, highlight, v)
+          * (0.92 + 0.16 * h1 * amt);
+        float edgeW = clamp(1.0 - abs(p - 0.5) * 2.4, 0.0, 1.0);
+        float cut = amt * edgeW * 0.55;
+        float keep = smoothstep(cut - 0.12, cut + 0.12,
+                                h2 + (1.0 - edgeW));
+        float subjA = a * keep;
+        float halo = smoothstep(0.02, 0.20, p)
+          * (1.0 - smoothstep(0.35, 0.60, p)) * 0.12 * amt
+          * (1.0 - subjA);
+        float speck = smoothstep(0.55, 0.75, h1)
+          * smoothstep(0.01, 0.10, p)
+          * (1.0 - smoothstep(0.28, 0.52, p)) * amt
+          * (1.0 - subjA) * 0.9;
+        float sprayA = max(halo, speck);
+        premult = primary * sprayA + col * subjA;
+        outA = sprayA + subjA;
+      }
+      return vec4(premult, clamp(outA, 0.0, 1.0));
+    }
+    """)
+
+  /// Dissolve / shard modes (halftone-dissolve 31,
+  /// mirror-shard 33). Dissolve: rotated halftone screen
+  /// (cell-centre luminance, halftone-kernel geometry) with
+  /// ink dots on paper inside the matte; paper solidity and
+  /// dot density fade at the edge and dots scatter outside
+  /// it, thinning with proximity + cell hash. Shard: grid
+  /// facets split by a diagonal (splitAngle axis), each
+  /// facet sampling the filmed person at a hash offset along
+  /// the split vector, gated by the matte at that same
+  /// offset (no old-room colour), facet shading + bright
+  /// facet edges gated by proximity. `misc` = (cos, sin,
+  /// splitDX, splitDY). Premultiplied.
+  static let dissolveShard = CIKernel(source: """
+    kernel vec4 personDissolveShard(sampler fg, sampler alpha,
+                                    sampler prox, vec3 primary,
+                                    vec3 highlight, vec3 shadow,
+                                    float mode, float cellPx,
+                                    float intensity, vec2 origin,
+                                    vec4 misc, vec4 tone,
+                                    float invert, float aux) {
+      vec2 dc = destCoord() - origin;
+      float a = clamp(sample(alpha, samplerCoord(alpha)).r, 0.0, 1.0);
+      float p = clamp(sample(prox, samplerCoord(prox)).r, 0.0, 1.0);
+      float amt = clamp(intensity, 0.0, 1.0);
+      vec3 premult = vec3(0.0, 0.0, 0.0);
+      float outA = 0.0;
+      if (mode < 31.5) {
+        vec2 q = vec2(dc.x * misc.x - dc.y * misc.y,
+                      dc.x * misc.y + dc.y * misc.x) / cellPx;
+        vec2 cell = floor(q);
+        vec2 centerQ = (cell + vec2(0.5, 0.5)) * cellPx;
+        vec2 center = vec2(centerQ.x * misc.x + centerQ.y * misc.y,
+                           -centerQ.x * misc.y + centerQ.y * misc.x);
+        vec4 centerFg = sample(fg, samplerTransform(fg, origin + center));
+        float luma = dot(centerFg.rgb, vec3(0.2126, 0.7152, 0.0722));
+        float t = clamp((luma - tone.x) * tone.y + 0.5, 0.0, 1.0);
+        float inkAmt = mix(1.0 - t, t, invert);
+        float radius = 0.56 * sqrt(clamp(inkAmt, 0.0, 1.0));
+        float d = length(q - (cell + vec2(0.5, 0.5)));
+        float aa = 1.2 / cellPx;
+        float dotCov = (1.0 - smoothstep(radius - aa, radius + aa, d))
+          * smoothstep(0.002, 0.03, inkAmt);
+        vec3 p3 = fract(vec3(cell.x, cell.y, cell.x) * 0.1031
+                        + vec3(9.83, 9.83, 9.83));
+        float pd = dot(p3, vec3(p3.y, p3.z, p3.x)
+                       + vec3(33.33, 33.33, 33.33));
+        p3 = p3 + vec3(pd, pd, pd);
+        float h1 = fract((p3.x + p3.y) * p3.z);
+        float edgeFade = smoothstep(0.06, 0.50, p);
+        float paperA = a * edgeFade * (1.0 - dotCov);
+        float insideDot = dotCov * a * (0.45 + 0.55 * edgeFade);
+        float scatter = smoothstep(h1 - 0.08, h1 + 0.08,
+                                   amt * (0.25 + 1.4 * p));
+        float outsideDot = dotCov * (1.0 - a)
+          * smoothstep(0.008, 0.09, p)
+          * (1.0 - smoothstep(0.22, 0.48, p)) * scatter;
+        float dotA = (insideDot + outsideDot)
+          * clamp(aux, 0.0, 1.0);
+        premult = primary * dotA + highlight * paperA;
+        outA = dotA + paperA;
+      } else {
+        vec2 cell = floor(dc / cellPx);
+        vec2 local = fract(dc / cellPx) - vec2(0.5, 0.5);
+        float diag = local.x * misc.x + local.y * misc.y;
+        float halfFacet = step(0.0, diag);
+        vec2 cellH = cell + vec2(halfFacet * 19.19, halfFacet * 7.7);
+        vec3 p3 = fract(vec3(cellH.x, cellH.y, cellH.x) * 0.1031
+                        + vec3(10.47, 10.47, 10.47));
+        float pd = dot(p3, vec3(p3.y, p3.z, p3.x)
+                       + vec3(33.33, 33.33, 33.33));
+        p3 = p3 + vec3(pd, pd, pd);
+        float h1 = fract((p3.x + p3.y) * p3.z);
+        float h2 = fract((p3.y + p3.z) * p3.x + 0.371);
+        float h3 = fract(h1 * 7.13 + h2 * 3.71);
+        vec2 offset = vec2(misc.z, misc.w) * ((h1 - 0.5) * 2.0)
+          + vec2(h2 - 0.5, h3 - 0.5) * cellPx * 0.16 * amt;
+        vec2 sampleAt = destCoord() + offset;
+        vec3 facetCol = sample(fg, samplerTransform(fg, sampleAt)).rgb;
+        float aS = clamp(
+          sample(alpha, samplerTransform(alpha, sampleAt)).r,
+          0.0, 1.0);
+        vec3 col = clamp(facetCol * (0.82 + 0.36 * h2)
+                         + vec3(h3 - 0.5, h3 - 0.5, h3 - 0.5) * 0.08,
+                         0.0, 1.0);
+        col = mix(col, highlight, h1 * 0.12 * amt);
+        col = mix(col, shadow, (1.0 - h2) * 0.10 * amt);
+        premult = col * aS;
+        outA = aS;
+        float borderDist = min(
+          min(local.x + 0.5, 0.5 - local.x),
+          min(local.y + 0.5, 0.5 - local.y)) * cellPx;
+        float edgeD = min(borderDist, abs(diag) * cellPx);
+        float line = (1.0 - smoothstep(0.8, 2.2, edgeD))
+          * smoothstep(0.02, 0.12, p)
+          * (0.55 + 0.45 * clamp(aux, 0.0, 1.0));
+        vec3 lineCol = mix(primary, highlight, 0.4);
+        premult = lineCol * line + premult * (1.0 - line);
+        outA = line + outA * (1.0 - line);
+      }
+      return vec4(premult, clamp(outA, 0.0, 1.0));
+    }
+    """)
+
+  /// Neon trace: glow + up to 6 fading trail contour rings
+  /// (translated bands t1...t6, copies past `count` weigh
+  /// zero) behind the filmed person, bright white-hot main
+  /// ring on top. Premultiplied.
+  static let neonTrace = CIColorKernel(source: """
+    kernel vec4 personNeonTrace(__sample fg, __sample alpha,
+                                __sample band, __sample glow,
+                                __sample t1, __sample t2,
+                                __sample t3, __sample t4,
+                                __sample t5, __sample t6,
+                                vec3 primary, vec3 secondary,
+                                float count, float aux,
+                                float glowStrength) {
+      float a = clamp(alpha.r, 0.0, 1.0);
+      float glowA = clamp(glow.r, 0.0, 1.0)
+        * clamp(glowStrength, 0.0, 1.0) * 0.75;
+      vec3 premult = primary * glowA;
+      float outA = glowA;
+      float ca;
+      float base = clamp(aux, 0.0, 1.0);
+      ca = smoothstep(0.04, 0.55, clamp(t6.r, 0.0, 1.0))
+        * step(6.0, count) * base * pow(0.62, 5.0);
+      premult = primary * ca + premult * (1.0 - ca);
+      outA = ca + outA * (1.0 - ca);
+      ca = smoothstep(0.04, 0.55, clamp(t5.r, 0.0, 1.0))
+        * step(5.0, count) * base * pow(0.62, 4.0);
+      premult = primary * ca + premult * (1.0 - ca);
+      outA = ca + outA * (1.0 - ca);
+      ca = smoothstep(0.04, 0.55, clamp(t4.r, 0.0, 1.0))
+        * step(4.0, count) * base * pow(0.62, 3.0);
+      premult = mix(primary, secondary, 0.15) * ca
+        + premult * (1.0 - ca);
+      outA = ca + outA * (1.0 - ca);
+      ca = smoothstep(0.04, 0.55, clamp(t3.r, 0.0, 1.0))
+        * step(3.0, count) * base * pow(0.62, 2.0);
+      premult = mix(primary, secondary, 0.15) * ca
+        + premult * (1.0 - ca);
+      outA = ca + outA * (1.0 - ca);
+      ca = smoothstep(0.04, 0.55, clamp(t2.r, 0.0, 1.0))
+        * step(2.0, count) * base * pow(0.62, 1.0);
+      premult = mix(primary, vec3(1.0, 1.0, 1.0), 0.2) * ca
+        + premult * (1.0 - ca);
+      outA = ca + outA * (1.0 - ca);
+      ca = smoothstep(0.04, 0.55, clamp(t1.r, 0.0, 1.0))
+        * step(1.0, count) * base;
+      premult = mix(primary, vec3(1.0, 1.0, 1.0), 0.3) * ca
+        + premult * (1.0 - ca);
+      outA = ca + outA * (1.0 - ca);
+      premult = fg.rgb * a + premult * (1.0 - a);
+      outA = a + outA * (1.0 - a);
+      float b = smoothstep(0.04, 0.55, clamp(band.r, 0.0, 1.0));
+      float ring = b * (0.75 + 0.25 * base);
+      vec3 ringCol = mix(primary, vec3(1.0, 1.0, 1.0), 0.45);
+      premult = ringCol * ring + premult * (1.0 - ring);
+      outA = ring + outA * (1.0 - ring);
+      return vec4(premult, clamp(outA, 0.0, 1.0));
+    }
+    """)
+
+  /// Outline flash: filmed person with fill untouched; the
+  /// outline ring expands narrow -> wide, brightens to
+  /// white-hot and its glow swells with the Swift-resolved
+  /// beat/time `flash` phase. Premultiplied.
+  static let outlineFlash = CIColorKernel(source: """
+    kernel vec4 personOutlineFlash(__sample fg, __sample alpha,
+                                   __sample band,
+                                   __sample wideBand,
+                                   __sample glow, vec3 primary,
+                                   vec3 secondary, float flash,
+                                   float aux, float glowStrength) {
+      float a = clamp(alpha.r, 0.0, 1.0);
+      float f = clamp(flash, 0.0, 1.0);
+      vec3 premult = fg.rgb * a;
+      float outA = a;
+      float glowA = clamp(glow.r, 0.0, 1.0)
+        * clamp(glowStrength, 0.0, 1.0) * (0.15 + 0.85 * f) * 0.8;
+      premult = primary * glowA + premult * (1.0 - glowA);
+      outA = glowA + outA * (1.0 - glowA);
+      float b = smoothstep(0.04, 0.55, clamp(band.r, 0.0, 1.0));
+      float w = smoothstep(0.04, 0.55,
+                           clamp(wideBand.r, 0.0, 1.0));
+      float ring = mix(b, w, f)
+        * (0.35 + 0.65 * max(clamp(aux, 0.0, 1.0), f));
+      vec3 ringCol = mix(mix(primary, secondary, 0.2),
+                         vec3(1.0, 1.0, 1.0), f * 0.75);
+      premult = ringCol * ring + premult * (1.0 - ring);
+      outA = ring + outA * (1.0 - ring);
+      return vec4(premult, clamp(outA, 0.0, 1.0));
+    }
+    """)
+
+  /// Stamp perforation: punch a lattice of holes along the
+  /// print rect perimeter (`rect` = minX, minY, width, height
+  /// in destCoord-origin space) out of a premultiplied print
+  /// layer, so the plate shows through the perforations.
+  static let perforate = CIKernel(source: """
+    kernel vec4 personPerforate(sampler layer, vec4 rect,
+                                float pitch, float radius,
+                                vec2 origin) {
+      vec4 c = sample(layer, samplerCoord(layer));
+      vec2 local = destCoord() - origin - rect.xy;
+      float safePitch = max(pitch, 4.0);
+      float dx = abs(fract(local.x / safePitch + 0.5) - 0.5)
+        * safePitch;
+      float dy = abs(fract(local.y / safePitch + 0.5) - 0.5)
+        * safePitch;
+      float dTop = length(vec2(dx, local.y - rect.w));
+      float dBottom = length(vec2(dx, local.y));
+      float dLeft = length(vec2(local.x, dy));
+      float dRight = length(vec2(local.x - rect.z, dy));
+      float d = min(min(dTop, dBottom), min(dLeft, dRight));
+      float hole = 1.0 - smoothstep(radius - 1.0, radius + 1.0, d);
+      return vec4(c.rgb * (1.0 - hole), c.a * (1.0 - hole));
     }
     """)
 }

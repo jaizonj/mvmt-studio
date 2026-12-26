@@ -704,3 +704,94 @@ test('cloneTakeId: request payload, mask gate, layout/validate/persistence carry
   assert.equal('backgroundOpacity' in segs[2], false);
   assert.equal(loaded.projects[0].takes[0].background.backgroundOpacity, 0.4);
 });
+
+test('creative presets: 20 designed kinds assigned in combos, each exactly once', () => {
+  const { CREATIVE_TRANSITION_IDS, DESIGNED_TRANSITION_IDS } =
+    require(`${BUILD}/transitions.js`);
+  const creativePresets = ['sticker-book', 'ink-doodle', 'clone-echo', 'outline-neon'];
+  for (const id of creativePresets) {
+    assert.ok(getAutoEffectPreset(id), `${id} preset exists`);
+    assert.ok(isAutoEffectPresetId(id), id);
+  }
+  // Coverage: the four combos together assign every creative
+  // kind exactly once — no kind left unassigned, none repeated.
+  const assigned = creativePresets.flatMap((id) =>
+    getAutoEffectPreset(id).transitionPattern.map((step) => step.kind),
+  );
+  assert.deepEqual([...assigned].sort(), [...CREATIVE_TRANSITION_IDS].sort());
+  assert.equal(new Set(assigned).size, 20);
+  // And no other preset smuggles a creative kind in (coverage
+  // stays exactly-once across the whole preset catalog).
+  const everywhere = AUTO_EFFECT_PRESETS.flatMap((preset) =>
+    preset.transitionPattern.map((step) => step.kind),
+  ).filter((kind) => CREATIVE_TRANSITION_IDS.includes(kind));
+  assert.deepEqual([...everywhere].sort(), [...CREATIVE_TRANSITION_IDS].sort());
+  // Honest status: every assigned creative kind is still
+  // 'designed' (PREVIEW, fallback disclosed) until its Swift
+  // kernel is audited — flipping one must update this test.
+  assert.deepEqual([...DESIGNED_TRANSITION_IDS], [...CREATIVE_TRANSITION_IDS]);
+  for (const kind of assigned) {
+    assert.equal(getTransition(kind).kernelStatus, 'designed', kind);
+    assert.ok(getTransition(kind).fallbackId, `${kind} fallback`);
+  }
+});
+
+test('creative presets: apply is deterministic, cycles combo, seeds vary', () => {
+  for (const id of ['sticker-book', 'ink-doodle', 'clone-echo', 'outline-neon']) {
+    const preset = getAutoEffectPreset(id);
+    const input = segments(11);
+    const snapshot = JSON.stringify(input);
+    const a = applyAutoEffectPreset(input, id);
+    const b = applyAutoEffectPreset(input, id);
+    assert.deepEqual(a, b, `${id}: same input + preset = same result`);
+    assert.equal(JSON.stringify(input), snapshot, `${id}: input not mutated`);
+    assert.equal('transitionIn' in a.segments[0], false, `${id}: first cut stripped`);
+    a.segments.forEach((s, i) => {
+      assert.equal(s.timelineStartFrame, i * 60, `${id} cut ${i} timing`);
+      assert.equal(s.durationFrames, 60, `${id} cut ${i} duration`);
+      if (i > 0) {
+        const step = preset.transitionPattern[(i - 1) % preset.transitionPattern.length];
+        assert.equal(s.transitionIn.kind, step.kind, `${id} cut ${i} kind`);
+        assert.equal(s.transitionIn.durationFrames, step.durationFrames, `${id} cut ${i} width`);
+        assert.equal(typeof s.transitionIn.seed, 'number', `${id} cut ${i} seed`);
+      }
+    });
+    const seeds = a.segments.slice(1).map((s) => s.transitionIn.seed);
+    assert.equal(new Set(seeds).size, seeds.length, `${id}: seeds vary per boundary`);
+    // Re-applying the same preset is idempotent.
+    assert.deepEqual(applyAutoEffectPreset(a.segments, id).segments, a.segments, id);
+  }
+});
+
+test('creative presets: per-cut override survives locked + preserveOverrides', () => {
+  // Locked creative kind on one boundary is never overwritten,
+  // even by a different preset.
+  const input = segments(6);
+  input[2].transitionIn = { kind: 'photo-polaroid', durationFrames: 18, locked: true };
+  input[3].transitionIn = { kind: 'ink-splash', durationFrames: 12 };
+  const overwritten = applyAutoEffectPreset(input, 'clone-echo').segments;
+  assert.equal(overwritten[2].transitionIn.kind, 'photo-polaroid', 'locked kept');
+  assert.equal(overwritten[2].transitionIn.locked, true);
+  assert.notEqual(overwritten[3].transitionIn.kind, 'ink-splash', 'unlocked overwritten');
+
+  const preserved = applyAutoEffectPreset(input, 'clone-echo', {
+    preserveOverrides: true,
+  }).segments;
+  assert.equal(preserved[2].transitionIn.kind, 'photo-polaroid');
+  assert.equal(preserved[3].transitionIn.kind, 'ink-splash', 'existing creative cut kept');
+  assert.ok(preserved[4].transitionIn, 'untouched boundary filled from combo');
+
+  // The user flow: apply a combo, hand-override one cut with a
+  // different creative kind, re-apply with preserveOverrides —
+  // only that cut differs from the combo.
+  const applied = applyAutoEffectPreset(segments(6), 'sticker-book').segments;
+  applied[3].transitionIn = { kind: 'neon-trace', durationFrames: 15, locked: true };
+  const reapplied = applyAutoEffectPreset(applied, 'sticker-book', {
+    preserveOverrides: true,
+  }).segments;
+  assert.equal(reapplied[3].transitionIn.kind, 'neon-trace', 'manual override kept');
+  assert.equal(reapplied[3].transitionIn.locked, true);
+  reapplied.forEach((s, i) => {
+    if (i !== 3) assert.deepEqual(s.transitionIn, applied[i].transitionIn, `cut ${i}`);
+  });
+});

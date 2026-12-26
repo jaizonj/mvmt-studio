@@ -7,17 +7,29 @@
  * unit-tested in plain Node and shared by the editor UI, `edl.ts` and the
  * composition-request builder without import cycles.
  *
- * STATUS (audited 2026-12-26 against the Swift sources): all 34
- * ids have a native kernel AND a builder route — core 15 +
- * occlusion / location jump-cut + flash-burst / split-wipe in
- * Transitions.swift, creative 15
- * in TransitionCreative.swift, all reached via
- * `transitionInStyleKind` → `MvmtTransitionKind.gpuKind` →
- * `MvmtTransitionRenderer.blend`. The two reference-video entries
- * added 2026-12-26 ('flash-burst', 'split-wipe') render in
- * blend() from the flash/wipe primitives with their own
- * envelopes (split-wipe direction picks barn-door vs
- * centre-expand); they are 'shipped', not PREVIEW.
+ * STATUS (audited 2026-12-26 against the Swift sources): the
+ * first 34 ids have a native kernel AND a builder route — core
+ * 15 + occlusion / location jump-cut + flash-burst / split-wipe
+ * in Transitions.swift, creative 15 in TransitionCreative.swift,
+ * all reached via `transitionInStyleKind` →
+ * `MvmtTransitionKind.gpuKind` → `MvmtTransitionRenderer.blend`.
+ * The two reference-video entries added 2026-12-26
+ * ('flash-burst', 'split-wipe') render in blend() from the
+ * flash/wipe primitives with their own envelopes (split-wipe
+ * direction picks barn-door vs centre-expand); they are
+ * 'shipped', not PREVIEW.
+ *
+ * The 20 creative entries appended 2026-12-26
+ * (CREATIVE_TRANSITION_IDS: outline-flash … echo-step-print)
+ * are 'designed': catalog + Auto-preset contract only, no Swift
+ * kernel or builder route yet, `nativeParams: []` so the picker
+ * exposes no inert controls and badges them PREVIEW with the
+ * fallback disclosed. Their `params` are the contract the
+ * native kernel must read; flipping one to 'shipped' requires
+ * the kernel + route audit above AND listing the param keys it
+ * actually reads in `nativeParams`. Stored designed kinds
+ * resolve/sanitise like any catalog kind today, so projects
+ * using them need no migration when the kernels land.
  * Plain dip / cross-dissolve keep the legacy opacity ramps (linear,
  * byte-identical); non-default dip colour/hold, dissolve gamma, an
  * explicit easing or a `colorHex` routes them onto the GPU kernel
@@ -73,7 +85,13 @@ export type ClassicTransitionId =
   | 'kaleidoscope'
   | 'pixelate'
   | 'swirl'
-  | 'page-curl';
+  | 'page-curl'
+  // Creative batch 2026-12-26 (designed — see header).
+  | 'photo-polaroid'
+  | 'photo-stamp'
+  | 'photo-stack'
+  | 'torn-paper'
+  | 'sticker-peel';
 
 /** The 12 original music-native transitions + 2 reference-video
  *  entries (2026-12-26, designed — see header). */
@@ -91,10 +109,47 @@ export type MusicTransitionId =
   | 'tempo-ramp'
   | 'shutter'
   | 'flash-burst'
-  | 'split-wipe';
+  | 'split-wipe'
+  // Creative batch 2026-12-26 (designed — see header).
+  | 'scribble-wipe'
+  | 'inset-zoom'
+  | 'chalk-sketch'
+  | 'ink-splash'
+  | 'halftone-dissolve'
+  | 'mirror-shard'
+  | 'film-strip';
 
 /** Transitions that only exist because of person masking. */
-export type MaskedTransitionId = 'occlusion-wipe' | 'location-jump-cut';
+export type MaskedTransitionId =
+  | 'occlusion-wipe'
+  | 'location-jump-cut'
+  // Creative batch 2026-12-26 (designed — see header). These
+  // read the person mask on either side; without a person they
+  // degrade to their shipped fallbackId, never a black frame.
+  | 'outline-flash'
+  | 'hearts-burst'
+  | 'freeze-ghost'
+  | 'clone-split'
+  | 'silhouette'
+  | 'neon-trace'
+  | 'spray-stencil'
+  | 'echo-step-print';
+
+/**
+ * The 20 creative kinds added 2026-12-26, in catalog order.
+ * All 'designed' until their Swift kernels + builder routes are
+ * audited (header); Auto vibe presets (autoEffects.ts) already
+ * assign them in combos so stored cuts render for real the day
+ * a kernel ships, while the feature-scored Auto picker
+ * (transitionAuto.ts) stays shipped-only.
+ */
+export const CREATIVE_TRANSITION_IDS: readonly TransitionId[] = [
+  'outline-flash', 'hearts-burst', 'freeze-ghost', 'scribble-wipe',
+  'clone-split', 'inset-zoom', 'silhouette', 'photo-polaroid',
+  'photo-stamp', 'photo-stack', 'torn-paper', 'sticker-peel',
+  'chalk-sketch', 'ink-splash', 'halftone-dissolve', 'neon-trace',
+  'mirror-shard', 'film-strip', 'spray-stencil', 'echo-step-print',
+];
 
 export type TransitionId = ClassicTransitionId | MusicTransitionId | MaskedTransitionId;
 
@@ -282,9 +337,10 @@ type EntryInit = Omit<
   Partial<Pick<TransitionCatalogEntry, 'kernelStatus' | 'backgroundModes' | 'defaultBackgroundMode'>>;
 
 const entry = (init: EntryInit): TransitionCatalogEntry => ({
-  // Audited 2026-12-24: every catalog id has a routed Swift kernel
-  // (header). A new entry without one MUST pass
-  // kernelStatus: 'designed' explicitly.
+  // Audited 2026-12-26: the first 34 catalog ids have a routed
+  // Swift kernel (header). A new entry without one MUST pass
+  // kernelStatus: 'designed' explicitly, as the creative batch
+  // below does.
   kernelStatus: 'shipped',
   backgroundModes: ALL_BG_MODES,
   defaultBackgroundMode: 'with-clip',
@@ -293,6 +349,7 @@ const entry = (init: EntryInit): TransitionCatalogEntry => ({
 
 // ---------------------------------------------------------------------------
 // The catalog: 18 classic + 14 music-native + 2 masked-native
+// (all shipped), then the 20 creative designed entries
 // ---------------------------------------------------------------------------
 
 export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
@@ -778,6 +835,323 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
       bool('holdPerson', 'Hold performer frame', false),
     ],
   }),
+  // ---- Creative batch 2026-12-26 (designed — header) -------------------
+  // No Swift kernel / builder route yet: kernelStatus 'designed',
+  // nativeParams [] (picker badges PREVIEW, exposes no inert
+  // controls, discloses fallbackId). `params` below are the
+  // contract the native kernel must read when it lands; until
+  // then every param is inert and rendering degrades to the
+  // shipped fallback / legacy crossfade ramp, never black.
+  // Masked kinds default to continuity (same room, person layer
+  // transitions) and degrade to with-clip when backgrounds
+  // differ or masks are not ready (resolveBackgroundMode).
+  entry({
+    id: 'outline-flash', name: 'Outline Flash', family: 'masked',
+    kernelStatus: 'designed', nativeParams: [],
+    renderNote: 'Needs a person in frame; without one it renders as a flash burst.',
+    blurb: 'Your outline strobes bright, then the next shot lands.',
+    kernel: 'mask-outline', gpuTier: 'mask',
+    defaultDurationFrames: 8, minDurationFrames: 4, maxDurationFrames: 18,
+    easing: 'snap', handleNeed: 'none', maskNeed: 'either',
+    defaultBackgroundMode: 'continuity',
+    peaksAtBoundary: true, fallbackId: 'flash-burst',
+    params: [
+      num('flashes', 'Flashes', 1, 6, 2, 1, true),
+      num('glow', 'Outline glow', 0, 1, 0.8, 0.01, true),
+      enm('hue', 'Colour', ['teal', 'magenta', 'amber', 'white'], 'teal'),
+    ],
+  }),
+  entry({
+    id: 'hearts-burst', name: 'Hearts Burst', family: 'masked',
+    kernelStatus: 'designed', nativeParams: [],
+    renderNote: 'Needs a person in frame; without one it renders as a flash burst.',
+    blurb: 'Hearts burst out from you and carry the cut.',
+    kernel: 'mask-particles', gpuTier: 'mask',
+    defaultDurationFrames: 12, minDurationFrames: 6, maxDurationFrames: 30,
+    easing: 'ease-out', handleNeed: 'both', maskNeed: 'either',
+    defaultBackgroundMode: 'continuity',
+    peaksAtBoundary: true, fallbackId: 'flash-burst',
+    params: [
+      num('count', 'Hearts', 6, 48, 18, 1, true),
+      num('spread', 'Spread', 0, 1, 0.65, 0.01, true),
+      enm('hue', 'Colour', ['pink', 'red', 'violet', 'white'], 'pink'),
+    ],
+  }),
+  entry({
+    id: 'freeze-ghost', name: 'Freeze Ghost', family: 'masked',
+    kernelStatus: 'designed', nativeParams: [],
+    renderNote: 'Needs a person in frame; without one it renders as an echo ghost.',
+    blurb: 'Frozen ghost copies of you hang, then melt into the next shot.',
+    kernel: 'mask-temporal', gpuTier: 'mask',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
+    easing: 'ease-out', handleNeed: 'both', maskNeed: 'either',
+    defaultBackgroundMode: 'continuity',
+    peaksAtBoundary: false, fallbackId: 'echo-ghost',
+    params: [
+      num('echoes', 'Ghosts', 1, 6, 3, 1, true),
+      num('spacing', 'Spacing', 0, 1, 0.45, 0.01, true),
+      num('opacity', 'Ghost opacity', 0, 1, 0.55),
+    ],
+  }),
+  entry({
+    id: 'scribble-wipe', name: 'Scribble Wipe', family: 'music',
+    kernelStatus: 'designed', nativeParams: [],
+    blurb: 'A marker scribbles across and wipes the next shot in.',
+    kernel: 'mask-wipe', gpuTier: 'blend',
+    defaultDurationFrames: 12, minDurationFrames: 6, maxDurationFrames: 30,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: false, fallbackId: 'wipe',
+    params: [
+      direction(),
+      num('strokes', 'Strokes', 3, 24, 10, 1, true),
+      num('roughness', 'Roughness', 0, 1, 0.6),
+    ],
+  }),
+  entry({
+    id: 'clone-split', name: 'Clone Split', family: 'masked',
+    kernelStatus: 'designed', nativeParams: [],
+    renderNote: 'Needs a person in frame; without one it renders as a mirror flip.',
+    blurb: 'You split into clones, then snap back as the next shot.',
+    kernel: 'mask-clone', gpuTier: 'mask',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'either',
+    defaultBackgroundMode: 'continuity',
+    peaksAtBoundary: true, fallbackId: 'mirror-flip',
+    params: [
+      num('clones', 'Clones', 2, 4, 3, 1, true),
+      num('spread', 'Spread', 0, 1, 0.5, 0.01, true),
+      enm('axis', 'Axis', ['horizontal', 'vertical'], 'horizontal'),
+    ],
+  }),
+  entry({
+    id: 'inset-zoom', name: 'Inset Zoom', family: 'music',
+    kernelStatus: 'designed', nativeParams: [],
+    blurb: 'The next shot starts as a framed inset and zooms full.',
+    kernel: 'affine-inset', gpuTier: 'affine',
+    defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 30,
+    easing: 'snap', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: true, fallbackId: 'zoom-blur',
+    params: [
+      num('zoom', 'Zoom amount', 1.2, 3, 1.8, 0.05, true),
+      enm('origin', 'Inset from', ['center', 'bottom-right', 'bottom-left', 'top-right', 'top-left'], 'center', true),
+      num('borderWidth', 'Frame border', 0, 0.12, 0.035, 0.005),
+    ],
+  }),
+  entry({
+    id: 'silhouette', name: 'Silhouette', family: 'masked',
+    kernelStatus: 'designed', nativeParams: [],
+    renderNote: 'Needs a person in frame; without one it renders as a dip.',
+    blurb: 'You flatten to a solid silhouette, then the next shot fills in.',
+    kernel: 'mask-silhouette', gpuTier: 'mask',
+    defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 30,
+    easing: 'ease-in-out', handleNeed: 'none', maskNeed: 'either',
+    defaultBackgroundMode: 'continuity',
+    peaksAtBoundary: true, fallbackId: 'dip',
+    params: [
+      enm('color', 'Fill', ['black', 'white', 'magenta', 'teal'], 'black', true),
+      num('hold', 'Hold silhouette', 0, 0.6, 0.25, 0.01, true),
+      num('feather', 'Edge feather', 0, 1, 0.2),
+    ],
+  }),
+  entry({
+    id: 'photo-polaroid', name: 'Photo Polaroid', family: 'classic',
+    kernelStatus: 'designed', nativeParams: [],
+    blurb: 'The shot drops in as a tilted polaroid, flash and all.',
+    kernel: 'photo-card', gpuTier: 'affine',
+    defaultDurationFrames: 18, minDurationFrames: 8, maxDurationFrames: 45,
+    easing: 'ease-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: false, fallbackId: 'slide',
+    params: [
+      num('tilt', 'Tilt', -12, 12, -4, 0.5, true),
+      num('shadow', 'Drop shadow', 0, 1, 0.5, 0.01, true),
+      bool('flash', 'Camera flash', true),
+    ],
+  }),
+  entry({
+    id: 'photo-stamp', name: 'Photo Stamp', family: 'classic',
+    kernelStatus: 'designed', nativeParams: [],
+    blurb: 'The next shot stamps down like a postage stamp.',
+    kernel: 'photo-card', gpuTier: 'affine',
+    defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 30,
+    easing: 'snap', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: true, fallbackId: 'zoom-blur',
+    params: [
+      num('stamps', 'Stamps', 1, 6, 3, 1, true),
+      num('tilt', 'Tilt', -15, 15, 6, 0.5, true),
+      num('perforation', 'Perforated edge', 0, 1, 0.6),
+    ],
+  }),
+  entry({
+    id: 'photo-stack', name: 'Photo Stack', family: 'classic',
+    kernelStatus: 'designed', nativeParams: [],
+    blurb: 'Prints fan out in a stack and settle on the next shot.',
+    kernel: 'photo-card', gpuTier: 'affine',
+    defaultDurationFrames: 18, minDurationFrames: 8, maxDurationFrames: 45,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: false, fallbackId: 'slide',
+    params: [
+      num('cards', 'Prints', 2, 6, 4, 1, true),
+      num('fan', 'Fan spread', 0, 1, 0.5, 0.01, true),
+      direction('right'),
+    ],
+  }),
+  entry({
+    id: 'torn-paper', name: 'Torn Paper', family: 'classic',
+    kernelStatus: 'designed', nativeParams: [],
+    blurb: 'The frame tears like paper and the next shot shows through.',
+    kernel: 'mask-tear', gpuTier: 'warp',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: false, fallbackId: 'wipe',
+    params: [
+      direction(),
+      num('roughness', 'Tear roughness', 0, 1, 0.65, 0.01, true),
+      num('edgeWidth', 'White edge', 0, 1, 0.5),
+    ],
+  }),
+  entry({
+    id: 'sticker-peel', name: 'Sticker Peel', family: 'classic',
+    kernelStatus: 'designed', nativeParams: [],
+    blurb: 'The shot peels off like a sticker, glossy curl and all.',
+    kernel: 'warp-peel', gpuTier: 'warp',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: false, fallbackId: 'page-curl',
+    params: [
+      enm('corner', 'Corner', ['bottom-right', 'bottom-left', 'top-right', 'top-left'], 'bottom-right', true),
+      num('curl', 'Curl radius', 0, 1, 0.55, 0.01, true),
+      num('gloss', 'Gloss', 0, 1, 0.5),
+    ],
+  }),
+  entry({
+    id: 'chalk-sketch', name: 'Chalk Sketch', family: 'music',
+    kernelStatus: 'designed', nativeParams: [],
+    blurb: 'The shot redraws itself in chalk, then fills back in.',
+    kernel: 'overlay-sketch', gpuTier: 'multi-sample',
+    defaultDurationFrames: 18, minDurationFrames: 8, maxDurationFrames: 45,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: true, fallbackId: 'cross-dissolve',
+    params: [
+      num('density', 'Chalk density', 0, 1, 0.6, 0.01, true),
+      num('dust', 'Chalk dust', 0, 1, 0.4, 0.01, true),
+      bool('invert', 'Chalkboard instead', false),
+    ],
+  }),
+  entry({
+    id: 'ink-splash', name: 'Ink Splash', family: 'music',
+    kernelStatus: 'designed', nativeParams: [],
+    blurb: 'Ink splashes across the frame and reveals the next shot.',
+    kernel: 'overlay-ink', gpuTier: 'warp',
+    defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 30,
+    easing: 'snap', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: true, fallbackId: 'iris',
+    params: [
+      num('droplets', 'Droplets', 8, 64, 28, 1, true),
+      num('spread', 'Spread', 0, 1, 0.7, 0.01, true),
+      enm('hue', 'Ink', ['black', 'magenta', 'teal', 'red'], 'black'),
+    ],
+  }),
+  entry({
+    id: 'halftone-dissolve', name: 'Halftone Dissolve', family: 'music',
+    kernelStatus: 'designed', nativeParams: [],
+    blurb: 'The shot breaks into print dots, then the next resolves.',
+    kernel: 'halftone', gpuTier: 'blend',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: true, fallbackId: 'pixelate',
+    params: [
+      num('dotSize', 'Dot size', 0, 1, 0.55, 0.01, true),
+      num('angle', 'Screen angle', 0, 90, 15, 1, true),
+      num('contrast', 'Contrast', 0, 1, 0.6),
+    ],
+  }),
+  entry({
+    id: 'neon-trace', name: 'Neon Trace', family: 'masked',
+    kernelStatus: 'designed', nativeParams: [],
+    renderNote: 'Needs a person in frame; without one it renders as a neon trail.',
+    blurb: 'A neon line traces your outline into the next shot.',
+    kernel: 'mask-outline', gpuTier: 'mask',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'either',
+    defaultBackgroundMode: 'continuity',
+    peaksAtBoundary: false, fallbackId: 'neon-trail',
+    params: [
+      enm('hue', 'Colour', ['teal', 'magenta', 'violet', 'amber'], 'teal', true),
+      num('glow', 'Glow', 0, 1, 0.75, 0.01, true),
+      num('trail', 'Trail length', 0, 1, 0.55),
+    ],
+  }),
+  entry({
+    id: 'mirror-shard', name: 'Mirror Shard', family: 'music',
+    kernelStatus: 'designed', nativeParams: [],
+    blurb: 'The frame cracks into mirror shards and reassembles.',
+    kernel: 'warp-shard', gpuTier: 'warp',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: true, fallbackId: 'prism-split',
+    params: [
+      num('shards', 'Shards', 4, 32, 12, 1, true),
+      num('dispersion', 'Dispersion', 0, 1, 0.5, 0.01, true),
+      num('rotation', 'Rotation', 0, 1, 0.4),
+    ],
+  }),
+  entry({
+    id: 'film-strip', name: 'Film Strip', family: 'music',
+    kernelStatus: 'designed', nativeParams: [],
+    blurb: 'Frames scroll past on a film strip into the next shot.',
+    kernel: 'affine-strip', gpuTier: 'affine',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: false, fallbackId: 'slide',
+    params: [
+      num('frames', 'Strip frames', 3, 9, 5, 1, true),
+      direction('up'),
+      bool('sprockets', 'Sprocket holes', true),
+    ],
+  }),
+  entry({
+    id: 'spray-stencil', name: 'Spray Stencil', family: 'masked',
+    kernelStatus: 'designed', nativeParams: [],
+    renderNote: 'Needs a person in frame; without one it renders as an occlusion wipe.',
+    blurb: 'Spray paint stencils your shape, then the next shot fills it.',
+    kernel: 'mask-stencil', gpuTier: 'mask',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
+    easing: 'ease-out', handleNeed: 'both', maskNeed: 'either',
+    defaultBackgroundMode: 'continuity',
+    peaksAtBoundary: true, fallbackId: 'occlusion-wipe',
+    params: [
+      num('overspray', 'Overspray', 0, 1, 0.45, 0.01, true),
+      num('grain', 'Paint grain', 0, 1, 0.6, 0.01, true),
+      enm('hue', 'Paint', ['magenta', 'teal', 'amber', 'white'], 'magenta'),
+    ],
+  }),
+  entry({
+    id: 'echo-step-print', name: 'Echo Step Print', family: 'masked',
+    kernelStatus: 'designed', nativeParams: [],
+    renderNote: 'Needs a person in frame; without one it renders as an echo ghost.',
+    blurb: 'Printed echo steps trail you across the cut.',
+    kernel: 'mask-temporal', gpuTier: 'mask',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
+    easing: 'ease-out', handleNeed: 'both', maskNeed: 'either',
+    defaultBackgroundMode: 'continuity',
+    peaksAtBoundary: false, fallbackId: 'echo-ghost',
+    params: [
+      num('steps', 'Echo steps', 2, 8, 4, 1, true),
+      num('spacing', 'Spacing', 0, 1, 0.5, 0.01, true),
+      num('fade', 'Fade', 0, 1, 0.6),
+    ],
+  }),
 ];
 
 export const TRANSITION_BY_ID: ReadonlyMap<TransitionId, TransitionCatalogEntry> = new Map(
@@ -807,7 +1181,11 @@ export const SHIPPED_TRANSITION_IDS: readonly TransitionId[] = TRANSITION_CATALO
 ).map((e) => e.id);
 
 /** Ids that are spec-only. The picker badges these PREVIEW and
- *  discloses the fallback; Auto must never pick one. */
+ *  discloses the fallback; the feature-scored Auto picker
+ *  (transitionAuto.ts, AUTO_DEFAULT_KINDS) must never pick one.
+ *  Explicit Auto vibe presets (autoEffects.ts) DO assign them —
+ *  a deliberate user tap on a named combo, stored verbatim so
+ *  the cut renders for real once its kernel ships. */
 export const DESIGNED_TRANSITION_IDS: readonly TransitionId[] = TRANSITION_CATALOG.filter(
   (e) => e.kernelStatus === 'designed',
 ).map((e) => e.id);

@@ -79,6 +79,26 @@ private func personMaskAvTry(_ block: @escaping () -> Void) -> NSException? {
   MvmtExceptionGuard.catching(block)
 }
 
+/// Serializes every Vision perform in this file. The compute
+/// gate already runs one take at a time, but the semantic
+/// request object is reused/stateful and Vision's GPU/ANE
+/// working set is the precompute peak — this lock makes
+/// "never two Vision requests in flight" structural, not a
+/// caller convention, even if a future caller parallelizes.
+private let personMaskVisionLock = NSLock()
+
+private func personMaskVisionPerform(
+  _ handler: VNImageRequestHandler, _ request: VNRequest
+) -> Bool {
+  personMaskVisionLock.lock()
+  defer { personMaskVisionLock.unlock() }
+  var failed = false
+  let exception = personMaskAvTry {
+    do { try handler.perform([request]) } catch { failed = true }
+  }
+  return exception == nil && !failed
+}
+
 /// FNV-1a 64-bit hash, hex — the cache-key hash. Stable across
 /// launches. (Salvaged from the deleted Extra Styles engine,
 /// 2026-12-24 Phase B; algorithm unchanged so existing mask
@@ -116,6 +136,14 @@ private final class PersonMaskGate {
         busy = true
         lock.unlock()
         continuation.resume(returning: true)
+      } else if waiters.count >= 8 {
+        // Bounded queue (jetsam hardening): each waiter pins its
+        // job/asset state while Vision runs one take at a time.
+        // Past the cap the preparation fails fast and the caller
+        // renders unmasked / retries later, instead of stacking
+        // unbounded queued work behind a thermal pause.
+        lock.unlock()
+        continuation.resume(returning: false)
       } else {
         waiters.append((id, continuation))
         lock.unlock()
@@ -261,7 +289,7 @@ enum PersonMaskEngine {
     fps: Double, quality: String,
     maskShortEdge: Double = Double(PersonMaskEngine.maskShortEdge)
   ) -> Recipe {
-    let clampedFps = fps.isFinite ? min(30, max(5, fps)) : defaultFps
+    let requestedFps = fps.isFinite ? min(30, max(5, fps)) : defaultFps
     // "auto" is the default HQ ladder (instance union on
     // iOS 17+, semantic .accurate below it — segmentFrame);
     // explicit tiers pin semantic Vision (hq/live escape
@@ -271,12 +299,24 @@ enum PersonMaskEngine {
     let clampedQuality = ["auto", "accurate", "balanced", "fast"].contains(quality)
       ? quality : "auto"
     // Clamp in Double BEFORE Int(): a huge-but-finite bridge
-    // value (1e308) traps Int() conversion outright.
+    // value (1e308) traps Int() conversion outright. Short edge
+    // caps at 1080 (the Max export tier): 1440×2560 mattes made
+    // every per-sample byte array, flow field and provider frame
+    // 1.8× the Max tier for no visible edge gain (jetsam).
     let clampedShortEdge = maskShortEdge.isFinite
-      ? Int(min(1440, max(360, maskShortEdge.rounded())) / 2) * 2
+      ? Int(min(1080, max(360, maskShortEdge.rounded())) / 2) * 2
       : PersonMaskEngine.maskShortEdge
+    // Adaptive sampling: sample rate caps fall as stored
+    // resolution rises, bounding Vision calls × matte pixels
+    // per second (1080-short-edge at 30 fps was 4× the standard
+    // recipe's per-second working set, baked to 60 fps). The
+    // cap lives in recipe() so prepare/status/provider/pin all
+    // derive the same cache key.
+    let fpsCap = clampedShortEdge >= 1080 ? 15.0
+      : clampedShortEdge >= 720 ? 20.0 : 30.0
     return Recipe(
-      fps: clampedFps, quality: clampedQuality, maskShortEdge: clampedShortEdge)
+      fps: min(requestedFps, fpsCap), quality: clampedQuality,
+      maskShortEdge: clampedShortEdge)
   }
 
   /// Take-local source time for a composition time inside one
@@ -287,7 +327,12 @@ enum PersonMaskEngine {
     segmentCompStart: Double,
     speed: Double
   ) -> Double {
-    segmentSourceStart + (compositionTime - segmentCompStart) * speed
+    guard segmentSourceStart.isFinite, compositionTime.isFinite,
+      segmentCompStart.isFinite, speed.isFinite
+    else { return 0 }
+    let time = segmentSourceStart
+      + (compositionTime - segmentCompStart) * speed
+    return time.isFinite ? time : 0
   }
 
   // -- Cache locations --
@@ -351,8 +396,15 @@ enum PersonMaskEngine {
   /// recomputes — never as ready-forever with undecodable frames.
   private static func readIndex(directory: URL) -> [String: Any]? {
     let maskURL = directory.appendingPathComponent("mask.mov")
+    // Bound the manifest read itself: coverage arrays make a
+    // legit index well under 1 MB; a huge file is corrupt and
+    // must not be slurped whole on a per-frame status path.
+    let indexURL = directory.appendingPathComponent("index.json")
     guard
-      let data = try? Data(contentsOf: directory.appendingPathComponent("index.json")),
+      let indexBytes = (try? FileManager.default.attributesOfItem(
+        atPath: indexURL.path))?[.size] as? NSNumber,
+      indexBytes.int64Value > 0, indexBytes.int64Value <= 8_000_000,
+      let data = try? Data(contentsOf: indexURL),
       let value = try? JSONSerialization.jsonObject(with: data),
       let dict = value as? [String: Any],
       (dict["version"] as? NSNumber)?.intValue == recipeVersion,
@@ -360,18 +412,21 @@ enum PersonMaskEngine {
       // with width 1e9 otherwise reaches CGContext / width*height
       // arithmetic in the provider and traps or OOMs. Out of
       // bounds reads as missing, so prepare recomputes.
+      // Stored mattes cap at 1080×1920 (recipe()); a larger
+      // manifest is corrupt. Counts bound the provider's
+      // coverage/cut arrays (900 s take at 60 baked fps = 54k).
       ((dict["width"] as? NSNumber)?.intValue ?? 0) > 0,
-      ((dict["width"] as? NSNumber)?.intValue ?? 0) <= 4096,
+      ((dict["width"] as? NSNumber)?.intValue ?? 0) <= 1920,
       ((dict["height"] as? NSNumber)?.intValue ?? 0) > 0,
-      ((dict["height"] as? NSNumber)?.intValue ?? 0) <= 4096,
+      ((dict["height"] as? NSNumber)?.intValue ?? 0) <= 1920,
       ((dict["sampleCount"] as? NSNumber)?.intValue ?? 0) > 0,
-      ((dict["sampleCount"] as? NSNumber)?.intValue ?? 0) <= 2_000_000,
+      ((dict["sampleCount"] as? NSNumber)?.intValue ?? 0) <= 100_000,
       let bakedFps = (dict["bakedFps"] as? NSNumber)?.doubleValue,
-      bakedFps.isFinite, bakedFps > 0, bakedFps <= 240,
+      bakedFps.isFinite, bakedFps > 0, bakedFps <= 60,
       let duration = (dict["durationSeconds"] as? NSNumber)?.doubleValue,
-      duration.isFinite, duration > 0, duration <= 86_400,
+      duration.isFinite, duration > 0, duration <= 900,
       let frameCount = (dict["frameCount"] as? NSNumber)?.intValue,
-      frameCount > 0, frameCount <= 2_000_000,
+      frameCount > 0, frameCount <= 100_000,
       // Baked frames span the take (tail pad / missing final
       // midpoint allow one second of slack).
       abs(Double(frameCount) - duration * bakedFps) <= bakedFps,
@@ -499,6 +554,15 @@ enum PersonMaskEngine {
       readIndex(directory: directory) != nil
     else { return false }
     pinsLock.lock()
+    // Bounded registry: a pin leak must not grow this dictionary
+    // (and block pruning) without limit. 64 concurrent pinned
+    // mattes is far past any real render's clip count.
+    if pinnedDirectories[directory.lastPathComponent] == nil,
+      pinnedDirectories.count >= 64
+    {
+      pinsLock.unlock()
+      return false
+    }
     pinnedDirectories[directory.lastPathComponent, default: 0] += 1
     pinsLock.unlock()
     stampUsed(directory: directory)
@@ -657,6 +721,7 @@ enum PersonMaskEngine {
     // Claim the job, or wait on the existing one (then re-check
     // the cache; a cancelled job lets us claim our own).
     var box: JobBox?
+    var waitTicks = 0
     while box == nil {
       jobsLock.lock()
       if let existing = jobs[key] {
@@ -666,6 +731,13 @@ enum PersonMaskEngine {
           progress(existing.progress, existing.stage)
           try? await Task.sleep(nanoseconds: 250_000_000)
           if Task.isCancelled { return nil }
+          // Bounded wait (~10 min): a wedged job (thermal pause
+          // that never clears) must not pin this task forever.
+          waitTicks += 1
+          if waitTicks > 2400 {
+            progress(0, "failed")
+            return nil
+          }
         }
         if readIndex(directory: directory) != nil {
           // The job we waited on completed: same negative-cache
@@ -677,6 +749,14 @@ enum PersonMaskEngine {
             maskShortEdge: maskShortEdge)
         }
         continue
+      }
+      // Bounded registry, matching the gate's waiter cap: past
+      // 16 queued/running jobs, fail fast (unmasked fallback)
+      // instead of pinning unbounded job state.
+      guard jobs.count < 16 else {
+        jobsLock.unlock()
+        progress(0, "failed")
+        return nil
       }
       let created = JobBox(takeId: takeId, directoryName: directory.lastPathComponent)
       jobs[key] = created
@@ -737,7 +817,9 @@ enum PersonMaskEngine {
       // hours/days (or a giant natural size) must fail here —
       // downstream it becomes targetSamples / width*height
       // allocations and an OOM kill, not a graceful nil.
-      duration.seconds <= 1800,
+      // 900 s cap also bounds temp-blob disk + per-sample arrays
+      // (13.5k samples at 15 fps); takes are song-length.
+      duration.seconds <= 900,
       let track = (try? await asset.loadTracks(withMediaType: .video))?.first,
       let naturalSize = try? await track.load(.naturalSize),
       naturalSize.width.isFinite, naturalSize.height.isFinite,
@@ -764,6 +846,24 @@ enum PersonMaskEngine {
     let height = min(recipe.maskLongEdgeCap, even(naturalH * scale))
     let flowWidth = max(2, width / 2)
     let flowHeight = max(2, height / 2)
+    // Decode cap (the big jetsam lever): the reader used to hand
+    // Vision full-resolution BGRA frames — a 2160×3840 take is
+    // ~33 MB per frame before Vision's own working set, and the
+    // instance mask was generated at that size too. Vision's
+    // models internally work far below source resolution, so
+    // decode is capped to a 720 short edge (1080 for the Max
+    // tier, matching its stored matte), aspect preserved. If
+    // the reader ignores the size keys the buffers stay
+    // full-res and everything downstream still works — the cap
+    // is an allocation bound, not a correctness assumption.
+    let decodeShortCap = Double(min(1080, max(720, recipe.maskShortEdge)))
+    let decodeScale = min(
+      1,
+      min(
+        decodeShortCap / min(naturalW, naturalH),
+        (decodeShortCap * 16 / 9) / max(naturalW, naturalH)))
+    let decodeWidth = min(1920, even(naturalW * decodeScale))
+    let decodeHeight = min(1920, even(naturalH * decodeScale))
 
     var reader: AVAssetReader?
     var output: AVAssetReaderTrackOutput?
@@ -774,7 +874,14 @@ enum PersonMaskEngine {
         let createdOutput = AVAssetReaderTrackOutput(
           track: track,
           outputSettings: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            // Both documented key families for reader scaling
+            // (AVVideoSettings + CVPixelBuffer attributes), same
+            // values; whichever the reader honours caps decode.
+            AVVideoWidthKey: decodeWidth,
+            AVVideoHeightKey: decodeHeight,
+            kCVPixelBufferWidthKey as String: decodeWidth,
+            kCVPixelBufferHeightKey as String: decodeHeight,
           ]
         )
         createdOutput.alwaysCopiesSampleData = false
@@ -834,7 +941,12 @@ enum PersonMaskEngine {
     /// Per-source sample counts for the index (which rung of
     /// the ladder actually produced this take's mattes).
     var segmentationSources: [String: Int] = [:]
-    let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    // No intermediate caching: per-sample CI temporaries must be
+    // releasable at each autoreleasepool drain, not pinned in
+    // the context cache for the whole take.
+    let ciContext = CIContext(options: [
+      .useSoftwareRenderer: false, .cacheIntermediates: false,
+    ])
     let zeroMask = [UInt8](repeating: 0, count: width * height)
     let zeroFlow = [Int8](repeating: 0, count: flowWidth * flowHeight * 2)
     let targetSamples = max(1, Int((durationSeconds * recipe.fps).rounded()))
@@ -923,18 +1035,30 @@ enum PersonMaskEngine {
       // temporaries from one sample must not accumulate across a
       // long take's decode loop — the async task's pool drains
       // far too rarely. Results are value bytes, safe to escape.
+      // Adaptive shedding in Low Power Mode: one Vision pass per
+      // sample (no semantic verify rung) and no optical flow.
+      // Invalid flow already degrades to no-flow EMA alpha +
+      // alpha-blend midpoints, so the matte stays usable; the
+      // alternative is jetsam/thermal death mid-take.
+      let shedWork = ProcessInfo.processInfo.isLowPowerModeEnabled
       let segmented = autoreleasepool {
         segmentFrame(
           pixelBuffer: pixelBuffer, request: request, quality: recipe.quality,
-          ciContext: ciContext, width: width, height: height)
+          ciContext: ciContext, width: width, height: height,
+          shedVerify: shedWork)
       }
       if let segmented {
         segmentationSources[segmented.source, default: 0] += 1
       }
       let raw = segmented?.bytes ?? previousRaw ?? zeroMask
       let rawHeld = segmented == nil
-      let flowBuffer = downscaleBuffer(
-        pixelBuffer, width: flowWidth, height: flowHeight, ciContext: ciContext)
+      let flowBuffer: CVPixelBuffer? = shedWork
+        ? nil
+        : autoreleasepool {
+          downscaleBuffer(
+            pixelBuffer, width: flowWidth, height: flowHeight,
+            ciContext: ciContext)
+        }
       var forwardFlow = zeroFlow
       var backwardFlow = zeroFlow
       var forwardValid = false
@@ -1356,7 +1480,8 @@ enum PersonMaskEngine {
     quality: String,
     ciContext: CIContext,
     width: Int,
-    height: Int
+    height: Int,
+    shedVerify: Bool = false
   ) -> SegmentedFrame? {
     func semantic() -> [UInt8]? {
       semanticMaskBytes(
@@ -1369,13 +1494,15 @@ enum PersonMaskEngine {
         width: width, height: height)
       {
       case .mask(let bytes, let instanceCount):
-        if instanceCount >= 4, let verified = semantic() {
+        if instanceCount >= 4, !shedVerify, let verified = semantic() {
           return SegmentedFrame(
             bytes: unionMasks(bytes, verified), source: "instance+crowd-semantic")
         }
         return SegmentedFrame(bytes: bytes, source: "instance")
       case .empty:
-        if let verified = semantic(), maskArea(verified) > 0.0005 {
+        if !shedVerify, let verified = semantic(),
+          maskArea(verified) > 0.0005
+        {
           return SegmentedFrame(bytes: verified, source: "semantic-verify-empty")
         }
         return SegmentedFrame(
@@ -1416,11 +1543,7 @@ enum PersonMaskEngine {
     // Vision throws Swift errors for ordinary failures but can
     // RAISE NSExceptions on degenerate buffers — uncaught, that
     // is a process abort mid-precompute. Guard both spellings.
-    var performFailed = false
-    let performException = personMaskAvTry {
-      do { try handler.perform([request]) } catch { performFailed = true }
-    }
-    guard performException == nil, !performFailed,
+    guard personMaskVisionPerform(handler, request),
       let observation = request.results?.first
     else { return .failed }
     let instances = observation.allInstances
@@ -1452,11 +1575,7 @@ enum PersonMaskEngine {
   ) -> [UInt8]? {
     let handler = VNImageRequestHandler(
       cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
-    var performFailed = false
-    let performException = personMaskAvTry {
-      do { try handler.perform([request]) } catch { performFailed = true }
-    }
-    guard performException == nil, !performFailed,
+    guard personMaskVisionPerform(handler, request),
       let observation = request.results?.first
     else { return nil }
     return maskBytes(
@@ -1476,12 +1595,12 @@ enum PersonMaskEngine {
     width: Int,
     height: Int
   ) -> [UInt8]? {
-    guard width > 0, height > 0, width <= 4096, height <= 4096 else { return nil }
+    guard width > 0, height > 0, width <= 1920, height <= 1920 else { return nil }
     let rawImage = CIImage(cvPixelBuffer: pixelBuffer)
     let extent = rawImage.extent
     guard extent.width.isFinite, extent.height.isFinite,
       extent.width > 0, extent.height > 0,
-      extent.width <= 16384, extent.height <= 16384
+      extent.width <= 4096, extent.height <= 4096
     else { return nil }
     let maskImage = MaskEdgeKernels.normalizeMask?.apply(
       extent: extent, roiCallback: { _, rect in rect }, arguments: [rawImage]
@@ -1533,7 +1652,7 @@ enum PersonMaskEngine {
   private static func downscaleBuffer(
     _ pixelBuffer: CVPixelBuffer, width: Int, height: Int, ciContext: CIContext
   ) -> CVPixelBuffer? {
-    guard width > 0, height > 0, width <= 4096, height <= 4096 else { return nil }
+    guard width > 0, height > 0, width <= 1920, height <= 1920 else { return nil }
     var created: CVPixelBuffer?
     let attributes: [String: Any] = [
       kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
@@ -1582,18 +1701,17 @@ enum PersonMaskEngine {
       request.revision = 2
     }
     let handler = VNImageRequestHandler(cvPixelBuffer: target, options: [:])
-    var performFailed = false
-    let performException = personMaskAvTry {
-      do { try handler.perform([request]) } catch { performFailed = true }
-    }
-    guard performException == nil, !performFailed,
+    guard personMaskVisionPerform(handler, request),
       let observation = request.results?.first
     else { return nil }
     let buffer = observation.pixelBuffer
     let bufferWidth = CVPixelBufferGetWidth(buffer)
     let bufferHeight = CVPixelBufferGetHeight(buffer)
     guard bufferWidth > 0, bufferHeight > 0,
+      bufferWidth <= 4096, bufferHeight <= 4096,
       flowWidth > 0, flowHeight > 0,
+      flowWidth <= 1024, flowHeight <= 1024,
+      displacementScaleX.isFinite, displacementScaleY.isFinite,
       CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_TwoComponent16Half
     else { return nil }
     CVPixelBufferLockBaseAddress(buffer, .readOnly)
@@ -2073,14 +2191,16 @@ enum PersonMaskEngine {
     var valid = 0
     var total = 0
     for entry in entries {
-      if let enumerator = FileManager.default.enumerator(
-        at: entry, includingPropertiesForKeys: [.fileSizeKey])
-      {
-        for case let file as URL in enumerator {
-          total += (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+      autoreleasepool {
+        if let enumerator = FileManager.default.enumerator(
+          at: entry, includingPropertiesForKeys: [.fileSizeKey])
+        {
+          for case let file as URL in enumerator {
+            total += (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+          }
         }
+        if readIndex(directory: entry) != nil { valid += 1 }
       }
-      if readIndex(directory: entry) != nil { valid += 1 }
     }
     return personMaskJSONString([
       "entries": entries.count, "validEntries": valid, "totalBytes": total,
@@ -2097,6 +2217,9 @@ enum PersonMaskEngine {
   /// Returns a stats JSON string.
   @discardableResult
   static func pruneCache(maxBytes: Int = cacheCeilingBytes, excluding: URL? = nil) -> String {
+    // Bridge-supplied ceiling clamped: negative would evict
+    // everything evictable, huge is meaningless past the cap.
+    let maxBytes = min(2_000_000_000, max(0, maxBytes))
     var removed = 0
     var freed = 0
     var remaining = 0
@@ -2283,7 +2406,10 @@ enum PersonMaskEngine {
     providerMisses.removeValue(forKey: key)
     providerOrder.removeAll { $0 == key }
     providerOrder.append(key)
-    while providerOrder.count > 8, let oldest = providerOrder.first {
+    // 4 live providers max (two transition sides + clone +
+    // spare): each pins a decoded-frame cache, so the provider
+    // count multiplies the frame-cache budget below.
+    while providerOrder.count > 4, let oldest = providerOrder.first {
       providerOrder.removeFirst()
       providers.removeValue(forKey: oldest)
     }
@@ -2322,8 +2448,15 @@ private final class MaskBlobWriter {
 
   @discardableResult
   func append(_ bytes: [UInt8]) -> (offset: Int, length: Int)? {
-    guard let compressed = try? (Data(bytes) as NSData).compressed(using: .zlib)
-    else { return nil }
+    // One matte frame, capped at the Max tier's pixel count; a
+    // larger payload is a bug/corruption, not a frame to store.
+    guard bytes.count <= 1080 * 1920 else { return nil }
+    // Per-frame pool: NSData compression temporaries drain here
+    // instead of accumulating across a long take's passes.
+    let compressed = autoreleasepool {
+      try? (Data(bytes) as NSData).compressed(using: .zlib)
+    }
+    guard let compressed else { return nil }
     do {
       try handle.write(contentsOf: compressed)
     } catch {
@@ -2359,9 +2492,18 @@ private final class MaskBlobReader {
     guard index >= 0, index < offsets.count else { return nil }
     let offset = offsets[index]
     let length = lengths[index]
-    guard offset >= 0, length > 0, offset + length <= data.count,
-      let decompressed = try? (data.subdata(in: offset..<(offset + length)) as NSData)
+    // Overflow-safe bounds (offset + length can trap on corrupt
+    // index values before the comparison ever runs).
+    guard offset >= 0, length > 0, offset <= data.count,
+      length <= data.count - offset
+    else { return nil }
+    let decompressed = autoreleasepool {
+      try? (data.subdata(in: offset..<(offset + length)) as NSData)
         .decompressed(using: .zlib)
+    }
+    guard let decompressed,
+      // Decompression-bomb bound: one matte frame max.
+      decompressed.count <= 1080 * 1920
     else { return nil }
     if let expectedBytes, decompressed.count != expectedBytes { return nil }
     return [UInt8](decompressed)
@@ -2381,6 +2523,7 @@ private final class MaskFlowWriter {
   }
 
   func append(_ flow: [Int8]) -> Bool {
+    guard flow.count <= 1080 * 1920 else { return false }
     let data = Data(flow.map { UInt8(bitPattern: $0) })
     do {
       try handle.write(contentsOf: data)
@@ -2400,7 +2543,7 @@ private final class MaskFlowReader {
   private let recordBytes: Int
 
   init?(url: URL, recordBytes: Int) {
-    guard recordBytes > 0,
+    guard recordBytes > 0, recordBytes <= 1080 * 1920,
       let data = try? Data(contentsOf: url, options: [.mappedIfSafe])
     else { return nil }
     self.data = data
@@ -2408,10 +2551,15 @@ private final class MaskFlowReader {
   }
 
   func record(_ index: Int) -> [Int8]? {
+    // Index validated BEFORE the multiply: index * recordBytes
+    // traps on overflow for a corrupt/huge index.
+    guard index >= 0, index <= data.count / recordBytes else { return nil }
     let offset = index * recordBytes
-    guard index >= 0, offset + recordBytes <= data.count else { return nil }
-    return data.subdata(in: offset..<(offset + recordBytes))
-      .map { Int8(bitPattern: $0) }
+    guard recordBytes <= data.count - offset else { return nil }
+    return autoreleasepool {
+      data.subdata(in: offset..<(offset + recordBytes))
+        .map { Int8(bitPattern: $0) }
+    }
   }
 }
 
@@ -2438,8 +2586,9 @@ private final class MaskVideoWriter {
     // bake. All of it runs inside personMaskAvTry; any raise
     // reads as "writer unavailable" and preparation fails into
     // the unmasked fallback.
-    guard width > 0, height > 0, width <= 4096, height <= 4096,
-      fps.isFinite, fps > 0, fps <= 240, bitrate > 0
+    guard width > 0, height > 0, width <= 1920, height <= 1920,
+      fps.isFinite, fps > 0, fps <= 60,
+      bitrate > 0, bitrate <= 32_000_000
     else { return nil }
     try? FileManager.default.removeItem(at: url)
     var createdWriter: AVAssetWriter?
@@ -2508,7 +2657,9 @@ private final class MaskVideoWriter {
   }
 
   func append(bytes: [UInt8], frameIndex: Int) async -> Bool {
-    guard bytes.count == width * height else { return false }
+    guard bytes.count == width * height,
+      frameIndex >= 0, frameIndex <= 100_000
+    else { return false }
     var pixelBuffer: CVPixelBuffer?
     if let pool = adaptor.pixelBufferPool {
       CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixelBuffer)
@@ -2638,34 +2789,41 @@ final class PersonMaskProvider {
   private let samplePhaseSeconds: Double
 
   init?(directory: URL) {
+    let indexURL = directory.appendingPathComponent("index.json")
     guard
-      let data = try? Data(contentsOf: directory.appendingPathComponent("index.json")),
+      let indexBytes = (try? FileManager.default.attributesOfItem(
+        atPath: indexURL.path))?[.size] as? NSNumber,
+      indexBytes.int64Value > 0, indexBytes.int64Value <= 8_000_000,
+      let data = try? Data(contentsOf: indexURL),
       let value = try? JSONSerialization.jsonObject(with: data),
       let dict = value as? [String: Any],
       (dict["version"] as? NSNumber)?.intValue == PersonMaskEngine.recipeVersion,
       // Same bounds as readIndex: a corrupt index must not
       // reach CGContext / width*height in frameImage.
       let width = (dict["width"] as? NSNumber)?.intValue,
-      width > 0, width <= 4096,
+      width > 0, width <= 1920,
       let height = (dict["height"] as? NSNumber)?.intValue,
-      height > 0, height <= 4096,
+      height > 0, height <= 1920,
       let bakedFps = (dict["bakedFps"] as? NSNumber)?.doubleValue,
-      bakedFps.isFinite, bakedFps > 0, bakedFps <= 240,
+      bakedFps.isFinite, bakedFps > 0, bakedFps <= 60,
       let frameCount = (dict["frameCount"] as? NSNumber)?.intValue,
-      frameCount > 0, frameCount <= 2_000_000
+      frameCount > 0, frameCount <= 100_000
     else { return nil }
     let videoURL = directory.appendingPathComponent("mask.mov")
     guard FileManager.default.fileExists(atPath: videoURL.path) else { return nil }
     self.directoryName = directory.lastPathComponent
     self.width = width
     self.height = height
-    self.sampleFps = (dict["sampleFps"] as? NSNumber)?.doubleValue ?? bakedFps / 2
+    let manifestSampleFps = (dict["sampleFps"] as? NSNumber)?.doubleValue
+    self.sampleFps = manifestSampleFps.flatMap {
+      $0.isFinite && $0 > 0 && $0 <= 60 ? $0 : nil
+    } ?? bakedFps / 2
     self.bakedFps = bakedFps
     self.frameCount = frameCount
     let manifestDuration = (dict["durationSeconds"] as? NSNumber)?.doubleValue
     self.durationSeconds =
       manifestDuration.flatMap {
-        $0.isFinite && $0 > 0 && $0 <= 86_400 ? $0 : nil
+        $0.isFinite && $0 > 0 && $0 <= 900 ? $0 : nil
       } ?? Double(frameCount) / bakedFps
     // Cap/clamp index arrays: a corrupt/hand-edited index must
     // not allocate unbounded arrays, and NaN coverage would make
@@ -2680,7 +2838,8 @@ final class PersonMaskProvider {
         ($0 as? NSNumber)?.intValue
       }.filter { $0 >= 0 && $0 < frameCount })
     let phase = (dict["samplePhaseSeconds"] as? NSNumber)?.doubleValue ?? 0
-    self.samplePhaseSeconds = phase.isFinite ? phase : 0
+    self.samplePhaseSeconds = phase.isFinite
+      ? min(1, max(-1, phase)) : 0
     let generator = AVAssetImageGenerator(asset: AVURLAsset(url: videoURL))
     generator.appliesPreferredTrackTransform = false
     // Just under half a baked frame: the requested frame is the
@@ -2783,45 +2942,54 @@ final class PersonMaskProvider {
     }
     lock.unlock()
     guard index >= 0, index < frameCount else { return nil }
-    // Exact-frame decode; the generator is not thread-safe.
-    // copyCGImage can RAISE (deleted/corrupt mask.mov under a
-    // live provider — invalidate during playback) as well as
-    // throw; a raise reads as a missing frame, and the stage
-    // degrades to the unmasked foreground.
-    decodeLock.lock()
-    let time = CMTime(seconds: Double(index) / bakedFps, preferredTimescale: 600)
-    var decodedImage: CGImage?
-    let decodeException = personMaskAvTry {
-      decodedImage = try? self.generator.copyCGImage(at: time, actualTime: nil)
-    }
-    decodeLock.unlock()
-    let decoded = decodeException == nil ? decodedImage : nil
-    guard let decoded,
-      let context = CGContext(
-        data: nil, width: width, height: height,
-        bitsPerComponent: 8, bytesPerRow: width,
-        space: CGColorSpaceCreateDeviceGray(),
-        bitmapInfo: CGImageAlphaInfo.none.rawValue)
-    else { return nil }
-    context.draw(decoded, in: CGRect(x: 0, y: 0, width: width, height: height))
-    // Coverage for old caches without baked values, measured on
-    // the gray bytes already in hand (stride-sampled).
-    var coverage: Double?
-    if bakedCoverage.count < frameCount, let data = context.data {
-      let bytes = data.assumingMemoryBound(to: UInt8.self)
-      var sum = 0
-      var count = 0
-      var i = 0
-      let total = width * height
-      while i < total {
-        sum += Int(bytes[i])
-        count += 1
-        i += 4
+    // Per-frame pool: decode + gray-conversion temporaries drain
+    // here; only the finished CIImage (and coverage) escapes.
+    let decodedFrame: (image: CIImage, coverage: Double?)? = autoreleasepool {
+      // Exact-frame decode; the generator is not thread-safe.
+      // copyCGImage can RAISE (deleted/corrupt mask.mov under a
+      // live provider — invalidate during playback) as well as
+      // throw; a raise reads as a missing frame, and the stage
+      // degrades to the unmasked foreground.
+      decodeLock.lock()
+      let time = CMTime(seconds: Double(index) / bakedFps, preferredTimescale: 600)
+      var decodedImage: CGImage?
+      let decodeException = personMaskAvTry {
+        decodedImage = try? self.generator.copyCGImage(at: time, actualTime: nil)
       }
-      coverage = Double(sum) / Double(count * 255)
+      decodeLock.unlock()
+      let decoded = decodeException == nil ? decodedImage : nil
+      guard let decoded,
+        decoded.width > 0, decoded.width <= 1920,
+        decoded.height > 0, decoded.height <= 1920,
+        let context = CGContext(
+          data: nil, width: width, height: height,
+          bitsPerComponent: 8, bytesPerRow: width,
+          space: CGColorSpaceCreateDeviceGray(),
+          bitmapInfo: CGImageAlphaInfo.none.rawValue)
+      else { return nil }
+      context.draw(decoded, in: CGRect(x: 0, y: 0, width: width, height: height))
+      // Coverage for old caches without baked values, measured on
+      // the gray bytes already in hand (stride-sampled).
+      var coverage: Double?
+      if bakedCoverage.count < frameCount, let data = context.data {
+        let bytes = data.assumingMemoryBound(to: UInt8.self)
+        var sum = 0
+        var count = 0
+        var i = 0
+        let total = width * height
+        while i < total {
+          sum += Int(bytes[i])
+          count += 1
+          i += 4
+        }
+        coverage = count > 0 ? Double(sum) / Double(count * 255) : nil
+      }
+      guard let gray = context.makeImage() else { return nil }
+      return (CIImage(cgImage: gray), coverage)
     }
-    guard let gray = context.makeImage() else { return nil }
-    let image = CIImage(cgImage: gray)
+    guard let decodedFrame else { return nil }
+    let image = decodedFrame.image
+    let coverage = decodedFrame.coverage
     lock.lock()
     // A racing thread may have decoded + cached this index
     // while we decoded: keep ONE order entry (duplicates made
@@ -2835,16 +3003,15 @@ final class PersonMaskProvider {
     if let coverage { measuredCoverage[index] = coverage }
     frameCache[index] = image
     frameOrder.append(index)
-    // Byte-budgeted decoded-frame cache (export speed): the old
-    // fixed 6 frames evicted constantly during an export, where
-    // transition windows + body spans re-request a take's matte
-    // frames after neighbouring frames pushed them out — each
-    // miss is an AVAssetImageGenerator seek+decode on the
-    // compositor queue. ~24 MB of gray frames per provider
-    // (540x960 standard matte -> 48 frames; 1080x1920 Max matte
-    // -> 12), floored at the old 6. Providers cap at 8, and
-    // purgeFrameCache still drops everything on memory warning.
-    let frameCacheLimit = max(6, min(48, 24_000_000 / max(1, width * height)))
+    // Byte-budgeted decoded-frame cache, jetsam-capped: ~8 MB
+    // of gray frames per provider (540x960 standard matte ->
+    // 15 frames, enough for bracketing + transition re-reads;
+    // 1080x1920 Max matte -> floored at 4), providers cap at 4,
+    // so the worst-case decoded-matte footprint is ~32 MB
+    // instead of the previous ~192 MB (8 x 24 MB) sitting
+    // alongside the render graph. purgeFrameCache still drops
+    // everything on memory warning.
+    let frameCacheLimit = max(4, min(24, 8_000_000 / max(1, width * height)))
     while frameOrder.count > frameCacheLimit, let oldest = frameOrder.first {
       frameOrder.removeFirst()
       frameCache.removeValue(forKey: oldest)
@@ -2855,7 +3022,7 @@ final class PersonMaskProvider {
   }
 
   /// Drop decoded mask frames (memory warning). The byte budget
-  /// bounds this cache at ~24 MB gray per provider; purging is
+  /// bounds this cache at ~8 MB gray per provider; purging is
   /// still the cheapest memory to hand back.
   func purgeFrameCache() {
     lock.lock()

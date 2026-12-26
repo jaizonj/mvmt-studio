@@ -100,6 +100,27 @@ const KIND_ICONS: Record<TransitionId, IconName> = {
   shutter: 'camera-outline',
   'occlusion-wipe': 'person-outline',
   'location-jump-cut': 'location-outline',
+  // Creative batch 2026-12-26 (transitions.ts CREATIVE_TRANSITION_IDS).
+  'outline-flash': 'sunny-outline',
+  'hearts-burst': 'heart-outline',
+  'freeze-ghost': 'snow-outline',
+  'scribble-wipe': 'create-outline',
+  'clone-split': 'people-outline',
+  'inset-zoom': 'contract-outline',
+  silhouette: 'person',
+  'photo-polaroid': 'image-outline',
+  'photo-stamp': 'ticket-outline',
+  'photo-stack': 'albums-outline',
+  'torn-paper': 'cut-outline',
+  'sticker-peel': 'layers-outline',
+  'chalk-sketch': 'pencil-outline',
+  'ink-splash': 'water-outline',
+  'halftone-dissolve': 'grid-outline',
+  'neon-trace': 'trail-sign-outline',
+  'mirror-shard': 'diamond-outline',
+  'film-strip': 'film-outline',
+  'spray-stencil': 'color-wand-outline',
+  'echo-step-print': 'footsteps-outline',
 };
 
 const FAMILY_LABELS: { family: TransitionFamily; label: string }[] = [

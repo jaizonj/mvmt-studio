@@ -112,8 +112,11 @@ struct MaskEdgeResolved {
     let e = max(-2, min(2, edge.isFinite ? edge : 0))
     let contract = max(-2, min(2, contractPx.isFinite ? contractPx : 0))
     let soften = max(0, min(2, softenScale.isFinite ? softenScale : 1))
-    let scale = canvasWidth.isFinite
-      ? max(0.25, min(8, canvasWidth / 1080)) : 1
+    // Scale capped at 4 (3840-wide canvas): radii derived from
+    // it size morphology/blur kernels, so an unbounded scale is
+    // an unbounded GPU allocation (jetsam hardening).
+    let scale = canvasWidth.isFinite && canvasWidth > 0
+      ? max(0.25, min(4, canvasWidth / 1080)) : 1
     // −2 → choke 3.5px, 0 → 1.5px, +2 → −0.5px (spec table);
     // Edge detail contract shifts it ±2px (expand … contract).
     // Fine detail scales only the slider's choke (×0.55: hair
@@ -138,19 +141,37 @@ struct MaskEdgeResolved {
 /// the same graph would retroactively change the core). One refiner
 /// per compositor instance; requests arrive serially per instance.
 final class MaskEdgeRefiner {
+  /// Hard canvas bounds (jetsam hardening): 2160×3840 / 3840×2160
+  /// exports pass; anything larger is a corrupt extent and the
+  /// caller falls back to the unmasked foreground.
+  static let maxCanvasEdge: CGFloat = 4096
+  static let maxCanvasPixels: CGFloat = 16_777_216
+  /// Alpha-pipeline working-resolution cap (~1080×1920 + slack).
+  /// The ~25-pass refinement runs at or below this many pixels
+  /// even on a 4K canvas; only despill/wrap/blend stay full-res.
+  static let maxAlphaPixels: CGFloat = 2_600_000
+
   private var filters: [String: CIFilter] = [:]
 
   private func filter(purpose: String, name: String) -> CIFilter? {
     if let cached = filters[purpose] { return cached }
     let created = CIFilter(name: name)
-    if let created { filters[purpose] = created }
+    // Bounded cache: purpose strings are fixed call-site literals
+    // today, but a future dynamic purpose must not grow this
+    // dictionary (and its retained input graphs) without limit.
+    // Past the cap the fresh filter is used uncached — still
+    // correct, and never shared across graph nodes.
+    if let created, filters.count < 64 { filters[purpose] = created }
     return created
   }
 
   /// Run one cached filter and crop its output to the canvas.
   /// Blurs/morphology expand the extent and read transparent black
   /// outside it, so callers pass `clampedToExtent()` inputs where
-  /// the subject may touch the frame edge.
+  /// the subject may touch the frame edge. CIFilter setValue /
+  /// outputImage validate-and-RAISE on bad state, so the whole
+  /// configure runs under the exception guard: a raise reads as
+  /// a failed stage (nil), never a process abort.
   private func apply(
     purpose: String,
     name: String,
@@ -158,22 +179,31 @@ final class MaskEdgeRefiner {
     configure: (CIFilter) -> Void
   ) -> CIImage? {
     guard let filter = filter(purpose: purpose, name: name) else { return nil }
-    configure(filter)
-    return filter.outputImage?.cropped(to: extent)
+    var output: CIImage?
+    let exception = MvmtExceptionGuard.catching {
+      configure(filter)
+      output = filter.outputImage?.cropped(to: extent)
+    }
+    return exception == nil ? output : nil
   }
 
   private func blur(purpose: String, _ image: CIImage, sigma: Double, extent: CGRect) -> CIImage? {
-    guard sigma > 0.05 else { return image }
+    guard sigma.isFinite, sigma > 0.05 else { return image }
+    // Sigma sizes the blur kernel's intermediate allocation;
+    // authored radii stay under ~24px at scale 4, so 64 is slack.
+    let clamped = min(sigma, 64)
     return apply(purpose: purpose, name: "CIGaussianBlur", extent: extent) { filter in
       filter.setValue(image.clampedToExtent(), forKey: kCIInputImageKey)
-      filter.setValue(NSNumber(value: sigma), forKey: kCIInputRadiusKey)
+      filter.setValue(NSNumber(value: clamped), forKey: kCIInputRadiusKey)
     }
   }
 
   private func boxBlur(purpose: String, _ image: CIImage, radius: Double, extent: CGRect) -> CIImage? {
-    apply(purpose: purpose, name: "CIBoxBlur", extent: extent) { filter in
+    guard radius.isFinite, radius > 0 else { return nil }
+    let clamped = min(radius, 64)
+    return apply(purpose: purpose, name: "CIBoxBlur", extent: extent) { filter in
       filter.setValue(image.clampedToExtent(), forKey: kCIInputImageKey)
-      filter.setValue(NSNumber(value: radius), forKey: kCIInputRadiusKey)
+      filter.setValue(NSNumber(value: clamped), forKey: kCIInputRadiusKey)
     }
   }
 
@@ -181,14 +211,15 @@ final class MaskEdgeRefiner {
   private func morphology(
     purpose: String, _ image: CIImage, radius: Double, dilate: Bool, extent: CGRect
   ) -> CIImage? {
-    guard radius > 0.05 else { return image }
+    guard radius.isFinite, radius > 0.05 else { return image }
+    let clamped = min(radius, 64)
     return apply(
       purpose: purpose,
       name: dilate ? "CIMorphologyMaximum" : "CIMorphologyMinimum",
       extent: extent
     ) { filter in
       filter.setValue(image.clampedToExtent(), forKey: kCIInputImageKey)
-      filter.setValue(NSNumber(value: radius), forKey: kCIInputRadiusKey)
+      filter.setValue(NSNumber(value: clamped), forKey: kCIInputRadiusKey)
     }
   }
 
@@ -209,7 +240,12 @@ final class MaskEdgeRefiner {
   private func lanczos(
     purpose: String, _ image: CIImage, scaleX: Double, scaleY: Double, extent: CGRect
   ) -> CIImage? {
-    apply(purpose: purpose, name: "CILanczosScaleTransform", extent: extent) { filter in
+    // A non-finite / extreme scale asks the GPU for an unbounded
+    // intermediate; authored scales stay within 0.25…4.
+    guard scaleX.isFinite, scaleY.isFinite,
+      scaleX >= 0.05, scaleX <= 8, scaleY >= 0.05, scaleY <= 8
+    else { return nil }
+    return apply(purpose: purpose, name: "CILanczosScaleTransform", extent: extent) { filter in
       filter.setValue(image, forKey: kCIInputImageKey)
       filter.setValue(NSNumber(value: scaleX), forKey: kCIInputScaleKey)
       filter.setValue(NSNumber(value: scaleY / scaleX), forKey: kCIInputAspectRatioKey)
@@ -249,15 +285,42 @@ final class MaskEdgeRefiner {
     params: MaskEdgeParams,
     extent: CGRect
   ) -> (composited: CIImage, alpha: CIImage?) {
+    // Per-frame autoreleasepool + exception guard: graph-build
+    // temporaries drain every frame instead of accumulating in
+    // the compositor queue's pool, and any validate-and-raise
+    // from a filter/kernel apply degrades to the ORIGINAL
+    // unmasked foreground — never black, never an abort.
+    var result: (composited: CIImage, alpha: CIImage?)?
+    let exception = MvmtExceptionGuard.catching {
+      result = autoreleasepool {
+        self.compositeWithAlphaImpl(
+          foreground: foreground, mask: mask, background: background,
+          params: params, extent: extent)
+      }
+    }
+    if exception == nil, let result { return result }
+    return (foreground.cropped(to: extent), nil)
+  }
+
+  private func compositeWithAlphaImpl(
+    foreground: CIImage,
+    mask: CIImage,
+    background: CIImage,
+    params: MaskEdgeParams,
+    extent: CGRect
+  ) -> (composited: CIImage, alpha: CIImage?) {
     let fg = foreground.cropped(to: extent)
     let bg = background.cropped(to: extent)
     // Finite + bounded extent: an infinite/huge canvas extent
     // passes a plain > 0 check and then asks the GPU for an
     // unbounded allocation. Failure returns the unmasked
     // foreground, per the discipline above.
-    guard extent.width.isFinite, extent.height.isFinite,
+    guard extent.origin.x.isFinite, extent.origin.y.isFinite,
+      extent.width.isFinite, extent.height.isFinite,
       extent.width > 0, extent.height > 0,
-      extent.width <= 8192, extent.height <= 8192,
+      extent.width <= Self.maxCanvasEdge,
+      extent.height <= Self.maxCanvasEdge,
+      extent.width * extent.height <= Self.maxCanvasPixels,
       MaskEdgeKernels.blend != nil
     else { return (fg, nil) }
 
@@ -274,15 +337,21 @@ final class MaskEdgeRefiner {
     // decontaminate (remove old room) BEFORE light wrap (add new
     // background light). Reversing them reintroduces the old colour.
     var subject = fg
-    if params.despillStrength > 0.01 {
+    // Non-finite strengths read as 0 (stage skipped), never as a
+    // NaN kernel argument.
+    let despill = params.despillStrength.isFinite
+      ? max(0, min(1, params.despillStrength)) : 0
+    let wrap = params.wrapStrength.isFinite
+      ? max(0, min(1, params.wrapStrength)) : 0
+    if despill > 0.01 {
       subject = decontaminated(
         foreground: subject, alpha: alpha, resolved: resolved,
-        strength: max(0, min(1, params.despillStrength)), extent: extent) ?? subject
+        strength: despill, extent: extent) ?? subject
     }
-    if params.wrapStrength > 0.01 {
+    if wrap > 0.01 {
       subject = lightWrapped(
         foreground: subject, alpha: alpha, background: bg, resolved: resolved,
-        strength: max(0, min(1, params.wrapStrength)), extent: extent) ?? subject
+        strength: wrap, extent: extent) ?? subject
     }
 
     // Final premultiplied blend, one GPU pass:
@@ -309,6 +378,71 @@ final class MaskEdgeRefiner {
     resolved: MaskEdgeResolved,
     extent: CGRect
   ) -> CIImage? {
+    // Same per-frame discipline as compositeWithAlpha: drain
+    // temporaries, and any raise reads as "no matte" so the
+    // caller renders the original/normal composite.
+    var result: CIImage?
+    let exception = MvmtExceptionGuard.catching {
+      result = autoreleasepool {
+        self.refinedAlphaImpl(
+          mask: mask, guide: guide, params: params,
+          resolved: resolved, extent: extent)
+      }
+    }
+    return exception == nil ? result : nil
+  }
+
+  private func refinedAlphaImpl(
+    mask: CIImage,
+    guide: CIImage,
+    params: MaskEdgeParams,
+    resolved: MaskEdgeResolved,
+    extent: CGRect
+  ) -> CIImage? {
+    guard extent.origin.x.isFinite, extent.origin.y.isFinite,
+      extent.width.isFinite, extent.height.isFinite,
+      extent.width > 0, extent.height > 0,
+      extent.width <= Self.maxCanvasEdge,
+      extent.height <= Self.maxCanvasEdge,
+      extent.width * extent.height <= Self.maxCanvasPixels
+    else { return nil }
+    // Working-resolution cap (jetsam): on a canvas above
+    // ~2.6 MP (4K export) the ~25-pass alpha pipeline runs on a
+    // downscaled guide at the cap and the finished alpha is
+    // Lanczos-upscaled back to the canvas — edge position is
+    // fractional-identical, only the matte's own resolution is
+    // capped (the stored matte is 540–1080 short-edge anyway).
+    // Preview (≤1080×1920) is untouched. Origin must be zero for
+    // the scale-about-origin math; a huge offset canvas fails
+    // safe to no-matte instead of allocating unbounded.
+    let pixels = extent.width * extent.height
+    if pixels > Self.maxAlphaPixels {
+      guard extent.origin == .zero else { return nil }
+      let factor = (Self.maxAlphaPixels / pixels).squareRoot()
+      let workingExtent = CGRect(
+        x: 0, y: 0,
+        width: max(2, (extent.width * factor).rounded(.down)),
+        height: max(2, (extent.height * factor).rounded(.down)))
+      let workingResolved = MaskEdgeResolved.resolve(
+        edge: params.edge, contractPx: params.contractPx,
+        softenScale: params.softenScale, fineDetail: params.fineDetail,
+        canvasWidth: Double(workingExtent.width))
+      guard
+        let guideDown = lanczos(
+          purpose: "alphaGuideDown", guide.cropped(to: extent),
+          scaleX: Double(factor), scaleY: Double(factor),
+          extent: workingExtent),
+        let alphaDown = refinedAlphaImpl(
+          mask: mask, guide: guideDown, params: params,
+          resolved: workingResolved, extent: workingExtent),
+        let alphaUp = lanczos(
+          purpose: "alphaUp", alphaDown,
+          scaleX: Double(extent.width / workingExtent.width),
+          scaleY: Double(extent.height / workingExtent.height),
+          extent: extent)
+      else { return nil }
+      return alphaUp
+    }
     let s = resolved.scale
 
     // 1. Upscale to canvas, snapping to foreground edges.
@@ -418,9 +552,18 @@ final class MaskEdgeRefiner {
   private func upscaledMask(
     _ mask: CIImage, guide: CIImage, params: MaskEdgeParams, extent: CGRect
   ) -> CIImage? {
-    guard mask.extent.width.isFinite, mask.extent.height.isFinite,
+    guard mask.extent.origin.x.isFinite, mask.extent.origin.y.isFinite,
+      mask.extent.width.isFinite, mask.extent.height.isFinite,
       mask.extent.width > 0, mask.extent.height > 0,
-      mask.extent.width <= 8192, mask.extent.height <= 8192
+      mask.extent.width <= Self.maxCanvasEdge,
+      mask.extent.height <= Self.maxCanvasEdge,
+      // The placed matte's extent is canvas-sized (its decode is
+      // small, the graph scales it), so the bound is the canvas
+      // pixel cap; intermediates are bounded by the working-
+      // resolution cap in refinedAlphaImpl.
+      mask.extent.width * mask.extent.height <= Self.maxCanvasPixels,
+      extent.width / mask.extent.width <= 8,
+      extent.height / mask.extent.height <= 8
     else { return nil }
     let normalized = MaskEdgeKernels.normalizeMask?.apply(
       extent: mask.extent, roiCallback: { _, rect in rect }, arguments: [mask]
