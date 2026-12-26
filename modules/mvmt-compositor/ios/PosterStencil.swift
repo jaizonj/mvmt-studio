@@ -2926,7 +2926,7 @@ final class PosterStencilRenderer {
     purpose: String,
     name: String,
     extent: CGRect,
-    configure: (CIFilter) -> Void
+    configure: @escaping (CIFilter) -> Void
   ) -> CIImage? {
     guard let filter = filter(purpose: purpose, name: name) else { return nil }
     // setValue/outputImage validate-and-raise on bad state; a
