@@ -9,10 +9,10 @@ const src = fs.readFileSync('src/app/project/editor.tsx', 'utf8');
 // accordion wrapping a maxHeight ScrollView. Invariants below pin
 // the structure that cannot regress to either failure.
 
-test('bottom panel is fixed outside the page ScrollView', () => {
-  const scrollClose = src.indexOf('</ScrollView>\n          {/* Bottom panel');
-  assert.ok(scrollClose > 0, 'panel must render after the page ScrollView closes');
-  assert.ok(src.indexOf('styles.bottomPanel') > scrollClose);
+test('edit mode is a fixed column, no page ScrollView', () => {
+  assert.match(src, /styles\.editColumn/);
+  assert.doesNotMatch(src, /pageScrollRef/);
+  assert.ok(src.indexOf('styles.bottomPanel') > src.indexOf('styles.editColumn'));
 });
 
 test('no measured-height accordion gates tab content', () => {
@@ -24,9 +24,9 @@ test('open tab body mounts at explicit fixed height above the tab row', () => {
   const body = src.indexOf('styles.tabPanelBody');
   const tabRow = src.indexOf('styles.tabRowWrap');
   assert.ok(body > 0 && tabRow > body, 'panel body must render before (above) the tab row');
-  assert.match(src, /const tabPanelHeight = Math\.round\(winH \* 0\.34\)/);
+  assert.match(src, /computeEditorLayout\(winW, winH, insets\.top, insets\.bottom\)/);
   assert.match(src, /height: tabPanelHeight/);
-  assert.match(src, /\{openSection !== null \? \(/);
+  assert.doesNotMatch(src, /openSection !== null/);
 });
 
 test('every editor tab has a content branch wired to toggleSection', () => {
@@ -37,7 +37,7 @@ test('every editor tab has a content branch wired to toggleSection', () => {
     assert.match(src, new RegExp(`openSection === '${id}' \\? \\(`), `${id} content branch`);
   }
   assert.match(src, /onPress=\{\(\) => toggleSection\(tab\.id\)\}/);
-  assert.match(src, /const next = current === section \? null : section;/);
+  assert.match(src, /setOpenSection\(section\);/);
 });
 
 test('preview does not shrink when a tab opens', () => {
@@ -48,17 +48,10 @@ test('preview does not shrink when a tab opens', () => {
 
 const read = (f) => fs.readFileSync(f, 'utf8');
 
-test('tab-open preview fits whole above the panel (no cropped strip)', () => {
-  // Reserve formula: window minus header/transport/timeline/tab
-  // body/tab row, floored at 200, capped at the closed-tab 520.
-  assert.match(src, /tabOpenInEdit/);
-  assert.match(src, /winH -\s+insets\.top -\s+52 -\s+52 -\s+132 -\s+tabPanelHeight -\s+48 -/);
-  assert.match(src, /Math\.max\(\s+200,/);
-  // No animated shrink factor stacked on the explicit size.
+test('preview fits whole above the panel (no cropped strip)', () => {
+  assert.match(src, /editorLayout\.previewMaxHeight/);
   assert.doesNotMatch(src, /previewShrink/);
   assert.match(src, /styles\.previewArea, \{ height: previewHeight \}/);
-  // Opening a tab parks the page at the top (full frame visible).
-  assert.match(src, /pageScrollRef\.current\?\.scrollTo\(\{ y: 0, animated: false \}\)/);
 });
 
 test('all six tabs are flex segments, never half off-screen', () => {
@@ -82,8 +75,9 @@ test('modes tab surfaces its own failure/clipped notice', () => {
   assert.match(dd, /option\.disabled && option\.disabledReason/);
 });
 
-test('selected-cut panel scrolls into view and offers per-take entries', () => {
-  assert.match(src, /pageScrollRef\.current\?\.scrollToEnd/);
+test('selected-cut inspector replaces panel content on cut tap', () => {
+  assert.match(src, /setOpenSection\('cut'\)/);
+  assert.match(src, /openSection === 'cut'/);
   assert.match(src, /Look for this take/);
   assert.match(src, /Mask for this take/);
   assert.match(src, /toggleSection\('mask'\)/);

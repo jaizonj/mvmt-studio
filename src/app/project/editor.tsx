@@ -37,6 +37,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AspectPanel, FramingGuides } from '../../components/AspectPanel';
 import { MaskPanel } from '../../components/MaskPanel';
+import { computeEditorLayout } from '../../lib/editorLayout';
 import { KeyframePanel } from '../../components/KeyframePanel';
 import { DropdownPicker } from '../../components/DropdownPicker';
 import { LookPanel } from '../../components/LookPanel';
@@ -621,22 +622,16 @@ function EditorWorkspace() {
   // Edit consolidation (2026-11-13): the controls below the timeline
   // live in collapsible sections — one open at a time, all closed by
   // default, so the preview + timeline stay the hero.
-  const [openSection, setOpenSection] = useState<'modes' | 'shuffle' | 'look' | 'lyrics' | 'frame' | 'mask' | null>(
-    null,
-  );
-  const pageScrollRef = useRef<ScrollViewInstance>(null);
+  // Panel is ALWAYS visible in Edit (fixed column, 2026-12-25):
+  // a tab id, or 'cut' for the selected-cut inspector. Never null,
+  // never below the fold — selecting a tab swaps panel content.
+  const [openSection, setOpenSection] = useState<
+    'modes' | 'shuffle' | 'look' | 'lyrics' | 'frame' | 'mask' | 'cut'
+  >('shuffle');
   const toggleSection = useCallback(
     (section: 'modes' | 'shuffle' | 'look' | 'lyrics' | 'frame' | 'mask') => {
       hapticSelection();
-      setOpenSection((current) => {
-        const next = current === section ? null : section;
-        // Opening a tab shrinks the preview to fit above the panel;
-        // park the page at the top so the full frame + timeline are
-        // what the user sees, not wherever they had scrolled to
-        // (selected-cut panel) when they tapped the tab.
-        if (next !== null) pageScrollRef.current?.scrollTo({ y: 0, animated: false });
-        return next;
-      });
+      setOpenSection(section);
     },
     [],
   );
@@ -1056,11 +1051,9 @@ function EditorWorkspace() {
       // The selected-cut panel sits below the timeline in the page
       // scroll — bring it into view on an explicit tap (Edit only,
       // no tab panel open) instead of leaving it below the fold.
-      if (mode === 'edit' && openSection === null) {
-        setTimeout(() => pageScrollRef.current?.scrollToEnd({ animated: true }), 60);
-      }
+      if (mode === 'edit') setOpenSection('cut');
     },
-    [edl, setPositionSeconds, mode, openSection],
+    [edl, setPositionSeconds, mode],
   );
 
   const handleSwitchTake = (segment: EdlSegment, take: Take) => {
@@ -1258,8 +1251,16 @@ function EditorWorkspace() {
         },
         { skipReanchor: true },
       );
+      // Show it: park just before the boundary and play, so the
+      // rebuilt preview (loading state first) crosses the
+      // transition visibly instead of sitting on a stale frame.
+      const boundary = framesToSeconds(inspectorSegment.timelineStartFrame, edl.fps);
+      const park = Math.max(0, boundary - 0.6);
+      setPositionSeconds(park);
+      previewRef.current?.seek(park);
+      setPaused(false);
     },
-    [edl, inspectorSegment, commitEdl],
+    [edl, inspectorSegment, commitEdl, setPositionSeconds],
   );
 
   /** Auto Mode + Apply to all (useTransitionAuto): the toggle
@@ -1913,69 +1914,31 @@ function EditorWorkspace() {
   // Width follows the 9:16 height, capped by the screen width.
   // Tab body height, shared by the panel below and the preview
   // reserve here so the two can never disagree.
-  const tabPanelHeight = Math.round(winH * 0.34);
-  const tabOpenInEdit = mode === 'edit' && openSection !== null;
-  const previewMaxHeight = tabOpenInEdit
-    ? // A tab is open: the preview must fit WHOLE above the panel
-      // with transport + timeline still visible. Keeping the
-      // closed-tab 520pt frame here left only a cropped horizontal
-      // strip of it in the shrunken page-scroll viewport (device
-      // screenshot, 2026-12-24). Reserve header, transport,
-      // timeline, tab body and tab row; floor keeps it legible on
-      // short screens (timeline hint scrolls, frame never crops).
-      Math.round(
-        Math.min(
-          520,
-          Math.max(
-            200,
-            winH -
-              insets.top -
-              52 -
-              52 -
-              132 -
-              tabPanelHeight -
-              48 -
-              Math.max(insets.bottom, spacing.md),
-          ),
-        ),
-      )
-    : mode === 'shuffle'
-      ? // Shuffle landing (populated QA P1): Reshuffle + Edit/Export
-        // are pinned below the scroll, and the preview takes only
-        // the height left after reserving the whole populated
-        // stack — header 53, face switch 52, preview margin 4,
-        // transport 52, timeline section 12 + strip block 164
-        // (title row, ruler + 58pt strip, hint), pinned actions
-        // 124 + bottom inset (12 pad + 56 pill + 12 gap + 44 row).
-        // At 874pt that leaves a ~320pt preview (device insets)
-        // with timeline and both primary actions above the fold;
-        // the old 55%-of-window frame pushed Reshuffle to a sliver
-        // at the bottom edge. Floor 240 keeps it legible on short
-        // screens — the timeline scrolls, the actions stay pinned.
-        // A single take also reserves its caption line (34).
-        Math.round(
-          Math.min(
-            520,
-            Math.max(
-              240,
-              winH -
-                insets.top -
-                53 -
-                52 -
-                4 -
-                52 -
-                12 -
-                164 -
-                (124 + Math.max(insets.bottom, spacing.md)) -
-                (canShuffle ? 0 : 34),
+  const editorLayout = computeEditorLayout(winW, winH, insets.top, insets.bottom);
+  const tabPanelHeight = editorLayout.panelHeight;
+  const previewMaxHeight =
+    mode === 'edit'
+      ? editorLayout.previewMaxHeight
+      : mode === 'shuffle'
+        ? Math.round(
+            Math.min(
+              520,
+              Math.max(
+                240,
+                winH -
+                  insets.top -
+                  53 -
+                  52 -
+                  4 -
+                  52 -
+                  12 -
+                  164 -
+                  (124 + Math.max(insets.bottom, spacing.md)) -
+                  (canShuffle ? 0 : 34),
+              ),
             ),
-          ),
-        )
-      : Math.round(
-          mode !== 'edit'
-            ? Math.min(520, Math.max(400, winH * 0.55))
-            : Math.min(520, Math.max(400, winH * 0.54)),
-        );
+          )
+        : Math.round(Math.min(520, Math.max(400, winH * 0.55)));
   // Frame follows the project aspect (Frame tab), fit in the box.
   const { width: previewWidth, height: previewHeight } = previewSizeForAspect(
     studio.framing.aspect,
@@ -2238,7 +2201,7 @@ function EditorWorkspace() {
               <View style={styles.previewOverlay} pointerEvents="none">
                 <ActivityIndicator color={WHITE} />
                 <Text style={styles.previewOverlayText}>
-                  {mode === 'takes' ? 'Preparing preview…' : 'Preparing your cut…'}
+                  {mode === 'takes' ? 'Preparing preview…' : 'Updating preview…'}
                 </Text>
               </View>
             ) : mode === 'takes' && paused ? (
@@ -2389,7 +2352,7 @@ function EditorWorkspace() {
   if (mode === 'takes') {
     return (
       <View style={styles.root}>
-        <View style={[styles.header, { paddingTop: insets.top + spacing.sm }]}>
+        <View style={[styles.header, { paddingTop: insets.top + 4 }]}>
           <View style={styles.headerRow}>
             <Pressable
               onPress={() => router.back()}
@@ -2537,7 +2500,7 @@ function EditorWorkspace() {
   if (mode === 'shuffle') {
     return (
       <View style={styles.root}>
-        <View style={[styles.header, { paddingTop: insets.top + spacing.sm }]}>
+        <View style={[styles.header, { paddingTop: insets.top + 4 }]}>
           <View style={styles.headerRow}>
             <Pressable
               onPress={() => router.back()}
@@ -2693,7 +2656,7 @@ function EditorWorkspace() {
       {/* Edit-mode header (ref 07): back to the shuffle landing,
           centred "Edit" + cut summary, overflow (rename), undo/redo
           and the teal Export share icon. FIXED: outside the scroll. */}
-      <View style={[styles.header, { paddingTop: insets.top + spacing.sm }]}>
+      <View style={[styles.header, { paddingTop: insets.top + 4 }]}>
         <View style={styles.headerRow}>
           <Pressable
             onPress={() => goMode('shuffle')}
@@ -2766,20 +2729,16 @@ function EditorWorkspace() {
         </View>
       ) : (
         <>
-        <ScrollView
-          ref={pageScrollRef}
-          style={styles.scroll}
-          contentContainerStyle={[
-            styles.scrollContent,
-            { paddingBottom: Math.max(insets.bottom, spacing.md) + spacing.xl },
-          ]}
-          showsVerticalScrollIndicator={false}>
+        {/* Fixed column (2026-12-25): NO page scroll in Edit.
+            Preview, transport, timeline, panel, tab row each get a
+            computed band (editorLayout) inside the viewport. */}
+        <View style={styles.editColumn}>
           {previewAndTransport}
 
           {/* Timeline — the editing surface, directly interactive:
               tap a cut to select it, drag its ends to trim, drag the
               ruler to scrub the preview. */}
-          <View style={styles.section}>
+          <View style={[styles.section, styles.timelineSection]}>
             {hasCut ? (
               <TimelineStrip
                 clips={stripClips}
@@ -2794,7 +2753,8 @@ function EditorWorkspace() {
                   onTapTransition={openTransitionInspector}
                 onTransitionDrag={handleTransitionDrag}
                 scrubbing={scrubbing}
-                settleKey={sweepKey}
+                compact
+                  settleKey={sweepKey}
               />
             ) : (
               <View style={styles.timelineEmpty}>
@@ -2807,18 +2767,32 @@ function EditorWorkspace() {
             )}
           </View>
 
-          {hasCut && !selected ? (
-            <Text style={[styles.captionCenter, styles.selectedHint]}>
-              Tap a cut for its take, speed and transition controls.
-            </Text>
-          ) : null}
-
+        </View>
+          {/* Bottom panel (dark redesign): tab row pinned to the
+              bottom edge; tapping a tab mounts its panel body at an
+              explicit fixed height ABOVE the tab row, immediately —
+              no measured-height animation (2026-12-25 device bug:
+              the accordion measured 0 and never opened). The page
+              ScrollView above is flex:1, so it shrinks to make room
+              and the panel is always fully on-screen. One tab open
+              at a time, all closed by default (openSection). */}
+          <View style={[styles.bottomPanel, { paddingBottom: Math.max(insets.bottom, spacing.md) }]}>
+            {(
+              <ScrollView
+                key={openSection}
+                style={[styles.tabPanelBody, { height: tabPanelHeight }]}
+                contentContainerStyle={styles.tabPanelContent}
+                showsVerticalScrollIndicator={false}
+                nestedScrollEnabled
+                automaticallyAdjustKeyboardInsets
+                keyboardShouldPersistTaps="handled"
+                keyboardDismissMode="interactive">
           {/* Selected-cut panel — appears when a cut is tapped: swap
               its take from the chips; trimming is drag-only, on the
               timeline itself. */}
-          {selected && edl ? (
-            <View style={styles.section}>
-              <View style={styles.panel}>
+          {openSection === 'cut' ? (
+              <View style={styles.tabContent}>
+                {selected && edl ? (<>
                 <Text style={styles.cutTitle}>
                   Cut {selectedIndex + 1} · Take {takeIndexById.get(selected.takeId) ?? ''}
                   {segmentSpeed(selected) !== 1 ? ` · ${segmentSpeed(selected)}×` : ''}
@@ -2899,30 +2873,12 @@ function EditorWorkspace() {
                   </Text>
                 ) : null}
                 <Text style={styles.caption}>Drag the ends of a cut to trim it.</Text>
+                </>) : (
+                  <Text style={styles.caption}>Tap a cut on the timeline for its take, speed and transition controls.</Text>
+                )}
               </View>
-            </View>
-          ) : null}
+            ) : null}
 
-        </ScrollView>
-          {/* Bottom panel (dark redesign): tab row pinned to the
-              bottom edge; tapping a tab mounts its panel body at an
-              explicit fixed height ABOVE the tab row, immediately —
-              no measured-height animation (2026-12-25 device bug:
-              the accordion measured 0 and never opened). The page
-              ScrollView above is flex:1, so it shrinks to make room
-              and the panel is always fully on-screen. One tab open
-              at a time, all closed by default (openSection). */}
-          <View style={[styles.bottomPanel, { paddingBottom: Math.max(insets.bottom, spacing.md) }]}>
-            {openSection !== null ? (
-              <ScrollView
-                key={openSection}
-                style={[styles.tabPanelBody, { height: tabPanelHeight }]}
-                contentContainerStyle={styles.tabPanelContent}
-                showsVerticalScrollIndicator={false}
-                nestedScrollEnabled
-                automaticallyAdjustKeyboardInsets
-                keyboardShouldPersistTaps="handled"
-                keyboardDismissMode="interactive">
             {openSection === 'shuffle' ? (
               <View style={styles.tabContent}>
               <Pressable
@@ -3139,7 +3095,7 @@ function EditorWorkspace() {
               </View>
             ) : null}
               </ScrollView>
-            ) : null}
+            )}
 
             {/* All six tabs always fully visible: flex segments, no
                 horizontal scroll (the last tab used to sit half off-screen
@@ -3204,10 +3160,12 @@ function EditorWorkspace() {
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: '#000000' },
   scroll: { flex: 1 },
+  editColumn: { flexShrink: 0 },
+  timelineSection: { marginTop: 4 },
   scrollContent: { flexGrow: 1 },
   // Compact centred header (refs 06–07): chevron, title + gray
   // summary, actions — no large title eating the media's space.
-  header: { paddingHorizontal: spacing.lg, marginBottom: spacing.sm },
+  header: { paddingHorizontal: spacing.lg, marginBottom: 2 },
   headerRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   backButton: { width: 40, alignItems: 'flex-start', marginLeft: -6 },
   headerTitleBlock: { flex: 1, alignItems: 'center', gap: 1 },
@@ -3223,7 +3181,7 @@ const styles = StyleSheet.create({
   },
   historyButtonDisabled: { opacity: 0.35 },
   section: { paddingHorizontal: spacing.lg, marginTop: spacing.md },
-  previewArea: { alignItems: 'center', marginTop: spacing.xs },
+  previewArea: { alignItems: 'center', marginTop: 0 },
   previewFrame: {
     borderRadius: 14,
     overflow: 'hidden',
@@ -3325,7 +3283,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: spacing.md,
     paddingHorizontal: spacing.xl,
-    marginTop: spacing.md,
+    marginTop: 0,
+    height: 44,
   },
   playButton: {
     width: 40,
@@ -3419,7 +3378,7 @@ const styles = StyleSheet.create({
   tabPanelContent: { paddingBottom: spacing.lg },
   tabRow: { flexDirection: 'row', paddingHorizontal: spacing.xs },
   tab: { flex: 1, alignItems: 'center', paddingHorizontal: 2, paddingTop: spacing.md, paddingBottom: 12 },
-  tabText: { fontSize: 17, fontWeight: '400', color: GRAY },
+  tabText: { fontSize: 15, fontWeight: '400', color: GRAY },
   tabTextActive: { color: WHITE, fontWeight: '600' },
   // Single sliding underline (Motion-2): absolute in the tab row,
   // width/translateX driven by the row's measured tab width.

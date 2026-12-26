@@ -83,7 +83,8 @@
     "test:export-shell": "node --test tests/export-shell.test.cjs",
     "test:take-effects": "tsc --ignoreConfig src/lib/backgrounds.ts src/lib/persistence.ts src/lib/edl.ts --outDir tests/.build-take-effects --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/take-effects.test.cjs",
     "test:pass2-populated": "node --test tests/pass2-populated.test.cjs",
-    "test:pass3-critic": "node --test tests/pass3-critic.test.cjs"
+    "test:pass3-critic": "node --test tests/pass3-critic.test.cjs",
+    "test:editor-layout": "tsc --ignoreConfig src/lib/editorLayout.ts --outDir tests/.build-editor-layout --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/editor-layout.test.cjs"
   },
   "private": true
 }

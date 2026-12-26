@@ -202,6 +202,7 @@ export const NativePreview = memo(
   );
   const lastPositionRef = useRef(0);
   const builtOnceRef = useRef(false);
+  const buildingRef = useRef(false);
   useEffect(() => {
     onProgressRef.current = onProgress;
     onStatusRef.current = onStatus;
@@ -210,23 +211,24 @@ export const NativePreview = memo(
   }, [onProgress, onStatus, compare, posterMorph]);
 
   // Build (or rebuild, when the edit changed) the native composition.
+  // 2026-12-25: any edit (transition/mask/effect/look) changes
+  // requestKey -> emit 'loading' immediately, keep the previous
+  // frame visible while the new composition builds async, then
+  // swap in and emit 'ready'. Stale preview is never presented as
+  // current: the editor shows an Updating indicator until ready.
   useEffect(() => {
     if (!isCompositorAvailable()) return;
     let alive = true;
     setFailed(false);
+    buildingRef.current = true;
+    onStatusRef.current?.('loading');
     void (async () => {
       try {
         const canvasScale = await previewCanvasScale();
         if (!alive) return;
         const id = await createPreview({
           ...previewRenderRequest(request, canvasScale),
-          // Seed compare state natively at build time (preview-only
-          // field; renderVideo strips it). Absent = off, unchanged.
           ...(compareRef.current ? { previewCompare: compareRef.current } : {}),
-          // Seed morph state natively at build time (preview-only
-          // field; renderVideo strips it) so a rebuild mid-morph
-          // — the animate bool patch itself rebuilds once — never
-          // flashes the un-morphed poster.
           ...(posterMorphRef.current
             ? { previewPosterMorph: posterMorphRef.current }
             : {}),
@@ -235,25 +237,43 @@ export const NativePreview = memo(
           void releasePreview(id).catch(() => undefined);
           return;
         }
+        const previousId = previewIdRef.current;
         previewIdRef.current = id;
         setPreviewId(id);
+        if (previousId && previousId !== id) {
+          void releasePreview(previousId).catch(() => undefined);
+        }
         if (builtOnceRef.current && lastPositionRef.current > 0) {
           void seekPreview(id, lastPositionRef.current).catch(() => undefined);
         }
         builtOnceRef.current = true;
+        buildingRef.current = false;
+        onStatusRef.current?.('ready');
       } catch {
-        if (alive) setFailed(true);
+        if (alive) {
+          buildingRef.current = false;
+          // Keep the working frame if we have one; only a first
+          // build failure replaces preview with the fallback.
+          if (!previewIdRef.current) setFailed(true);
+          onStatusRef.current?.('error');
+        }
       }
     })();
     return () => {
       alive = false;
-      const id = previewIdRef.current;
-      previewIdRef.current = null;
-      setPreviewId(null);
-      if (id) void releasePreview(id).catch(() => undefined);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requestKey, qualityMode]);
+
+  // Release on unmount only (rebuilds swap, above).
+  useEffect(
+    () => () => {
+      const id = previewIdRef.current;
+      previewIdRef.current = null;
+      if (id) void releasePreview(id).catch(() => undefined);
+    },
+    [],
+  );
 
   // Play/pause follows the prop — a control, not a rebuild.
   useEffect(() => {
@@ -295,7 +315,10 @@ export const NativePreview = memo(
       }
     });
     const statusSub = addPreviewStatusListener((event) => {
-      if (event.previewId === previewId) onStatusRef.current?.(event.status);
+      // While rebuilding, the outgoing preview's status events
+      // must not clear the Updating overlay (stale as current).
+      if (event.previewId === previewId && !buildingRef.current)
+        onStatusRef.current?.(event.status);
     });
     return () => {
       progressSub.remove();
@@ -305,6 +328,7 @@ export const NativePreview = memo(
 
   useImperativeHandle(ref, () => ({
     seek: (seconds: number) => {
+      lastPositionRef.current = seconds;
       const id = previewIdRef.current;
       if (id) void seekPreview(id, seconds).catch(() => undefined);
     },

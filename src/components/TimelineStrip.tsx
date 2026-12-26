@@ -760,6 +760,7 @@ export const TimelineStrip = memo(function TimelineStrip({
   onTransitionDrag,
   scrubbing = false,
   settleKey = 0,
+  compact = false,
 }: {
   clips: TimelineStripClip[];
   selectedClipId?: string | null;
@@ -788,6 +789,8 @@ export const TimelineStrip = memo(function TimelineStrip({
    *  loop) — segments settle into place (Motion-brainstorm).
    *  Trim/scrub/selection never change it. */
   settleKey?: number;
+  /** Fixed-column Edit: hide hint line so band height is exact. */
+  compact?: boolean;
 }) {
   const pxPerSecond = DEFAULT_PX_PER_SECOND;
   const scrollRef = useRef<ScrollViewInstance>(null);
@@ -1142,7 +1145,7 @@ export const TimelineStrip = memo(function TimelineStrip({
           </View>
         </ScrollView>
       </View>
-      {onSelectClip ? (
+      {onSelectClip && !compact ? (
         <Text style={styles.hint}>
           {onTrimDrag
             ? clips.some((c, i) => i > 0 && c.transitionIn)
@@ -1160,7 +1163,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: spacing.sm,
+    marginBottom: 4,
   },
   title: { ...typeScale.headline, color: colors.label },
   total: { ...typeScale.footnote, color: colors.labelSecondary, fontVariant: ['tabular-nums'] },
