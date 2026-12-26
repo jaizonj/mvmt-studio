@@ -2071,7 +2071,7 @@ final class CreativeTransitionEngine {
     if b <= 0.002 { return base }
     let flicker = 0.88 + 0.12 * hash01(frameIndex, 901)
     var result = fadedS(
-      controlsS(base, brightness: -0.16, saturation: 0.7, "nt|dim"),
+      controlsS(base, saturation: 0.7, brightness: -0.16, "nt|dim"),
       b, "nt|dimA").composited(over: base)
     let unit = Double(min(e.width, e.height))
     let tube: CIImage
