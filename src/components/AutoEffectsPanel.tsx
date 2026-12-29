@@ -1,4 +1,5 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
+import { memo, useCallback, useEffect, useRef } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { AUTO_EFFECT_PRESETS } from '../lib/autoEffects';
@@ -76,7 +77,83 @@ function presetChips(preset: AutoPresetView): string[] {
   return chips;
 }
 
-export function AutoEffectsPanel({
+/** Catalog view models resolved once at module load: name/blurb/
+ *  chips/icon never change, so a panel re-render (applied preset,
+ *  undo availability) does not recompute them per card. */
+interface AutoPresetCardView {
+  id: string;
+  name: string;
+  blurb?: string;
+  icon: keyof typeof Ionicons.glyphMap;
+  chips: string[];
+}
+
+const PRESET_CARDS: readonly AutoPresetCardView[] = PRESETS.map((preset) => ({
+  id: preset.id,
+  name: preset.name ?? preset.label ?? preset.title ?? humanize(preset.id),
+  blurb: preset.description ?? preset.blurb,
+  icon: PRESET_ICONS[preset.id] ?? 'sparkles-outline',
+  chips: presetChips(preset),
+}));
+
+/** One preset card, memoised: only the previously/newly applied
+ *  cards change on a pick. `onApply` is the panel's stable handler
+ *  (latest-callback ref), so an inline parent callback cannot
+ *  invalidate every card. */
+const AutoPresetCard = memo(function AutoPresetCard({
+  card,
+  applied,
+  disabled,
+  onApply,
+}: {
+  card: AutoPresetCardView;
+  applied: boolean;
+  disabled: boolean;
+  onApply: (presetId: string) => void;
+}) {
+  return (
+    <Pressable
+      disabled={disabled}
+      onPress={() => onApply(card.id)}
+      accessibilityRole="button"
+      accessibilityLabel={`Apply ${card.name} preset${card.blurb ? `. ${card.blurb}` : ''}`}
+      accessibilityState={{ disabled, selected: applied }}
+      style={({ pressed }) => [
+        styles.card,
+        applied && styles.cardApplied,
+        disabled && styles.cardDisabled,
+        pressed && styles.cardPressed,
+      ]}>
+      <View style={styles.cardHead}>
+        <Ionicons
+          name={card.icon}
+          size={20}
+          color={applied ? colors.accent : colors.label}
+        />
+        <Text style={styles.cardName} numberOfLines={1}>
+          {card.name}
+        </Text>
+        {applied ? (
+          <Ionicons name="checkmark-circle" size={18} color={colors.accent} />
+        ) : null}
+      </View>
+      {card.blurb ? (
+        <Text style={styles.cardBlurb} numberOfLines={2}>
+          {card.blurb}
+        </Text>
+      ) : null}
+      <View style={styles.chipRow}>
+        {card.chips.map((chip) => (
+          <View key={chip} style={styles.chip}>
+            <Text style={styles.chipText}>{chip}</Text>
+          </View>
+        ))}
+      </View>
+    </Pressable>
+  );
+});
+
+export const AutoEffectsPanel = memo(function AutoEffectsPanel({
   hasCut,
   appliedPresetId,
   canUndo,
@@ -92,6 +169,17 @@ export function AutoEffectsPanel({
   onApplyPreset: (presetId: string) => void;
   onUndo?: () => void;
 }) {
+  // Stable card handler: the editor may pass an inline callback;
+  // routing through a latest-ref keeps every memoised card's
+  // onApply identical across panel re-renders.
+  const onApplyPresetRef = useRef(onApplyPreset);
+  useEffect(() => {
+    onApplyPresetRef.current = onApplyPreset;
+  }, [onApplyPreset]);
+  const handleApply = useCallback((presetId: string) => {
+    hapticSelection();
+    onApplyPresetRef.current(presetId);
+  }, []);
   return (
     <View style={styles.wrap}>
       <Text style={styles.caption}>
@@ -100,55 +188,15 @@ export function AutoEffectsPanel({
           : 'Shuffle a cut first — then one tap here restyles the whole thing.'}
       </Text>
       <View style={styles.grid}>
-        {PRESETS.map((preset) => {
-          const name = preset.name ?? preset.label ?? preset.title ?? humanize(preset.id);
-          const blurb = preset.description ?? preset.blurb;
-          const applied = appliedPresetId === preset.id;
-          return (
-            <Pressable
-              key={preset.id}
-              disabled={!hasCut}
-              onPress={() => {
-                hapticSelection();
-                onApplyPreset(preset.id);
-              }}
-              accessibilityRole="button"
-              accessibilityLabel={`Apply ${name} preset${blurb ? `. ${blurb}` : ''}`}
-              accessibilityState={{ disabled: !hasCut, selected: applied }}
-              style={({ pressed }) => [
-                styles.card,
-                applied && styles.cardApplied,
-                !hasCut && styles.cardDisabled,
-                pressed && styles.cardPressed,
-              ]}>
-              <View style={styles.cardHead}>
-                <Ionicons
-                  name={PRESET_ICONS[preset.id] ?? 'sparkles-outline'}
-                  size={20}
-                  color={applied ? colors.accent : colors.label}
-                />
-                <Text style={styles.cardName} numberOfLines={1}>
-                  {name}
-                </Text>
-                {applied ? (
-                  <Ionicons name="checkmark-circle" size={18} color={colors.accent} />
-                ) : null}
-              </View>
-              {blurb ? (
-                <Text style={styles.cardBlurb} numberOfLines={2}>
-                  {blurb}
-                </Text>
-              ) : null}
-              <View style={styles.chipRow}>
-                {presetChips(preset).map((chip) => (
-                  <View key={chip} style={styles.chip}>
-                    <Text style={styles.chipText}>{chip}</Text>
-                  </View>
-                ))}
-              </View>
-            </Pressable>
-          );
-        })}
+        {PRESET_CARDS.map((card) => (
+          <AutoPresetCard
+            key={card.id}
+            card={card}
+            applied={appliedPresetId === card.id}
+            disabled={!hasCut}
+            onApply={handleApply}
+          />
+        ))}
       </View>
       <View style={styles.undoRow}>
         <Text style={styles.caption}>Changed your mind? Undo takes the whole preset back.</Text>
@@ -165,7 +213,7 @@ export function AutoEffectsPanel({
       </View>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   wrap: { gap: spacing.md },

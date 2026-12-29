@@ -18,9 +18,13 @@ import type { CompositeRequest, PersonMaskPrepareOptions } from './compositor';
  *  - max: hq's multi-pass plus a 1.25x supersampled stage
  *    (delivery canvas x1.25 per axis, even-rounded) Lanczos-
  *    downscaled to the delivery canvas inside pass 2, and a hi-res
- *    offline person mask (30 fps segmentation sample, Vision
- *    .accurate, stored 1080-wide short edge) prepared before the
- *    render and read by the stage instead of the standard matte.
+ *    offline person mask (30 fps segmentation sample request,
+ *    quality 'auto' — the person-instance ladder, NOT pinned
+ *    semantic .accurate: instance union is both the better matte
+ *    and the cheaper rung, semantic .accurate only verifies
+ *    empty/crowded frames — stored 1080-wide short edge) prepared
+ *    before the render and read by the stage instead of the
+ *    standard matte.
  *
  * Everything numeric the UI promises comes from here: bitrate,
  * stage canvas, mask recipe, progress weights and the render-work
@@ -99,9 +103,11 @@ export const EXPORT_TIERS: Record<ExportTierId, ExportTierConfig> = {
     bitsPerPixelFrame: 0.35,
     bitrateFloorBps: 24_000_000,
     bitrateCapBps: 80_000_000,
-    // 30 fps segmentation sample (baked 60), Vision .accurate,
-    // stored mask 1080-wide short edge (1080x1920 for a 9:16 take).
-    mask: { fps: 30, quality: 'accurate', maskShortEdge: 1080 },
+    // 30 fps segmentation sample request (native recipe caps the
+    // sample rate at this stored size; baked 2x), quality 'auto'
+    // = instance ladder (see header), stored mask 1080-wide
+    // short edge (1080x1920 for a 9:16 take).
+    mask: { fps: 30, quality: 'auto', maskShortEdge: 1080 },
     stageProgressWeight: 0.45,
   },
 };
@@ -201,11 +207,18 @@ export function estimateExportTier(args: {
  * the native stage reads the matte this tier prepared. Only clips
  * that already carry a background are stamped: creating a
  * background payload on a background-less clip would change what
- * the stage renders. Masked-transition-only clips therefore keep
- * the standard recipe natively (documented ceiling in
- * docs/HQ-EXPORT.md) — the export gate still prepares the tier
- * recipe for every mask-required take, so background clips (the
- * hi-res mask's purpose) always read it.
+ * the stage renders, and the native clip descriptor carries the
+ * mask recipe only on the background record — there is no
+ * clip-level recipe field to stamp. Outline-only cuts DO carry
+ * a background payload (the exact-original plate: kind 'blurred',
+ * blur/dim 0, render = the outline effect — edl.ts
+ * outlinePlateBackground), so they are stamped here like any
+ * plate clip and read the tier matte. Masked-transition-only
+ * clips with no background therefore keep the standard recipe
+ * natively (documented ceiling in docs/HQ-EXPORT.md) — the
+ * export gate still prepares the tier recipe for every
+ * mask-required take, so background/outline clips (the hi-res
+ * mask's purpose) always read it.
  */
 export function withTierMaskRecipe(
   request: CompositeRequest,

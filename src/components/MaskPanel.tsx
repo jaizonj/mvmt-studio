@@ -3,7 +3,7 @@ import Slider from '@react-native-community/slider';
 import { Image } from 'expo-image';
 import { File } from 'expo-file-system';
 import { LinearGradient } from 'expo-linear-gradient';
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 import Animated, {
   interpolate,
@@ -109,7 +109,7 @@ import { SegmentedControl } from './SegmentedControl';
  *  via posterForPlate) at tap time, which react-hooks/refs
  *  cannot prove for callbacks passed to a plain function call
  *  during render. */
-function BackgroundTile({
+const BackgroundTile = memo(function BackgroundTile({
   label,
   selected,
   onPress,
@@ -138,7 +138,222 @@ function BackgroundTile({
       </Text>
     </Pressable>
   );
+});
+
+/** Gradient direction points for a plate/preset tile. */
+function gradientPoints(direction: GradientDirection) {
+  return direction === 'horizontal'
+    ? { start: { x: 0, y: 0.5 }, end: { x: 1, y: 0.5 } }
+    : direction === 'diagonal'
+      ? { start: { x: 0, y: 0 }, end: { x: 1, y: 1 } }
+      : direction === 'diagonal-up'
+        ? { start: { x: 0, y: 1 }, end: { x: 1, y: 0 } }
+        : { start: { x: 0.5, y: 0 }, end: { x: 0.5, y: 1 } };
 }
+
+/**
+ * One catalog plate tile (ambient location / poster / moving
+ * poster), memoised with a stable onPick: the grids are dozens of
+ * tiles and only the selected pair changes on a pick, so a panel
+ * re-render (slider, scope, progress elsewhere) must not rebuild
+ * every tile + thumbnail. The entry object is a stable catalog
+ * constant; `onPick` is the panel's stable dispatcher, which reads
+ * the latest plate state at tap time. Thumbnails are bundled
+ * stills: memory cache + recyclingKey so a recycled tile never
+ * flashes the previous plate and disk cache is not churned.
+ */
+const CatalogBackgroundTile = memo(function CatalogBackgroundTile({
+  entry,
+  selected,
+  loop = false,
+  moving = false,
+  onPick,
+}: {
+  entry: BackgroundCatalogEntry;
+  selected: boolean;
+  loop?: boolean;
+  moving?: boolean;
+  onPick: (entry: BackgroundCatalogEntry) => void;
+}) {
+  return (
+    <BackgroundTile label={entry.label} selected={selected} onPress={() => onPick(entry)}>
+      {moving ? (
+        <>
+          <LinearGradient
+            colors={[entry.gradientTop, entry.gradientBottom]}
+            style={styles.tileFill}
+          />
+          <Text style={styles.posterTitle}>{entry.label.toUpperCase()}</Text>
+        </>
+      ) : (
+        <>
+          {entry.image ? (
+            <Image
+              source={entry.image}
+              style={styles.tileFill}
+              contentFit="cover"
+              cachePolicy="memory"
+              recyclingKey={entry.id}
+            />
+          ) : (
+            <LinearGradient
+              colors={[entry.gradientTop, entry.gradientBottom]}
+              style={styles.tileFill}
+            />
+          )}
+          {loop ? (
+            <View style={styles.loopBadge}>
+              <Ionicons name="play" size={11} color={colors.onAccent} />
+            </View>
+          ) : null}
+        </>
+      )}
+    </BackgroundTile>
+  );
+});
+
+/** One "another take as the plate" tile, memoised like the catalog. */
+const ClipBackgroundTile = memo(function ClipBackgroundTile({
+  takeId,
+  label,
+  selected,
+  onPick,
+}: {
+  takeId: string;
+  label: string;
+  selected: boolean;
+  onPick: (takeId: string) => void;
+}) {
+  return (
+    <BackgroundTile label={label} selected={selected} onPress={() => onPick(takeId)}>
+      <View style={[styles.tileFill, styles.noneTile]}>
+        <Ionicons name="film-outline" size={22} color={colors.labelSecondary} />
+      </View>
+    </BackgroundTile>
+  );
+});
+
+/** One gradient-preset tile, memoised like the catalog. */
+const GradientPresetTile = memo(function GradientPresetTile({
+  preset,
+  selected,
+  onPick,
+}: {
+  preset: (typeof GRADIENT_PRESETS)[number];
+  selected: boolean;
+  onPick: (preset: (typeof GRADIENT_PRESETS)[number]) => void;
+}) {
+  return (
+    <BackgroundTile label={preset.label} selected={selected} onPress={() => onPick(preset)}>
+      <LinearGradient
+        colors={[preset.start, preset.end]}
+        {...gradientPoints(preset.direction)}
+        style={styles.tileFill}
+      />
+    </BackgroundTile>
+  );
+});
+
+/**
+ * Mask-prep progress leaves (perf): progress ticks (~4/sec while
+ * preparing) used to re-render the WHOLE panel — every tile grid,
+ * slider and section — because the panel root subscribed via
+ * usePersonMaskProgress. The subscription now lives in these two
+ * leaves only: the watcher (always mounted while the panel is,
+ * owns autoStart + the completion haptics, renders nothing) and
+ * the status block (mounted where it always rendered, inside the
+ * background section). Panel root no longer subscribes.
+ */
+const MaskProgressWatcher = memo(function MaskProgressWatcher({
+  takeId,
+  takeUri,
+  autoStart,
+}: {
+  takeId: string | null;
+  takeUri: string | null;
+  autoStart: boolean;
+}) {
+  const take = useMemo(
+    () => (takeId && takeUri ? { id: takeId, uri: takeUri } : null),
+    [takeId, takeUri],
+  );
+  const maskState = usePersonMaskProgress(take, { autoStart });
+  // Mask-prepare completion haptics (map §3.6): success/error only
+  // on the preparing -> ready/failed transition — never on
+  // mount/render (prev starts null, so an already-ready mask stays
+  // silent) and never for cancelled/deferred (user/Low-Power
+  // choice, not a result).
+  const prevMaskStatusRef = useRef<string | null>(null);
+  useEffect(() => {
+    const prev = prevMaskStatusRef.current;
+    prevMaskStatusRef.current = maskState.status;
+    if (prev !== 'preparing') return;
+    if (maskState.status === 'ready') hapticSuccess();
+    else if (maskState.status === 'failed') hapticError();
+  }, [maskState.status]);
+  return null;
+});
+
+const MaskProgressStatus = memo(function MaskProgressStatus({
+  takeId,
+  takeUri,
+}: {
+  takeId: string | null;
+  takeUri: string | null;
+}) {
+  const take = useMemo(
+    () => (takeId && takeUri ? { id: takeId, uri: takeUri } : null),
+    [takeId, takeUri],
+  );
+  const maskState = usePersonMaskProgress(take);
+  if (maskState.status === 'preparing') {
+    return (
+      <View>
+        <Text style={styles.caption}>
+          {maskState.stage === 'paused-thermal'
+            ? 'Preparing mask — paused to let the phone cool. Preview is interim until it finishes.'
+            : `Preparing mask — ${Math.round(maskState.progress * 100)}%. Preview is interim until it finishes.`}
+        </Text>
+        <View style={styles.maskProgressTrack}>
+          <View
+            style={[styles.maskProgressFill, { width: `${Math.round(maskState.progress * 100)}%` }]}
+          />
+        </View>
+        <Pressable
+          onPress={() => {
+            hapticSelection();
+            if (takeId) cancelPersonMasks(takeId);
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Cancel mask preparation">
+          <Text style={styles.caption}>Cancel</Text>
+        </Pressable>
+      </View>
+    );
+  }
+  if (
+    maskState.status === 'failed' ||
+    maskState.status === 'cancelled' ||
+    maskState.status === 'deferred'
+  ) {
+    return (
+      <Pressable
+        onPress={() => {
+          hapticSelection();
+          if (take) void ensurePersonMasks(take);
+        }}
+        accessibilityRole="button"
+        accessibilityLabel="Retry mask preparation">
+        <Text style={styles.caption}>
+          {maskState.status === 'deferred'
+            ? 'Mask preparation deferred (Low Power Mode) — tap to prepare now.'
+            : 'Mask preparation did not finish — tap to retry.'}
+        </Text>
+      </Pressable>
+    );
+  }
+  return null;
+});
 
 /**
  * Outline effects (2026-12-26): the Mask tab's main value — an
@@ -381,33 +596,13 @@ export const MaskPanel = memo(function MaskPanel({
 
   const selectedTake = studio.takes.find((t) => t.id === selectedTakeId);
   const current = sanitizeTakeBackground((selectedTake ?? studio.takes[0])?.background);
-  // Mask precompute progress for the targeted take. autoStart
-  // covers reopening a project whose background is on but whose
-  // mask cache is missing (evicted / new device).
+  // Mask precompute for the targeted take lives in the
+  // MaskProgressWatcher/Status leaves (top of file): autoStart
+  // there covers reopening a project whose background is on but
+  // whose mask cache is missing (evicted / new device), and
+  // progress ticks re-render only those leaves, not this panel.
   const maskTake = selectedTake ?? studio.takes[0];
-  const maskState = usePersonMaskProgress(maskTake, {
-    autoStart: !!current,
-  });
   const applyToAll = scope === 'all' || !selectedTake;
-  // Mask-prepare completion haptics (map §3.6): success/error only on
-  // the preparing -> ready/failed transition — never on mount/render
-  // (prev starts null, so an already-ready mask stays silent) and
-  // never for cancelled/deferred (user/Low-Power choice, not a result).
-  const prevMaskStatusRef = useRef<string | null>(null);
-  useEffect(() => {
-    const prev = prevMaskStatusRef.current;
-    prevMaskStatusRef.current = maskState.status;
-    if (prev !== 'preparing') return;
-    if (maskState.status === 'ready') hapticSuccess();
-    else if (maskState.status === 'failed') hapticError();
-  }, [maskState.status]);
-  // Pre-resolve bundled catalog artwork while the panel is open
-  // so tapping a poster tile previews the artwork immediately,
-  // not a gradient flash (cached/deduped; editor/export mount
-  // prepare too, and export gates on it resolving).
-  useEffect(() => {
-    void prepareBundledBackgroundAssets();
-  }, []);
 
   // Last poster config seen in this panel session: switching to
   // a location / video / photo / None and back to a poster keeps
@@ -593,6 +788,112 @@ export const MaskPanel = memo(function MaskPanel({
     ...(current?.render ? { render: current.render } : {}),
     ...(current?.renderLayers ? { renderLayers: current.renderLayers } : {}),
   };
+  // Stable tile picks (perf): memoised tiles need an onPick that
+  // does not change identity every panel render, but a pick must
+  // apply with the LATEST plate state (base/current/poster config
+  // above). One latest-ref dispatcher, refreshed after every
+  // commit, behind stable useCallback wrappers per tile kind.
+  type TilePickAction =
+    | { type: 'location'; entry: BackgroundCatalogEntry }
+    | { type: 'poster'; entry: BackgroundCatalogEntry }
+    | { type: 'clip'; takeId: string }
+    | { type: 'gradient-preset'; preset: (typeof GRADIENT_PRESETS)[number] }
+    | { type: 'solid' }
+    | { type: 'gradient' }
+    | { type: 'blurred' }
+    | { type: 'transparent' };
+  const tilePickRef = useRef<(action: TilePickAction) => void>(() => {});
+  useEffect(() => {
+    tilePickRef.current = (action) => {
+      switch (action.type) {
+        case 'location':
+          apply({ kind: 'location', locationId: action.entry.id, ...base });
+          break;
+        case 'poster':
+          apply({
+            kind: 'poster',
+            posterId: action.entry.id,
+            ...base,
+            poster: posterForPlate(),
+          });
+          break;
+        case 'clip':
+          apply({ kind: 'clip', sourceTakeId: action.takeId, ...base });
+          break;
+        case 'gradient-preset':
+          patchKind('gradient', {
+            gradientStart: action.preset.start,
+            gradientEnd: action.preset.end,
+            gradientDirection: action.preset.direction,
+          });
+          break;
+        case 'solid':
+          apply({
+            kind: 'solid',
+            color: current?.kind === 'solid' ? current.color : DEFAULT_SOLID_COLOR,
+            ...base,
+          });
+          break;
+        case 'gradient':
+          apply({
+            kind: 'gradient',
+            gradientStart:
+              current?.kind === 'gradient' ? current.gradientStart : DEFAULT_GRADIENT_START,
+            gradientEnd:
+              current?.kind === 'gradient' ? current.gradientEnd : DEFAULT_GRADIENT_END,
+            gradientDirection:
+              current?.kind === 'gradient'
+                ? current.gradientDirection
+                : DEFAULT_GRADIENT_DIRECTION,
+            ...base,
+          });
+          break;
+        case 'blurred':
+          apply({
+            kind: 'blurred',
+            blurAmount: current?.kind === 'blurred' ? current.blurAmount : DEFAULT_BLUR_AMOUNT,
+            dimAmount: current?.kind === 'blurred' ? current.dimAmount : DEFAULT_DIM_AMOUNT,
+            ...base,
+            // Person stays as filmed against their own room.
+            lightMatch: current?.kind === 'blurred' ? base.lightMatch : 0,
+          });
+          break;
+        case 'transparent':
+          apply({
+            kind: 'transparent',
+            color:
+              current?.kind === 'transparent' ? current.color : DEFAULT_TRANSPARENT_FALLBACK,
+            ...base,
+          });
+          break;
+      }
+    };
+  });
+  const pickLocationTile = useCallback(
+    (entry: BackgroundCatalogEntry) => tilePickRef.current({ type: 'location', entry }),
+    [],
+  );
+  const pickPosterTile = useCallback(
+    (entry: BackgroundCatalogEntry) => tilePickRef.current({ type: 'poster', entry }),
+    [],
+  );
+  const pickClipTile = useCallback(
+    (takeId: string) => tilePickRef.current({ type: 'clip', takeId }),
+    [],
+  );
+  const pickGradientPresetTile = useCallback(
+    (preset: (typeof GRADIENT_PRESETS)[number]) =>
+      tilePickRef.current({ type: 'gradient-preset', preset }),
+    [],
+  );
+  const pickSolidTile = useCallback(() => tilePickRef.current({ type: 'solid' }), []);
+  const pickGradientTile = useCallback(() => tilePickRef.current({ type: 'gradient' }), []);
+  const pickBlurredTile = useCallback(() => tilePickRef.current({ type: 'blurred' }), []);
+  const pickTransparentTile = useCallback(
+    () => tilePickRef.current({ type: 'transparent' }),
+    [],
+  );
+
   // Layered person effects (<= 3): the picker edits the SELECTED
   // layer; a stack equivalent to one legacy effect collapses back
   // to render-only storage (byte-identical legacy payload).
@@ -693,6 +994,19 @@ export const MaskPanel = memo(function MaskPanel({
             current.kind === 'clip')
         ? 'yours'
         : 'poster');
+  // Ambient warm-up, gated (perf): prepareBundledBackgroundAssets
+  // materialises every ambient location video (both orientations).
+  // It used to run on panel mount — opening the Mask tab for an
+  // outline effect paid for the whole ambient catalog. Now it runs
+  // only once the user actually opens Background replacement on
+  // the Ambient shelf (cached/deduped, so re-opens are free);
+  // picking a plate before it lands still resolves on demand via
+  // bundledAssetUriSync + the version-bump rebuild.
+  useEffect(() => {
+    if (backgroundOpen && category === 'ambient') {
+      void prepareBundledBackgroundAssets();
+    }
+  }, [backgroundOpen, category]);
   const setMaskEnabled = (next: boolean) => {
     hapticSelection();
     const targets = applyToAll
@@ -790,17 +1104,6 @@ export const MaskPanel = memo(function MaskPanel({
     return <Text style={styles.caption}>Record a take first — Mask cuts you out of it.</Text>;
   }
 
-  const gradientTile = (entry: BackgroundCatalogEntry) => (
-    <LinearGradient colors={[entry.gradientTop, entry.gradientBottom]} style={styles.tileFill} />
-  );
-  const gradientPoints = (direction: GradientDirection) =>
-    direction === 'horizontal'
-      ? { start: { x: 0, y: 0.5 }, end: { x: 1, y: 0.5 } }
-      : direction === 'diagonal'
-        ? { start: { x: 0, y: 0 }, end: { x: 1, y: 1 } }
-        : direction === 'diagonal-up'
-          ? { start: { x: 0, y: 1 }, end: { x: 1, y: 0 } }
-          : { start: { x: 0.5, y: 0 }, end: { x: 0.5, y: 1 } };
   const checkerTile = (
     <View style={[styles.tileFill, styles.checkerWrap]}>
       {Array.from({ length: 24 }, (_, i) => (
@@ -884,6 +1187,11 @@ export const MaskPanel = memo(function MaskPanel({
 
   return (
     <View>
+      <MaskProgressWatcher
+        takeId={maskTake?.id ?? null}
+        takeUri={maskTake?.uri ?? null}
+        autoStart={!!current}
+      />
       {/* Primary: outline effects over the original room. */}
       <Text style={styles.outlineTitle}>Mask effects</Text>
       <Text style={styles.caption}>
@@ -1043,21 +1351,14 @@ export const MaskPanel = memo(function MaskPanel({
           {category === 'ambient' ? (
             <>
       <View style={styles.grid}>
-        {LOCATION_BACKGROUNDS.map((entry) =>
-          <BackgroundTile
+        {LOCATION_BACKGROUNDS.map((entry) => (
+          <CatalogBackgroundTile
             key={entry.id}
-            label={entry.label}
+            entry={entry}
             selected={current?.kind === 'location' && current.locationId === entry.id}
-            onPress={() => apply({ kind: 'location', locationId: entry.id, ...base })}>
-{// Ambient locations carry a poster still as thumbnail;
-            // gradient-only locations keep the gradient tile.
-            entry.image ? (
-              <Image source={entry.image} style={styles.tileFill} contentFit="cover" />
-            ) : (
-              gradientTile(entry)
-            )}
-          </BackgroundTile>,
-        )}
+            onPick={pickLocationTile}
+          />
+        ))}
       </View>
             </>
           ) : category === 'poster' ? (
@@ -1079,56 +1380,30 @@ export const MaskPanel = memo(function MaskPanel({
         <View key={section.title}>
           <Text style={styles.label}>{section.title}</Text>
           <View style={styles.grid}>
-            {section.entries.map((entry) =>
-              <BackgroundTile
+            {section.entries.map((entry) => (
+              <CatalogBackgroundTile
                 key={entry.id}
-                label={entry.label}
+                entry={entry}
                 selected={current?.kind === 'poster' && !current.uri && current.posterId === entry.id}
-                onPress={() =>
-                  apply({
-                    kind: 'poster',
-                    posterId: entry.id,
-                    ...base,
-                    poster: posterForPlate(),
-                  })}>
-{<>
-                  {entry.image ? (
-                    <Image source={entry.image} style={styles.tileFill} contentFit="cover" />
-                  ) : (
-                    gradientTile(entry)
-                  )}
-                  {section.loop ? (
-                    <View style={styles.loopBadge}>
-                      <Ionicons name="play" size={11} color={colors.onAccent} />
-                    </View>
-                  ) : null}
-                </>}
-              </BackgroundTile>,
-            )}
+                loop={section.loop}
+                onPick={pickPosterTile}
+              />
+            ))}
           </View>
         </View>
       ))}
 
       <Text style={styles.label}>Moving posters</Text>
       <View style={styles.grid}>
-        {POSTER_BACKGROUNDS.map((entry) =>
-          <BackgroundTile
+        {POSTER_BACKGROUNDS.map((entry) => (
+          <CatalogBackgroundTile
             key={entry.id}
-            label={entry.label}
+            entry={entry}
             selected={current?.kind === 'poster' && !current.uri && current.posterId === entry.id}
-            onPress={() =>
-              apply({
-                kind: 'poster',
-                posterId: entry.id,
-                ...base,
-                poster: posterForPlate(),
-              })}>
-{<>
-              {gradientTile(entry)}
-              <Text style={styles.posterTitle}>{entry.label.toUpperCase()}</Text>
-            </>}
-          </BackgroundTile>,
-        )}
+            moving
+            onPick={pickPosterTile}
+          />
+        ))}
       </View>
 
             </>
@@ -1168,17 +1443,15 @@ export const MaskPanel = memo(function MaskPanel({
         Or use another take as the video behind you.
       </Text>
       <View style={styles.grid}>
-        {studio.takes.map((take, index) =>
-          <BackgroundTile
+        {studio.takes.map((take, index) => (
+          <ClipBackgroundTile
             key={`clip-${take.id}`}
+            takeId={take.id}
             label={take.displayName ?? `Take ${take.seq ?? index + 1}`}
             selected={current?.kind === 'clip' && current.sourceTakeId === take.id}
-            onPress={() => apply({ kind: 'clip', sourceTakeId: take.id, ...base })}>
-{<View style={[styles.tileFill, styles.noneTile]}>
-              <Ionicons name="film-outline" size={22} color={colors.labelSecondary} />
-            </View>}
-          </BackgroundTile>,
-        )}
+            onPick={pickClipTile}
+          />
+        ))}
       </View>
       {clipSourceMissing ? (
         <Text style={styles.caption}>
@@ -1194,43 +1467,8 @@ export const MaskPanel = memo(function MaskPanel({
           Export will stop until it is replaced.
         </Text>
       ) : null}
-      {current && maskState.status === 'preparing' ? (
-        <View>
-          <Text style={styles.caption}>
-            {maskState.stage === 'paused-thermal'
-              ? 'Preparing mask — paused to let the phone cool. Preview is interim until it finishes.'
-              : `Preparing mask — ${Math.round(maskState.progress * 100)}%. Preview is interim until it finishes.`}
-          </Text>
-          <View style={styles.maskProgressTrack}>
-            <View
-              style={[styles.maskProgressFill, { width: `${Math.round(maskState.progress * 100)}%` }]}
-            />
-          </View>
-          <Pressable
-            onPress={() => {
-              hapticSelection();
-              if (maskTake) cancelPersonMasks(maskTake.id);
-            }}
-            accessibilityRole="button"
-            accessibilityLabel="Cancel mask preparation">
-            <Text style={styles.caption}>Cancel</Text>
-          </Pressable>
-        </View>
-      ) : null}
-      {current && (maskState.status === 'failed' || maskState.status === 'cancelled' || maskState.status === 'deferred') ? (
-        <Pressable
-          onPress={() => {
-            hapticSelection();
-            if (maskTake) void ensurePersonMasks(maskTake);
-          }}
-          accessibilityRole="button"
-          accessibilityLabel="Retry mask preparation">
-          <Text style={styles.caption}>
-            {maskState.status === 'deferred'
-              ? 'Mask preparation deferred (Low Power Mode) — tap to prepare now.'
-              : 'Mask preparation did not finish — tap to retry.'}
-          </Text>
-        </Pressable>
+      {current ? (
+        <MaskProgressStatus takeId={maskTake?.id ?? null} takeUri={maskTake?.uri ?? null} />
       ) : null}
 
       {compareEnabled && onCompareChange ? (
@@ -1824,17 +2062,8 @@ export const MaskPanel = memo(function MaskPanel({
       {openSections.more ? (
         <>
       <View style={styles.grid}>
-        {<BackgroundTile
-            key={'solid'}
-            label={'Solid'}
-            selected={current?.kind === 'solid'}
-            onPress={() =>
-            apply({
-              kind: 'solid',
-              color: current?.kind === 'solid' ? current.color : DEFAULT_SOLID_COLOR,
-              ...base,
-            })}>
-{<View
+        <BackgroundTile label="Solid" selected={current?.kind === 'solid'} onPress={pickSolidTile}>
+          <View
             style={[
               styles.tileFill,
               {
@@ -1842,26 +2071,13 @@ export const MaskPanel = memo(function MaskPanel({
                   current?.kind === 'solid' ? current.color : DEFAULT_SOLID_COLOR,
               },
             ]}
-          />}
-          </BackgroundTile>}
-        {<BackgroundTile
-            key={'gradient'}
-            label={'Gradient'}
-            selected={current?.kind === 'gradient'}
-            onPress={() =>
-            apply({
-              kind: 'gradient',
-              gradientStart:
-                current?.kind === 'gradient' ? current.gradientStart : DEFAULT_GRADIENT_START,
-              gradientEnd:
-                current?.kind === 'gradient' ? current.gradientEnd : DEFAULT_GRADIENT_END,
-              gradientDirection:
-                current?.kind === 'gradient'
-                  ? current.gradientDirection
-                  : DEFAULT_GRADIENT_DIRECTION,
-              ...base,
-            })}>
-{<LinearGradient
+          />
+        </BackgroundTile>
+        <BackgroundTile
+          label="Gradient"
+          selected={current?.kind === 'gradient'}
+          onPress={pickGradientTile}>
+          <LinearGradient
             colors={[
               current?.kind === 'gradient' ? current.gradientStart! : DEFAULT_GRADIENT_START,
               current?.kind === 'gradient' ? current.gradientEnd! : DEFAULT_GRADIENT_END,
@@ -1872,38 +2088,22 @@ export const MaskPanel = memo(function MaskPanel({
                 : DEFAULT_GRADIENT_DIRECTION,
             )}
             style={styles.tileFill}
-          />}
-          </BackgroundTile>}
-        {<BackgroundTile
-            key={'blurred'}
-            label={'Blurred room'}
-            selected={current?.kind === 'blurred'}
-            onPress={() =>
-            apply({
-              kind: 'blurred',
-              blurAmount: current?.kind === 'blurred' ? current.blurAmount : DEFAULT_BLUR_AMOUNT,
-              dimAmount: current?.kind === 'blurred' ? current.dimAmount : DEFAULT_DIM_AMOUNT,
-              ...base,
-              // Person stays as filmed against their own room.
-              lightMatch: current?.kind === 'blurred' ? base.lightMatch : 0,
-            })}>
-{<View style={[styles.tileFill, styles.noneTile]}>
+          />
+        </BackgroundTile>
+        <BackgroundTile
+          label="Blurred room"
+          selected={current?.kind === 'blurred'}
+          onPress={pickBlurredTile}>
+          <View style={[styles.tileFill, styles.noneTile]}>
             <Ionicons name="person-outline" size={22} color={colors.labelSecondary} />
-          </View>}
-          </BackgroundTile>}
-        {<BackgroundTile
-            key={'transparent'}
-            label={'Transparent'}
-            selected={current?.kind === 'transparent'}
-            onPress={() =>
-            apply({
-              kind: 'transparent',
-              color:
-                current?.kind === 'transparent' ? current.color : DEFAULT_TRANSPARENT_FALLBACK,
-              ...base,
-            })}>
-{checkerTile}
-          </BackgroundTile>}
+          </View>
+        </BackgroundTile>
+        <BackgroundTile
+          label="Transparent"
+          selected={current?.kind === 'transparent'}
+          onPress={pickTransparentTile}>
+          {checkerTile}
+        </BackgroundTile>
       </View>
 
       {current?.kind === 'solid' ? (
@@ -1946,24 +2146,14 @@ export const MaskPanel = memo(function MaskPanel({
       {current?.kind === 'gradient' ? (
         <>
           <View style={styles.grid}>
-            {GRADIENT_PRESETS.map((preset) =>
-              <BackgroundTile
+            {GRADIENT_PRESETS.map((preset) => (
+              <GradientPresetTile
                 key={preset.id}
-                label={preset.label}
+                preset={preset}
                 selected={current.gradientStart === preset.start && current.gradientEnd === preset.end}
-                onPress={() =>
-                  patchKind('gradient', {
-                    gradientStart: preset.start,
-                    gradientEnd: preset.end,
-                    gradientDirection: preset.direction,
-                  })}>
-{<LinearGradient
-                  colors={[preset.start, preset.end]}
-                  {...gradientPoints(preset.direction)}
-                  style={styles.tileFill}
-                />}
-              </BackgroundTile>,
-            )}
+                onPick={pickGradientPresetTile}
+              />
+            ))}
           </View>
           <SegmentedControl<GradientDirection>
             options={[

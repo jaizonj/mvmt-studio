@@ -595,6 +595,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   // Callbacks patch "the active project" without taking it as a
   // dependency; the ref is synced in an effect (never during render).
   const activeProjectRef = useRef<Project | null>(null);
+  const lastRegionWriteRef = useRef<{ id: string | null; region: AudioRegion } | null>(null);
   useEffect(() => {
     activeProjectRef.current = activeProject;
   }, [activeProject]);
@@ -856,15 +857,36 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       // how a non-tenth true track end stays exact. Loaded old
       // projects are NOT requantized (persistence keeps raw floats);
       // they snap to the grid on their next region write.
-      patchActiveProject({
-        trackRegion: {
-          startSeconds: Math.max(0, quantizeRegionSeconds(region.startSeconds)),
-          durationSeconds:
-            region.durationSeconds === null
-              ? null
-              : Math.max(MIN_REGION_SECONDS, quantizeRegionSeconds(region.durationSeconds)),
-        },
-      });
+      const next = {
+        startSeconds: Math.max(0, quantizeRegionSeconds(region.startSeconds)),
+        durationSeconds:
+          region.durationSeconds === null
+            ? null
+            : Math.max(MIN_REGION_SECONDS, quantizeRegionSeconds(region.durationSeconds)),
+      };
+      // Equality guard (perf): drag/stepper writers fire far more
+      // often than the 0.1s grid changes. Rewriting the same region
+      // minted a new project object (context value + preview rebuild
+      // downstream) and dropped the sampled section table for a
+      // region that had not moved — skip both when nothing changed.
+      // An absent stored region reads as EMPTY_TRACK_REGION, so
+      // writing the default over it is also a no-op.
+      // activeProjectRef lags one commit; a same-tick write-back to
+      // the stored value must not be dropped, so the last write we
+      // issued (per project) is the comparison base when present.
+      const lastWrite = lastRegionWriteRef.current;
+      const stored =
+        lastWrite && lastWrite.id === activeProjectRef.current?.id
+          ? lastWrite.region
+          : (activeProjectRef.current?.trackRegion ?? EMPTY_TRACK_REGION);
+      if (
+        stored.startSeconds === next.startSeconds &&
+        stored.durationSeconds === next.durationSeconds
+      ) {
+        return;
+      }
+      lastRegionWriteRef.current = { id: activeProjectRef.current?.id ?? null, region: next };
+      patchActiveProject({ trackRegion: next });
       // Region changed — any sampled section table belongs to the old region.
       setTrackSections([]);
     },
@@ -885,7 +907,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     [patchActiveProject],
   );
 
-  const framing = useMemo(() => effectiveFraming(activeProject), [activeProject]);
+  // Narrow dep (perf): effectiveFraming reads only project.framing,
+  // and that sub-object keeps identity across unrelated patches —
+  // keying on the whole activeProject minted a new framing object
+  // on EVERY patch, which rebuilt the editor/export preview
+  // requests (both memo on studio.framing) for unrelated edits.
+  const storedFraming = activeProject?.framing;
+  const framing = useMemo(() => sanitizeFraming(storedFraming), [storedFraming]);
   const setFraming = useCallback(
     (patch: Partial<ProjectFraming>) =>
       patchActiveProjectFn((current) => ({
@@ -894,9 +922,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     [patchActiveProjectFn],
   );
 
+  // Narrow dep, same discipline as framing above: sanitising is
+  // only needed when the stored tracks themselves change.
+  const storedKeyframes = activeProject?.keyframes;
   const keyframes = useMemo(
-    () => sanitizeKeyframeTracks(activeProject?.keyframes),
-    [activeProject],
+    () => sanitizeKeyframeTracks(storedKeyframes),
+    [storedKeyframes],
   );
   const setKeyframes = useCallback(
     (tracks: KeyframeTracks | undefined) =>

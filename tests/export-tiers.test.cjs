@@ -21,7 +21,7 @@ test('tier config: standard single-pass, hq multi-pass, max supersample+lanczos+
   assert.equal(EXPORT_TIERS.max.multiPass, true);
   assert.equal(EXPORT_TIERS.max.supersample, 1.25);
   assert.equal(EXPORT_TIERS.max.downscale, 'lanczos');
-  assert.deepEqual(EXPORT_TIERS.max.mask, { fps: 30, quality: 'accurate', maskShortEdge: 1080 });
+  assert.deepEqual(EXPORT_TIERS.max.mask, { fps: 30, quality: 'auto', maskShortEdge: 1080 });
   assert.deepEqual(EXPORT_TIERS.standard.mask, EXPORT_TIERS.hq.mask);
   assert.equal(sanitizeExportTier('max'), 'max');
   assert.equal(sanitizeExportTier('ultra'), 'standard');
@@ -93,7 +93,7 @@ test('mask recipe stamp: max only, background clips only, no mutation', () => {
   };
   const stamped = withTierMaskRecipe(request, 'max');
   assert.equal(stamped.clips[0].background.maskFps, 30);
-  assert.equal(stamped.clips[0].background.maskQuality, 'accurate');
+  assert.equal(stamped.clips[0].background.maskQuality, 'auto');
   assert.equal(stamped.clips[0].background.maskShortEdge, 1080);
   assert.equal(stamped.clips[1].background, undefined);
   assert.equal(request.clips[0].background.maskFps, 15);

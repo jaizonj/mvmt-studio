@@ -64,7 +64,6 @@ import {
 } from '../../lib/exportProgress';
 import {
   backgroundRequestForTake,
-  prepareBundledBackgroundAssets,
   requestNeedsBundledBackgroundArtwork,
   requestTransparentFallback,
   resolveBundledBackgroundArtworkForRequest,
@@ -285,7 +284,7 @@ let exportIdCounter = 0;
  * finished render is filed under, and the key the live request must
  * still match for Save/Share to show. It is the request JSON with
  * only the fields that resolve/patch ASYNCHRONOUSLY around a render
- * removed, because those change requestKey mid-render through no
+ * removed, because those change the preview key mid-render through no
  * user edit and used to make the completion vanish:
  *  - a catalog background's `uri`: absent (gradient fallback) when
  *    the user taps Export on a first poster export, patched in by
@@ -328,6 +327,41 @@ export function exportCompletionKey(request: CompositeRequest): string {
   });
 }
 
+
+/**
+ * Preview rebuild identity: the request JSON minus the fields the
+ * native preview composition never reads — render-only size/tier
+ * control (exportCodec/exportVideoBitrate/exportTargetSizeMB/
+ * exportTier/exportSupersample, see CompositeRequest), the
+ * export-only burned lyrics (the stage draws the same payload via
+ * the JS LyricsOverlay), and the per-render exportId. Changing
+ * file size or HQ tier therefore no longer rebuilds the preview
+ * composition for an identical picture; every field that can
+ * change a preview frame or its audio (clips, canvas, frameRate,
+ * look, watermark, normalizeVolume, audio) stays in the key.
+ * Completion identity is separate and untouched
+ * (exportCompletionKey above).
+ */
+export function exportPreviewKey(request: CompositeRequest): string {
+  const {
+    exportId,
+    exportVideoBitrate,
+    exportTargetSizeMB,
+    exportCodec,
+    exportTier,
+    exportSupersample,
+    lyrics,
+    ...preview
+  } = request;
+  void exportId;
+  void exportVideoBitrate;
+  void exportTargetSizeMB;
+  void exportCodec;
+  void exportTier;
+  void exportSupersample;
+  void lyrics;
+  return JSON.stringify(preview);
+}
 
 interface ValidatedCut {
   sig: string;
@@ -560,12 +594,13 @@ export default function ExportScreen() {
   // version bump rebuilds the request so a gradient-fallback build
   // swaps in the real still/loop before preview/render.
   const bundledBackgroundAssetsVersion = useBundledBackgroundAssetsVersion();
-  // Pre-resolve bundled catalog artwork on mount so the stage
-  // preview (and the render gate below) start from the real
-  // still/loop, not the gradient fallback (cached/deduped).
-  useEffect(() => {
-    void prepareBundledBackgroundAssets();
-  }, []);
+  // No warm-all on mount (perf): prepareBundledBackgroundAssets
+  // materialised every ambient location video (both orientations)
+  // just for opening Export. The plate this cut actually uses
+  // resolves on demand in the request build (bundledAssetUriSync
+  // kicks it; the version bump above rebuilds with the real
+  // still/loop), and the render gate below awaits + patches the
+  // artwork before rendering — same picture, no catalog warm-up.
 
   // ---- The ONE request: preview and render consume exactly this.
   const request = useMemo<CompositeRequest | null>(() => {
@@ -701,7 +736,7 @@ export default function ExportScreen() {
     bundledBackgroundAssetsVersion,
   ]);
 
-  const requestKey = useMemo(() => (request ? JSON.stringify(request) : ''), [request]);
+  const requestKey = useMemo(() => (request ? exportPreviewKey(request) : ''), [request]);
   // Completion identity (see exportCompletionKey): unlike
   // requestKey — the preview's rebuild trigger, which MUST change
   // when artwork resolves — this must NOT change when the artwork
@@ -872,8 +907,8 @@ export default function ExportScreen() {
   // A completion is only valid for the exact cut that produced it: if
   // the EDL (or quality) changed since the render, the completion is
   // stale and the screen returns to its pre-render state (§3.6).
-  // Compared on completionKey, not requestKey: artwork resolving
-  // during/after the render rebuilds the request (new requestKey)
+  // Compared on completionKey, not the preview key: artwork resolving
+  // during/after the render rebuilds the request (new preview key)
   // without changing the cut the file was made from.
   const showCompletion = phase === 'done' && result !== null && renderedKey === completionKey;
   const saved = showCompletion && savedKey === renderedKey;
@@ -886,7 +921,7 @@ export default function ExportScreen() {
     // the render request — Max's hi-res mask recipe, resolved
     // artwork URIs — because that JSON can never equal the live
     // key, so a finished render showed no Save/Share and offered
-    // Export again. Keying to the raw requestKey (pass-3 P0) broke
+    // Export again. Keying to the raw preview key (pass-3 P0) broke
     // it the other way: the artwork gate resolving a first poster
     // export bumps the bundled-URI version, the live request
     // rebuilds WITH the artwork uri, and the frozen approved key

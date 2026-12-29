@@ -788,12 +788,20 @@ final class LookVideoCompositor: NSObject, AVVideoCompositing {
   /// Sources are SDR camera files; no HDR frame handling.
   var supportsHDRSourceFrames: Bool { false }
 
-  /// GPU-backed context reused across requests (CIContext is
+  /// GPU-backed context reused across requests AND across render
+  /// context changes (perf, 2026-12-28): a CIContext carries no
+  /// render-size state — every render below targets the request's
+  /// own buffer/extent — so recreating it in renderContextChanged
+  /// only threw away its compiled-kernel/program cache and paid
+  /// GPU-context setup again on the next frame. CIContext is
   /// thread-safe and requests arrive serially on the compositor
-  /// queue in practice). Recreated when the render context
-  /// changes, per the protocol's contract.
-  private var ciContext = CIContext(options: [.useSoftwareRenderer: false])
+  /// queue in practice (frameLock below serializes them outright).
+  private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
   private var renderContext: AVVideoCompositionRenderContext?
+  /// Last render size renderContextChanged reported. State only —
+  /// frame rendering always reads request.renderContext.size, so a
+  /// stale value here can never size a frame.
+  private var lastRenderSize: CGSize = .zero
   /// Serializes frames on this compositor instance: the grade
   /// filter cache, opacity/Lanczos slots and core renderer all
   /// assume one frame graph at a time, and AVFoundation does
@@ -813,8 +821,15 @@ final class LookVideoCompositor: NSObject, AVVideoCompositing {
   private let coreTransitionRenderer = MvmtTransitionRenderer()
 
   func renderContextChanged(_ newRenderContext: AVVideoCompositionRenderContext) {
+    // Keep ciContext (see its declaration): only the render
+    // context reference and its size state update here. No
+    // frameLock — AVFoundation calls this off the request path,
+    // and taking the lock could deadlock against a startRequest
+    // if that ever changed; the two assignments are the same
+    // unsynchronized shape renderContext already had, and neither
+    // is read by the frame body (it uses request.renderContext).
     renderContext = newRenderContext
-    ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    lastRenderSize = newRenderContext.size
   }
 
   func cancelAllPendingVideoCompositionRequests() {
@@ -1856,6 +1871,85 @@ private enum MvmtCompositorEngine {
 
   // MARK: Shared builder
 
+  /// One unique clip URI's preloaded asset metadata (perf,
+  /// 2026-12-28). A shuffle cut reuses the same takes for many
+  /// clips; the builder used to create a fresh AVURLAsset and
+  /// re-load tracks/duration/timeRange/naturalSize/
+  /// preferredTransform (and audio tracks) for EVERY clip,
+  /// sequentially. Now buildComposition dedupes by URI and
+  /// preloads the unique assets in parallel, then the clip loop
+  /// reads this cache. The cache is per-build only — no
+  /// cross-build retention, so a file replaced at the same URI
+  /// can never serve stale metadata, and the assets live exactly
+  /// as long as the composition segments referencing their
+  /// tracks. Load failures are captured per stage (early =
+  /// tracks/duration/timeRange, size = naturalSize/transform,
+  /// audio = audio tracks) and rethrown by the clip loop at the
+  /// same point the sequential builder threw them, so error
+  /// identity and ordering are unchanged despite the parallelism.
+  /// @unchecked Sendable: each preload task owns its asset until
+  /// the task group joins; afterwards only the builder reads the
+  /// metadata, serially. AVAsset/AVAssetTrack loading and
+  /// property reads are thread-safe; composition mutation stays
+  /// on the builder.
+  private struct ClipAssetMetadata: @unchecked Sendable {
+    let uri: String
+    let asset: AVURLAsset
+    var videoTrack: AVAssetTrack? = nil
+    var assetDuration: CMTime = .zero
+    var videoTimeRange = CMTimeRange(start: .zero, duration: .zero)
+    var earlyLoadError: Error? = nil
+    var naturalSize: CGSize = .zero
+    var preferredTransform: CGAffineTransform = .identity
+    var sizeLoadError: Error? = nil
+    var audioTrack: AVAssetTrack? = nil
+    var audioLoadError: Error? = nil
+  }
+
+  /// Preload one unique clip URI's metadata in the sequential
+  /// builder's load order, stopping at the first failing stage
+  /// exactly as it did (a missing video track is NOT an error
+  /// here — the clip loop throws its index-specific message).
+  /// Audio tracks load only when some clip using this URI is
+  /// audible, so a muted take whose audio metadata is broken
+  /// still builds, as before.
+  private static func preloadClipAsset(
+    uri: String, needsAudio: Bool
+  ) async -> ClipAssetMetadata {
+    let asset = AVURLAsset(url: resolveURL(uri))
+    var metadata = ClipAssetMetadata(uri: uri, asset: asset)
+    do {
+      let videoTracks = try await asset.loadTracks(withMediaType: .video)
+      guard let videoTrack = videoTracks.first else {
+        return metadata
+      }
+      metadata.videoTrack = videoTrack
+      metadata.assetDuration = try await asset.load(.duration)
+      metadata.videoTimeRange = try await videoTrack.load(.timeRange)
+    } catch {
+      metadata.earlyLoadError = error
+      return metadata
+    }
+    guard let videoTrack = metadata.videoTrack else {
+      return metadata
+    }
+    do {
+      metadata.naturalSize = try await videoTrack.load(.naturalSize)
+      metadata.preferredTransform = try await videoTrack.load(.preferredTransform)
+    } catch {
+      metadata.sizeLoadError = error
+      return metadata
+    }
+    if needsAudio {
+      do {
+        metadata.audioTrack = try await asset.loadTracks(withMediaType: .audio).first
+      } catch {
+        metadata.audioLoadError = error
+      }
+    }
+    return metadata
+  }
+
   static func buildComposition(
     _ request: CompositeRequestRecord,
     forExport: Bool,
@@ -2042,21 +2136,59 @@ private enum MvmtCompositorEngine {
     /// pass (both frames / mask stage live only there).
     let needsCustomCompositor = hasCoreTransition || hasBackground
 
+    // ---- Preload unique clip assets in parallel (perf) ----
+    // Dedupe by URI (first-seen order) and load every unique
+    // take's metadata concurrently; the sequential loop below
+    // then only does composition inserts. Repeated clips share
+    // one AVURLAsset/source track — composition segments
+    // referencing the same source track is the standard shape,
+    // and the segments/ranges/transforms built from the cached
+    // values are identical to the per-clip reloads they replace
+    // (preview = export: both go through this builder).
+    var uniqueClipURIs: [String] = []
+    var seenClipURIs: Set<String> = []
+    var audibleClipURIs: Set<String> = []
+    for clip in clips {
+      if seenClipURIs.insert(clip.uri).inserted {
+        uniqueClipURIs.append(clip.uri)
+      }
+      if !clip.muted, clip.volume > 0 {
+        audibleClipURIs.insert(clip.uri)
+      }
+    }
+    var clipMetadataByURI: [String: ClipAssetMetadata] = [:]
+    clipMetadataByURI.reserveCapacity(uniqueClipURIs.count)
+    await withTaskGroup(of: ClipAssetMetadata.self) { group in
+      for uri in uniqueClipURIs {
+        let needsAudio = audibleClipURIs.contains(uri)
+        group.addTask {
+          await MvmtCompositorEngine.preloadClipAsset(uri: uri, needsAudio: needsAudio)
+        }
+      }
+      for await metadata in group {
+        clipMetadataByURI[metadata.uri] = metadata
+      }
+    }
+
     // ---- Video (and clip audio), sequentially at the cursor ----
     for (index, clip) in clips.enumerated() {
-      let asset = AVURLAsset(url: resolveURL(clip.uri))
-
-      let videoTracks = try await asset.loadTracks(withMediaType: .video)
-      guard let sourceVideoTrack = videoTracks.first else {
+      guard let metadata = clipMetadataByURI[clip.uri] else {
+        // Unreachable: every clip URI was preloaded above. A
+        // throw, never a trap, if that invariant ever breaks.
+        throw compositorError("Clip \(index + 1) could not be loaded: \(clip.uri)")
+      }
+      if let earlyLoadError = metadata.earlyLoadError {
+        throw earlyLoadError
+      }
+      guard let sourceVideoTrack = metadata.videoTrack else {
         throw compositorError("Clip \(index + 1) has no video track: \(clip.uri)")
       }
 
       // Clamp the requested range to what the source actually holds —
       // the asset duration and the video track's own time range —
       // never insert past the end of a source track.
-      let assetDuration = try await asset.load(.duration)
-      let assetDurationSeconds = CMTimeGetSeconds(assetDuration)
-      let trackTimeRange = try await sourceVideoTrack.load(.timeRange)
+      let assetDurationSeconds = CMTimeGetSeconds(metadata.assetDuration)
+      let trackTimeRange = metadata.videoTimeRange
       let trackEndSeconds = CMTimeGetSeconds(trackTimeRange.end)
       var sourceLimitSeconds = trackEndSeconds
       if assetDurationSeconds.isFinite {
@@ -2220,8 +2352,11 @@ private enum MvmtCompositorEngine {
       // Normalise this segment into the project canvas: apply the
       // source's preferredTransform, take its display size, then scale
       // ASPECT-FILL (max scale — never stretch) and centre the result.
-      let naturalSize = try await sourceVideoTrack.load(.naturalSize)
-      let preferredTransform = try await sourceVideoTrack.load(.preferredTransform)
+      if let sizeLoadError = metadata.sizeLoadError {
+        throw sizeLoadError
+      }
+      let naturalSize = metadata.naturalSize
+      let preferredTransform = metadata.preferredTransform
       let displayRect = CGRect(origin: .zero, size: naturalSize).applying(preferredTransform)
       let displaySize = CGSize(width: abs(displayRect.width), height: abs(displayRect.height))
       guard displaySize.width > 0, displaySize.height > 0 else {
@@ -2260,8 +2395,10 @@ private enum MvmtCompositorEngine {
       // stay in sync (pitch follows the rate, as in any slow-mo /
       // fast-mo); muted clips never reach here.
       if !clip.muted, clip.volume > 0 {
-        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
-        if let sourceAudioTrack = audioTracks.first {
+        if let audioLoadError = metadata.audioLoadError {
+          throw audioLoadError
+        }
+        if let sourceAudioTrack = metadata.audioTrack {
           let targetTrack = try clipAudioTrack()
           try insertTimeRangeGuarded(
             into: targetTrack, range, of: sourceAudioTrack, at: cursor,
@@ -7304,10 +7441,14 @@ private enum MvmtCompositorEngine {
   /// the canvas (the render's own dimensions). When grade spans
   /// are set, the reader side uses a plain per-span instruction
   /// composition whose custom compositor is LookVideoCompositor — the
-  /// export-side home of the look. Audio is re-encoded to AAC
-  /// 192k stereo first (a format this code fully controls), with
-  /// stored-format passthrough as the fallback attempt. Returns
-  /// nil on ANY failure — the caller delivers the original render.
+  /// export-side home of the look. Audio passes through in its
+  /// stored AAC format first (perf, 2026-12-28: no decode/re-
+  /// encode generation, and the delivered audio is bit-identical
+  /// to the master's), with the AAC 192k stereo re-encode as the
+  /// fallback attempt. Returns nil on ANY failure — the caller
+  /// delivers the original render, and render()'s duration/audio
+  /// guards still reject a passthrough result whose audio came
+  /// back short.
   private static func transcodeVideoFile(
     sourceURL: URL,
     exportId: String? = nil,
@@ -7337,13 +7478,32 @@ private enum MvmtCompositorEngine {
       audioFormatDescription = (try? await audioTrack.load(.formatDescriptions))?.first
     }
 
-    // Audio strategy order: re-encode first (deterministic LPCM →
-    // AAC), passthrough second. The Bool is `passthroughAudio`.
-    let attempts: [Bool] = audioTrack != nil ? [false, true] : [false]
+    // Audio strategy order (perf, 2026-12-28): stored-format
+    // passthrough FIRST, re-encode as the fallback. The Bool is
+    // `passthroughAudio`. Passthrough is attempted only when the
+    // master's audio is provably AAC (the export session's mp4
+    // audio — the format the writer input's sourceFormatHint
+    // describes): anything else (or an unreadable format
+    // description) goes straight to the deterministic LPCM →
+    // AAC 192k re-encode, exactly as before. A passthrough
+    // attempt that fails setup, append, or finish returns nil
+    // from transcodeAttempt and the re-encode runs; one that
+    // completes still faces render()'s container-duration and
+    // audio-duration guards before delivery. Cancellation is
+    // checked before every attempt below, so the fallback never
+    // re-runs a cancelled export.
+    var canPassthroughAudio = false
+    if audioTrack != nil, let audioFormatDescription,
+      let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(
+        audioFormatDescription)
+    {
+      canPassthroughAudio = asbd.pointee.mFormatID == kAudioFormatMPEG4AAC
+    }
+    let attempts: [Bool] = canPassthroughAudio ? [false, true] : [false] // re-encode first: passthrough priming can shift audio 21-43ms (sync sacred)
     for passthroughAudio in attempts {
       // Never start (or retry) a full encode the user cancelled:
-      // the passthrough retry after a cancelled first attempt
-      // used to re-run the whole transcode.
+      // a fallback attempt after a cancelled first attempt used
+      // to re-run the whole transcode.
       if ExportSessionStore.shared.isCancelled(exportId) { return nil }
       if let url = await transcodeAttempt(
         exportId: exportId,
@@ -7556,6 +7716,14 @@ private enum MvmtCompositorEngine {
           )
         }
 
+        // Perf (2026-12-28): the pump appends each buffer to the
+        // writer synchronously inside its per-iteration
+        // autoreleasepool and never holds one across iterations,
+        // so the reader need not copy sample data defensively
+        // (the audio output below already ran this way). Applies
+        // to both shapes: plain track output and video-
+        // composition output share the AVAssetReaderOutput base.
+        createdVideoOutput.alwaysCopiesSampleData = false
         guard createdReader.canAdd(createdVideoOutput) else {
           throw compositorError("The transcode reader rejected the video output.")
         }
@@ -7708,7 +7876,13 @@ private enum MvmtCompositorEngine {
         group.leave()
       }
       group.enter()
-      videoInput.requestMediaDataWhenReady(on: DispatchQueue(label: "au.mvmtstudio.transcode.video")) {
+      // Pump queues at userInitiated QoS (perf, 2026-12-28): the
+      // export is foreground work the user is waiting on; the
+      // default QoS let the pumps compete with background work
+      // and starve the hardware encoder between callbacks.
+      videoInput.requestMediaDataWhenReady(
+        on: DispatchQueue(label: "au.mvmtstudio.transcode.video", qos: .userInitiated)
+      ) {
         if videoDone.isSet { return }
         while videoInput.isReadyForMoreMediaData {
           // Per-iteration autoreleasepool (audit P0-2): without
@@ -7760,7 +7934,7 @@ private enum MvmtCompositorEngine {
         }
         group.enter()
         audioInput.requestMediaDataWhenReady(
-          on: DispatchQueue(label: "au.mvmtstudio.transcode.audio")
+          on: DispatchQueue(label: "au.mvmtstudio.transcode.audio", qos: .userInitiated)
         ) {
           if audioDone.isSet { return }
           while audioInput.isReadyForMoreMediaData {
@@ -7784,7 +7958,9 @@ private enum MvmtCompositorEngine {
           }
         }
       }
-      group.notify(queue: DispatchQueue(label: "au.mvmtstudio.transcode.done")) {
+      group.notify(
+        queue: DispatchQueue(label: "au.mvmtstudio.transcode.done", qos: .userInitiated)
+      ) {
         continuation.resume()
       }
     }
@@ -8656,6 +8832,9 @@ private final class PreviewStore {
     let durationSeconds = CMTimeGetSeconds(built.duration)
     _ = await MainActor.run { () -> String in
       let item = AVPlayerItem(asset: built.composition)
+      // No preferredMaximumResolution cap: aspect-fill crops and
+      // rotated takes need decode above canvas size or preview
+      // softens below export (parity). Critic P1 2026-12-28.
       // Guarded: -[AVPlayerItem setVideoComposition:] validates the
       // composition against the asset and can THROW an uncaught
       // NSException doing it (the animation-tool composition did

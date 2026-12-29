@@ -1100,6 +1100,20 @@ final class MvmtTransitionRenderer {
   /// enough to overlap. Preview and export own separate
   /// renderer instances, so this never serializes across them.
   private let renderLock = NSLock()
+  /// Serializes the LIVE interim Vision perform across ALL
+  /// renderer instances (preview + export + a second preview):
+  /// renderLock is per instance, so two instances could run
+  /// live segmentation concurrently and contend for GPU/ANE
+  /// with each other. PersonMaskEngine's personMaskVisionLock
+  /// is private to that file, so this cannot join the HQ
+  /// precompute's lock — live-vs-precompute concurrency is
+  /// unchanged; only duplicate live requests are serialized.
+  /// Blocking (never try-lock-and-drop): a dropped live mask
+  /// would flash the unmasked frame, an output change. Held
+  /// only around handler.perform; the per-instance request's
+  /// results are read afterwards under renderLock, before any
+  /// next perform on that request can start.
+  private static let liveVisionLock = NSLock()
   private var filters: [String: CIFilter] = [:]
   /// Creative-catalog effects (TransitionCreative.swift), same
   /// per-instance serial discipline as the filter cache above.
@@ -1163,6 +1177,40 @@ final class MvmtTransitionRenderer {
   /// immutable, so this never invalidates; capped like the
   /// negative cache. Guarded by cacheLock.
   private var cloneMetaCache: [String: (duration: Double, naturalSize: CGSize, preferredTransform: CGAffineTransform)] = [:]
+  /// Cached AVURLAsset + AVAssetImageGenerator per video /
+  /// clone plate URI (bounded LRU, 4 entries): every uncached
+  /// 30fps bucket used to build a fresh asset + generator and
+  /// re-read duration / track size synchronously. The key
+  /// carries a file fingerprint (modification time + size for
+  /// file URLs) so a plate file replaced in place at the same
+  /// URI misses and rebuilds instead of serving the old asset
+  /// until eviction. Generator settings (preferred-transform,
+  /// maximumSize, tolerances) differ between the video-plate
+  /// and clone paths and are re-applied by each caller before
+  /// every copy; renders are serial per instance (renderLock)
+  /// and each instance owns its cache, so no two callers can
+  /// mutate one generator concurrently. Guarded by cacheLock;
+  /// a decode/load failure evicts the entry so the next frame
+  /// retries with a fresh asset exactly as before.
+  private struct PlateGeneratorEntry {
+    var key: String
+    var asset: AVURLAsset
+    var generator: AVAssetImageGenerator
+    var duration: Double?
+    var trackDisplaySize: CGSize?
+    var metadataLoaded: Bool
+  }
+  private var plateGenerators: [String: PlateGeneratorEntry] = [:]
+  private var plateGeneratorOrder: [String] = []
+  /// Pixel-buffer pools for the live-Vision downscale
+  /// (segmentationInput), keyed by target size, bounded to 2
+  /// sizes. The pooled buffer is only lent to Vision for one
+  /// perform and released back to the pool when the caller's
+  /// reference drops; maximum buffer age lets the pool shed
+  /// idle buffers instead of pinning a 1920-edge BGRA frame
+  /// for the renderer's lifetime. Guarded by cacheLock.
+  private var segmentationPools: [String: CVPixelBufferPool] = [:]
+  private var segmentationPoolOrder: [String] = []
 
   // Weak registry so a memory warning can purge every live
   // renderer's retained graphs (AdaptivePreviewQuality observer).
@@ -1187,7 +1235,142 @@ final class MvmtTransitionRenderer {
     videoFrameCache.purge()
     cacheLock.lock()
     cloneMetaCache.removeAll()
+    // Dropping the references is enough: a generator / pool
+    // buffer a render is holding right now stays alive on its
+    // local reference and is released when that frame finishes.
+    plateGenerators.removeAll()
+    plateGeneratorOrder.removeAll()
+    segmentationPools.removeAll()
+    segmentationPoolOrder.removeAll()
     cacheLock.unlock()
+  }
+
+  /// The cached asset + generator for one plate URI, building
+  /// (and LRU-bounding) the entry on a miss. See
+  /// plateGenerators for the key / mutation discipline.
+  private func plateGeneratorEntry(uri: String) -> PlateGeneratorEntry {
+    let url = Self.resolveURL(uri)
+    var key = uri
+    if url.isFileURL,
+      let attributes = try? FileManager.default.attributesOfItem(
+        atPath: url.path)
+    {
+      let modified = (attributes[.modificationDate] as? Date)?
+        .timeIntervalSince1970 ?? 0
+      let size = (attributes[.size] as? NSNumber)?.int64Value ?? -1
+      key = "\(uri)|\(modified)|\(size)"
+    }
+    cacheLock.lock()
+    if let hit = plateGenerators[key] {
+      if let index = plateGeneratorOrder.firstIndex(of: key) {
+        plateGeneratorOrder.remove(at: index)
+        plateGeneratorOrder.append(key)
+      }
+      cacheLock.unlock()
+      return hit
+    }
+    cacheLock.unlock()
+    // Build outside the lock: asset/generator construction on
+    // a pathological URL must never raise with cacheLock held
+    // (the render exception guard would catch it and every
+    // later plate call would deadlock on the stranded lock).
+    let asset = AVURLAsset(url: url)
+    let entry = PlateGeneratorEntry(
+      key: key, asset: asset,
+      generator: AVAssetImageGenerator(asset: asset),
+      duration: nil, trackDisplaySize: nil, metadataLoaded: false)
+    cacheLock.lock()
+    defer { cacheLock.unlock() }
+    // Another path may have inserted while we built; keep the
+    // stored entry so one key never has two live generators.
+    if let hit = plateGenerators[key] { return hit }
+    plateGenerators[key] = entry
+    plateGeneratorOrder.append(key)
+    while plateGeneratorOrder.count > 4 {
+      let oldest = plateGeneratorOrder.removeFirst()
+      plateGenerators.removeValue(forKey: oldest)
+    }
+    return entry
+  }
+
+  /// Record duration / track display size on a cached entry
+  /// (video-plate path) so later buckets skip the synchronous
+  /// asset property reads. Identity-checked: a purged or
+  /// evicted entry is not resurrected.
+  private func notePlateMetadata(
+    entry: PlateGeneratorEntry, duration: Double,
+    trackDisplaySize: CGSize?
+  ) {
+    cacheLock.lock()
+    defer { cacheLock.unlock() }
+    guard var stored = plateGenerators[entry.key],
+      stored.generator === entry.generator
+    else { return }
+    stored.duration = duration
+    stored.trackDisplaySize = trackDisplaySize
+    stored.metadataLoaded = true
+    plateGenerators[entry.key] = stored
+  }
+
+  /// Drop a cached entry after a load/decode failure so the
+  /// next attempt builds a fresh asset + generator, matching
+  /// the pre-cache retry behaviour.
+  private func evictPlateGenerator(entry: PlateGeneratorEntry) {
+    cacheLock.lock()
+    defer { cacheLock.unlock() }
+    guard plateGenerators[entry.key]?.generator === entry.generator
+    else { return }
+    plateGenerators.removeValue(forKey: entry.key)
+    if let index = plateGeneratorOrder.firstIndex(of: entry.key) {
+      plateGeneratorOrder.remove(at: index)
+    }
+  }
+
+  /// Pool for one segmentation downscale target size, or nil
+  /// when pool creation fails (caller falls back to a direct
+  /// CVPixelBufferCreate, then to the source buffer).
+  private func segmentationPool(
+    width: Int, height: Int
+  ) -> CVPixelBufferPool? {
+    let key = "\(width)x\(height)"
+    cacheLock.lock()
+    if let hit = segmentationPools[key] {
+      if let index = segmentationPoolOrder.firstIndex(of: key) {
+        segmentationPoolOrder.remove(at: index)
+        segmentationPoolOrder.append(key)
+      }
+      cacheLock.unlock()
+      return hit
+    }
+    cacheLock.unlock()
+    var created: CVPixelBufferPool?
+    let poolAttributes: [String: Any] = [
+      kCVPixelBufferPoolMaximumBufferAgeKey as String: 5.0
+    ]
+    let bufferAttributes: [String: Any] = [
+      kCVPixelBufferWidthKey as String: width,
+      kCVPixelBufferHeightKey as String: height,
+      kCVPixelBufferPixelFormatTypeKey as String:
+        kCVPixelFormatType_32BGRA,
+      kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+    ]
+    guard
+      CVPixelBufferPoolCreate(
+        nil, poolAttributes as CFDictionary,
+        bufferAttributes as CFDictionary, &created)
+        == kCVReturnSuccess,
+      let pool = created
+    else { return nil }
+    cacheLock.lock()
+    defer { cacheLock.unlock() }
+    if let hit = segmentationPools[key] { return hit }
+    segmentationPools[key] = pool
+    segmentationPoolOrder.append(key)
+    while segmentationPoolOrder.count > 2 {
+      let oldest = segmentationPoolOrder.removeFirst()
+      segmentationPools.removeValue(forKey: oldest)
+    }
+    return pool
   }
 
   static func purgeAllCaches() {
@@ -2024,7 +2207,7 @@ final class MvmtTransitionRenderer {
     if let cachedMeta {
       meta = cachedMeta
     } else {
-      let asset = AVURLAsset(url: Self.resolveURL(cloneUri))
+      let asset = plateGeneratorEntry(uri: cloneUri).asset
       var loaded: (duration: Double, naturalSize: CGSize, preferredTransform: CGAffineTransform)?
       let loadException = MvmtExceptionGuard.catching {
         if let track = asset.tracks(withMediaType: .video).first {
@@ -2090,8 +2273,8 @@ final class MvmtTransitionRenderer {
     if let cached = videoFrameCache.get(frameKey) {
       placedFrame = cached
     } else {
-      let asset = AVURLAsset(url: Self.resolveURL(cloneUri))
-      let generator = AVAssetImageGenerator(asset: asset)
+      let plateEntry = plateGeneratorEntry(uri: cloneUri)
+      let generator = plateEntry.generator
       generator.appliesPreferredTrackTransform = false
       // Fit-inside box at the canvas long edge: covers the
       // aspect-fill placement without decoding full 4K.
@@ -2110,7 +2293,10 @@ final class MvmtTransitionRenderer {
       guard decodeException == nil, let cgImage = decoded,
         cgImage.width > 0, cgImage.height > 0,
         cgImage.width <= 8192, cgImage.height <= 8192
-      else { return nil }
+      else {
+        evictPlateGenerator(entry: plateEntry)
+        return nil
+      }
       // Scale the decode back to natural extent (affine, lazy)
       // so the builder transform below sees natural coords.
       let naturalExtent = CGRect(origin: .zero, size: meta.naturalSize)
@@ -2277,9 +2463,14 @@ final class MvmtTransitionRenderer {
     // RAISE NSExceptions on degenerate buffers; both spellings
     // read as "no live mask" (unmasked frame), never an abort.
     var performFailed = false
+    // Serialize duplicate live requests across renderer
+    // instances (see liveVisionLock). No return between lock
+    // and unlock; the exception guard contains ObjC raises.
+    Self.liveVisionLock.lock()
     let performException = MvmtExceptionGuard.catching {
       do { try handler.perform([segmentationRequest]) } catch { performFailed = true }
     }
+    Self.liveVisionLock.unlock()
     guard performException == nil, !performFailed,
       let observation = segmentationRequest.results?.first
     else {
@@ -2330,14 +2521,29 @@ final class MvmtTransitionRenderer {
     let scale = 1920.0 / Double(longEdge)
     let targetWidth = max(2, Int((Double(width) * scale).rounded()))
     let targetHeight = max(2, Int((Double(height) * scale).rounded()))
+    // Pooled target (see segmentationPools): the buffer is
+    // lent to Vision for this one perform and returns to the
+    // pool when the caller's reference drops, instead of a
+    // fresh IOSurface allocation per oversized frame. The
+    // render below overwrites the full target extent (the
+    // scaled image is cropped to exactly that rect), so a
+    // recycled buffer's previous contents never show. Any
+    // pool failure falls back to the direct create, then to
+    // the source buffer, exactly as before.
     var created: CVPixelBuffer?
-    let attributes: [String: Any] = [
-      kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
-    ]
-    let status = CVPixelBufferCreate(
-      nil, targetWidth, targetHeight, kCVPixelFormatType_32BGRA,
-      attributes as CFDictionary, &created)
-    guard status == kCVReturnSuccess, let target = created else { return buffer }
+    if let pool = segmentationPool(width: targetWidth, height: targetHeight) {
+      CVPixelBufferPoolCreatePixelBuffer(nil, pool, &created)
+    }
+    if created == nil {
+      let attributes: [String: Any] = [
+        kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+      ]
+      let status = CVPixelBufferCreate(
+        nil, targetWidth, targetHeight, kCVPixelFormatType_32BGRA,
+        attributes as CFDictionary, &created)
+      guard status == kCVReturnSuccess else { return buffer }
+    }
+    guard let target = created else { return buffer }
     let image = CIImage(cvPixelBuffer: buffer)
     guard image.extent.width > 0, image.extent.height > 0 else { return buffer }
     let scaled = image.transformed(
@@ -2839,20 +3045,37 @@ final class MvmtTransitionRenderer {
     // Negative entry is per-URI (not per bucket): a corrupt file
     // fails every bucket, and bucket keys would re-miss at 30fps.
     if plateMissed("video|\(uri)") { return nil }
-    let asset = AVURLAsset(url: Self.resolveURL(uri))
+    let plateEntry = plateGeneratorEntry(uri: uri)
+    let asset = plateEntry.asset
     // Synchronous asset property access can raise on a corrupt
     // plate file; a raise reads as a failed plate (gradient).
-    var loadedDuration = 0.0
-    var loadedTrackSize: CGSize?
-    let loadException = MvmtExceptionGuard.catching {
-      loadedDuration = asset.duration.seconds
-      if let track = asset.tracks(withMediaType: .video).first {
-        loadedTrackSize = track.naturalSize.applying(track.preferredTransform)
+    // Cached on the entry after the first successful read, so
+    // later buckets skip both property loads.
+    var loadedDuration = plateEntry.duration ?? 0
+    var loadedTrackSize = plateEntry.trackDisplaySize
+    if !plateEntry.metadataLoaded {
+      let loadException = MvmtExceptionGuard.catching {
+        loadedDuration = asset.duration.seconds
+        if let track = asset.tracks(withMediaType: .video).first {
+          loadedTrackSize = track.naturalSize.applying(track.preferredTransform)
+        }
       }
-    }
-    guard loadException == nil else {
-      notePlateMiss("video|\(uri)")
-      return nil
+      guard loadException == nil else {
+        evictPlateGenerator(entry: plateEntry)
+        notePlateMiss("video|\(uri)")
+        return nil
+      }
+      // Only cache a complete read: a zero/indefinite duration
+      // or missing track may just mean the asset had not
+      // finished loading on first access, and the pre-cache
+      // code re-read (and could recover) on the next bucket.
+      if loadedDuration.isFinite, loadedDuration > 0,
+        loadedTrackSize != nil
+      {
+        notePlateMetadata(
+          entry: plateEntry, duration: loadedDuration,
+          trackDisplaySize: loadedTrackSize)
+      }
     }
     let duration = loadedDuration
     var sample = Double(bucket) / 30
@@ -2868,7 +3091,7 @@ final class MvmtTransitionRenderer {
     } else if duration.isFinite, duration > 0.2 {
       sample = sample.truncatingRemainder(dividingBy: duration)
     }
-    let generator = AVAssetImageGenerator(asset: asset)
+    let generator = plateEntry.generator
     generator.appliesPreferredTrackTransform = true
     // Decode at 1.25x plate size, not exactly canvas: poster
     // motion then zooms into real pixels (plateOverscan) instead
@@ -2921,7 +3144,10 @@ final class MvmtTransitionRenderer {
     guard decodeException == nil, let cgImage = decodedPlate,
       cgImage.width > 0, cgImage.height > 0,
       cgImage.width <= 8192, cgImage.height <= 8192
-    else { return nil }
+    else {
+      evictPlateGenerator(entry: plateEntry)
+      return nil
+    }
     let filled = placedPlate(CIImage(cgImage: cgImage), extent: extent, fit: fit)
     // Cost = the decoded frame actually retained (up to the
     // 1.25x plate, more in one dimension for fill mismatches),
@@ -3027,6 +3253,32 @@ final class MvmtTransitionRenderer {
     // Matte compare reads both sides' mattes, background or not.
     let boundaryNeedsMask = continuity || transition.kind.needsPersonMask
       || compare.mode == .matte
+    let p = transition.progress(at: seconds)
+    // Endpoint frames (at / outside the window edges, where
+    // eased progress is exactly 0 or 1) render ONE side only —
+    // staging the other side paid its mask / plate / stencil
+    // graph for pixels the endpoint branch below discarded.
+    // Stage just the needed side with the identical side /
+    // split / mask-need arguments it would get in the pair;
+    // applyCompare on it is the endpoint result in every
+    // compare mode (original/matte crossfades at p 0/1 are the
+    // opaque endpoint image itself). If the needed side is
+    // missing, fall through to the pair staging so the
+    // degrade-to-the-side-that-exists behaviour is unchanged.
+    if p <= 0 || p >= 1 {
+      let neededOutgoing = p <= 0
+      let neededClip = neededOutgoing
+        ? transition.outgoing : transition.incoming
+      if let needed = stageClip(
+        neededClip, request: request, seconds: seconds,
+        extent: extent, splitForeground: continuity,
+        needsMask: boundaryNeedsMask || neededClip.background != nil,
+        side: neededOutgoing ? 0 : 1,
+        forExport: forExport, tier: tier, compare: compare, morph: morph)
+      {
+        return applyCompare(needed, compare: compare, extent: extent)
+      }
+    }
     let outgoing = stageClip(
       transition.outgoing, request: request, seconds: seconds,
       extent: extent, splitForeground: continuity,
@@ -3045,8 +3297,6 @@ final class MvmtTransitionRenderer {
       return applyCompare(only, compare: compare, extent: extent)
     }
 
-    let p = transition.progress(at: seconds)
-
     // Preview compare inside a transition window. The composite
     // side (split's right half) runs the exact blend below; the
     // original/matte side crossfades at the same progress —
@@ -3062,13 +3312,8 @@ final class MvmtTransitionRenderer {
       return crossfade(outImage, inImage, progress: p, extent: extent, slot: "compare")
     }
 
-    if p <= 0 {
-      return applyCompare(outgoing, compare: compare, extent: extent)
-    }
-    if p >= 1 {
-      return applyCompare(incoming, compare: compare, extent: extent)
-    }
-
+    // Interior progress only here: endpoints returned above
+    // (single-side stage), or degraded through the guard.
     if continuity {
       // Foregrounds run the effect over transparency; backgrounds
       // crossfade untransformed — or run as ONE shared plate on

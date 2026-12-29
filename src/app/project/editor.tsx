@@ -1883,6 +1883,25 @@ function EditorWorkspace() {
         durationFrames: segment.durationFrames - Math.round(applied * speed),
       };
     }
+    // Same-frame bail (2026-12-28): move events arrive far
+    // faster than the frame grid quantises — most carry a drag
+    // distance that rounds to the durations already on screen.
+    // Partials otherwise derive deterministically from the
+    // committed EDL, so identical ids+durations = identical
+    // draft: skip layout/re-anchor and the setDraftEdl that
+    // re-rendered the whole editor per move event. A draft
+    // that rounded back to the committed durations clears
+    // instead (setState null-on-null bails in React).
+    const sameDurations = (segments: EdlSegment[]) =>
+      segments.length === partials.length &&
+      partials.every(
+        (p, i) => p.id === segments[i].id && p.durationFrames === segments[i].durationFrames,
+      );
+    if (sameDurations(edl.segments)) {
+      setDraftEdl(null);
+      return;
+    }
+    if (draftEdl && sameDurations(draftEdl.segments)) return;
     const laid = layoutSegments(partials, edl);
     // The trimmed cut is the direct edit target: the anchor's stretch
     // guard never applies to it, so its source follows the boundary
@@ -2072,6 +2091,40 @@ function EditorWorkspace() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [catalogBackgroundKey]);
 
+  // Composition framing, showGuides stripped (2026-12-28):
+  // guides are a preview overlay only (FramingGuides below,
+  // never in the request — the builder reads aspect/person/
+  // backgroundFit only), but depending on the whole framing
+  // object meant toggling guides rebuilt the request, whose
+  // new identity rebuilt the native preview. Memoised on the
+  // composition fields only, with showGuides pinned to satisfy
+  // the type; the guides toggle now re-renders the overlay
+  // and nothing else.
+  const {
+    aspect: framingAspect,
+    personScale: framingPersonScale,
+    personOffsetX: framingPersonOffsetX,
+    personOffsetY: framingPersonOffsetY,
+    backgroundFit: framingBackgroundFit,
+  } = studio.framing;
+  const compositionFraming = useMemo(
+    () => ({
+      aspect: framingAspect,
+      personScale: framingPersonScale,
+      personOffsetX: framingPersonOffsetX,
+      personOffsetY: framingPersonOffsetY,
+      backgroundFit: framingBackgroundFit,
+      showGuides: true,
+    }),
+    [
+      framingAspect,
+      framingPersonScale,
+      framingPersonOffsetX,
+      framingPersonOffsetY,
+      framingBackgroundFit,
+    ],
+  );
+
   // Non-throwing build (robustness audit): a segment referencing a
   // deleted/evicted take yields a null request + the missing ids,
   // surfaced in the placeholder below — never a render throw, and
@@ -2103,14 +2156,14 @@ function EditorWorkspace() {
       // look — preview and export requests carry them identically.
       // Project framing (person scale/offset, background fit) rides
       // the same per-clip payload.
-      framing: studio.framing,
+      framing: compositionFraming,
       takePersonTransform: (takeId) => takes.find((t) => t.id === takeId)?.personTransform,
       // The per-cut mask override forwards with the take id, so
       // a forced cut wakes the dormant stack over the default
       // poster and a suppressed cut renders the original room —
       // Export forwards it identically through the same builder.
       takeBackground: (takeId, maskEnabled, cutMask) =>
-        backgroundRequestForTake(takes.find((t) => t.id === takeId), studio.framing, {
+        backgroundRequestForTake(takes.find((t) => t.id === takeId), compositionFraming, {
           takes,
           maskEnabled,
           maskEffect: cutMask?.maskEffect,
@@ -2124,7 +2177,7 @@ function EditorWorkspace() {
     if (!built.request) return built;
     // Aspect (Frame tab): exact export canvas per aspect (9:16
     // keeps the take canvas). Same shape Export renders.
-    const canvas = renderCanvasForAspect(studio.framing.aspect, baseEdl.canvas);
+    const canvas = renderCanvasForAspect(compositionFraming.aspect, baseEdl.canvas);
     return {
       ...built,
       // Beat-pulse phase per clip (assumed grid, cut-anchored) —
@@ -2143,7 +2196,7 @@ function EditorWorkspace() {
     takes,
     resolvedLook,
     studio.autoVolume,
-    studio.framing,
+    compositionFraming,
     songUri,
     bundledBackgroundAssetsVersion,
     studio.keyframes,

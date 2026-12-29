@@ -137,10 +137,14 @@ test('preview request carries transitions identically to export', () => {
   const exp = read('src/app/project/export.tsx');
   assert.match(exp, /tryEdlToCompositeRequest\(effectiveEdl, takeUri, \{/);
   // Same composition options on both builds.
-  for (const opt of ['look: resolvedLook', 'framing: studio.framing', 'keyframes: studio.keyframes', 'audioUri: songUri']) {
+  for (const opt of ['look: resolvedLook', 'keyframes: studio.keyframes', 'audioUri: songUri']) {
     assert.ok(src.includes(opt), `editor ${opt}`);
     assert.ok(exp.includes(opt), `export ${opt}`);
   }
+  // Editor framing is studio.framing minus showGuides (compositionFraming,
+  // derived from studio.framing fields) so guide toggles don't rebuild.
+  assert.ok(src.includes('framing: compositionFraming'), 'editor framing');
+  assert.ok(exp.includes('framing: studio.framing'), 'export framing');
   // Editor must not strip transitionIn anywhere on the preview path.
   assert.doesNotMatch(src, /transitionIn: undefined/);
 });

@@ -877,6 +877,26 @@ final class PosterStencilRenderer {
   /// an identity can never be recycled while its entry lives,
   /// and the next frame's new objects simply miss + replace.
   private var alphaMemo: [AlphaMemoEntry] = []
+  /// Last matte centroid(s), keyed by alpha object identity +
+  /// extent. A layered stack stages every layer through the
+  /// SAME refined alpha object (alphaMemo above), so inset /
+  /// clone / sticker-peel layers otherwise re-ran the 24×24
+  /// centroid render per layer for an identical result.
+  /// Bounded to 2 entries (own + clone matte, matching
+  /// alphaMemo); the entry retains its alpha graph, so an
+  /// identity can never be recycled by a different image
+  /// while the entry lives, and the next frame's new alpha
+  /// simply misses + replaces. A nil centroid (no usable
+  /// coverage / render failure) is memoised too — same alpha
+  /// + extent would recompute the same nil.
+  private var centroidMemo: [CentroidMemoEntry] = []
+
+  private struct CentroidMemoEntry {
+    var alphaID: ObjectIdentifier
+    var extent: CGRect
+    var alpha: CIImage
+    var centroid: CGPoint?
+  }
 
   private struct AlphaMemoEntry {
     var maskID: ObjectIdentifier
@@ -1605,6 +1625,12 @@ final class PosterStencilRenderer {
       extent.height <= MaskEdgeRefiner.maxCanvasEdge,
       extent.width * extent.height <= MaskEdgeRefiner.maxCanvasPixels
     else { return nil }
+    let alphaID = ObjectIdentifier(alpha)
+    if let hit = centroidMemo.first(where: {
+      $0.alphaID == alphaID && $0.extent == extent
+    }) {
+      return hit.centroid
+    }
     let side = 24
     let scaled = alpha
       .transformed(by: CGAffineTransform(
@@ -1637,13 +1663,24 @@ final class PosterStencilRenderer {
         weightedY += weight * (Double(side - 1 - row) + 0.5) / Double(side)
       }
     }
-    guard weightSum / Double(side * side) >= 0.003 else { return nil }
-    func quantised(_ value: Double) -> CGFloat {
-      CGFloat((value * 48).rounded() / 48)
+    let result: CGPoint?
+    if weightSum / Double(side * side) >= 0.003 {
+      func quantised(_ value: Double) -> CGFloat {
+        CGFloat((value * 48).rounded() / 48)
+      }
+      result = CGPoint(
+        x: extent.minX + quantised(weightedX / weightSum) * extent.width,
+        y: extent.minY + quantised(weightedY / weightSum) * extent.height)
+    } else {
+      result = nil
     }
-    return CGPoint(
-      x: extent.minX + quantised(weightedX / weightSum) * extent.width,
-      y: extent.minY + quantised(weightedY / weightSum) * extent.height)
+    centroidMemo.append(
+      CentroidMemoEntry(
+        alphaID: alphaID, extent: extent, alpha: alpha, centroid: result))
+    if centroidMemo.count > 2 {
+      centroidMemo.removeFirst(centroidMemo.count - 2)
+    }
+    return result
   }
 
   /// Expansion modes: ONE premultiplied subject layer (rgb

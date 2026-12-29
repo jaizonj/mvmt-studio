@@ -90,19 +90,30 @@ const PREVIEW_MAX_CANVAS_PIXELS = 1080 * 1920;
 const PREVIEW_MAX_CANVAS_EDGE = 1920;
 
 /**
- * Rebuild debounce (2026-12-26 P0): rapid edits (mask/transition/
- * effect sliders) each changed requestKey and fired a native
- * createPreview immediately, so several masked compositions built
- * CONCURRENTLY — the crash/lag. Rebuilds are now serialized
- * latest-only (see the build queue in the component): an edit
- * burst coalesces for this long, a superseded pending build never
- * starts, and at most ONE createPreview is ever in flight. The
- * first build is exempt (nothing to coalesce, no frame to keep),
- * so opening the editor still shows a preview immediately.
- * Quality is untouched: previewRenderRequest still floors at
- * 60fps with the full canvas budget above.
+ * Rebuild coalescing (2026-12-26 P0, leading edge 2026-12-28):
+ * rapid edits (mask/transition/effect sliders) each changed
+ * requestKey and fired a native createPreview immediately, so
+ * several masked compositions built CONCURRENTLY — the crash/lag.
+ * Rebuilds are serialized latest-only (see the build queue in
+ * the component): a superseded pending build never starts, and
+ * at most ONE createPreview is ever in flight.
+ *
+ * Timing is leading-edge + trailing coalesce: an edit arriving
+ * after >500ms with no schedule/build activity builds
+ * immediately (a discrete tap — look, transition, take swap —
+ * no longer pays a flat 180ms before native work even starts;
+ * on the 17 Pro Max that build is the responsiveness), while
+ * edits inside that window (a slider burst) coalesce on the
+ * 180ms trailing edge exactly as before, each overwriting the
+ * pending job. The first build is exempt (nothing to coalesce,
+ * no frame to keep), so opening the editor still shows a
+ * preview immediately. No preroll/seek is added — position
+ * restore after the swap is unchanged. Quality is untouched:
+ * previewRenderRequest still floors at 60fps with the full
+ * canvas budget above.
  */
 export const PREVIEW_REBUILD_DEBOUNCE_MS = 180;
+export const PREVIEW_LEADING_EDGE_IDLE_MS = 500;
 
 interface PendingPreviewBuild {
   /** Monotonic schedule sequence; only the latest may apply. */
@@ -234,6 +245,10 @@ export const NativePreview = memo(
   const buildSeqRef = useRef(0);
   const pendingBuildRef = useRef<PendingPreviewBuild | null>(null);
   const buildInFlightRef = useRef(false);
+  // Last schedule/build-settle time, for the leading edge: an
+  // edit after >PREVIEW_LEADING_EDGE_IDLE_MS of quiet builds
+  // immediately; anything sooner is a burst and coalesces.
+  const lastBuildActivityAtRef = useRef(0);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     onProgressRef.current = onProgress;
@@ -253,7 +268,8 @@ export const NativePreview = memo(
   // slider drag built masked compositions concurrently (crash/lag;
   // the old alive-flag only discarded results AFTER they finished).
   // Builds are now a serialized latest-only queue:
-  //  - 180ms debounce: a burst coalesces into one build, and each
+  //  - Leading edge when idle >500ms, else 180ms trailing
+  //    coalesce: a burst coalesces into one build, and each
   //    new edit overwrites the pending job, so a superseded build
   //    is cancelled before it ever reaches native code.
   //  - At most one createPreview in flight: an edit made during a
@@ -339,6 +355,10 @@ export const NativePreview = memo(
       }
     } finally {
       buildInFlightRef.current = false;
+      // Settle counts as activity: an edit landing right after a
+      // build is part of the same burst (trailing coalesce), not
+      // a fresh leading edge.
+      lastBuildActivityAtRef.current = Date.now();
       // Latest-only pending, debounce already accounted: start it
       // now if its window elapsed during this build, else arm the
       // timer for the remainder.
@@ -367,27 +387,35 @@ export const NativePreview = memo(
       onStatusRef.current?.('loading');
     }
     // First build (or retry after a failed first build) starts
-    // immediately; every rebuild debounces. Overwriting the
-    // pending job is the cancellation of the superseded edit.
+    // immediately, as does any edit after >500ms idle (leading
+    // edge); edits inside a burst coalesce on the 180ms
+    // trailing edge. Overwriting the pending job is the
+    // cancellation of the superseded edit. A leading-edge job
+    // scheduled during a long in-flight build is ready at once,
+    // so it starts the moment serialization frees up — the
+    // trailing window runs concurrently with the build, never
+    // stacked after it.
     const isFirstBuild =
       !builtOnceRef.current &&
       !buildInFlightRef.current &&
       !pendingBuildRef.current &&
       !previewIdRef.current;
+    const now = Date.now();
+    const leadingEdge =
+      isFirstBuild || now - lastBuildActivityAtRef.current > PREVIEW_LEADING_EDGE_IDLE_MS;
+    lastBuildActivityAtRef.current = now;
+    const delayMs = leadingEdge ? 0 : PREVIEW_REBUILD_DEBOUNCE_MS;
     pendingBuildRef.current = {
       seq,
       request,
-      readyAt: Date.now() + (isFirstBuild ? 0 : PREVIEW_REBUILD_DEBOUNCE_MS),
+      readyAt: now + delayMs,
     };
     clearDebounceTimer();
     if (!buildInFlightRef.current) {
-      debounceTimerRef.current = setTimeout(
-        () => {
-          debounceTimerRef.current = null;
-          void startPendingBuild();
-        },
-        isFirstBuild ? 0 : PREVIEW_REBUILD_DEBOUNCE_MS,
-      );
+      debounceTimerRef.current = setTimeout(() => {
+        debounceTimerRef.current = null;
+        void startPendingBuild();
+      }, delayMs);
     }
     // No cleanup: the queue refs own the lifecycle. A requestKey
     // change supersedes via the next schedule above; unmount

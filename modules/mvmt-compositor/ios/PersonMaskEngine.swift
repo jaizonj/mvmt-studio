@@ -24,7 +24,9 @@ import Vision
 //      person-isolation ladder (docs/audits/ai-isolation-
 //      segmentation.md): quality "auto" (default) = person
 //      INSTANCE mask union (iOS 17+, up to 4 people) with
-//      semantic .accurate verification on empty/crowded frames;
+//      semantic .accurate verification on the first empty/
+//      crowded frame of a run, then ~1 s periodic (every frame
+//      only while the instance rung is proven blind/truncated);
 //      pre-iOS 17 "auto" = semantic .accurate; explicit
 //      accurate/balanced/fast pin the semantic tier. All
 //      on-device, revisions pinned, one matte format out.
@@ -34,7 +36,11 @@ import Vision
 //      afterwards), stored short-edge 540 / long-edge >= 960
 //      (540×960 for a 9:16 take, 960×540 for a rotated raw buffer).
 //   2. Optical flow (VNGenerateOpticalFlowRequest, half mask res,
-//      both directions) between adjacent samples, same decode pass.
+//      both directions) between adjacent samples, same decode
+//      pass — skipped (zero flow, valid) on authoritative-empty
+//      and near-static-mask intervals, where identity warp is
+//      the correct matte motion. Low Power bakes shed the flow
+//      + verify rungs under a distinct cache key (lp-shed).
 //   3. Stabilize at precompute: dropout repair (single/partial/
 //      double + held frames) -> median-of-3 -> bidirectional
 //      motion-compensated EMA, motion-adaptive + confidence-
@@ -245,6 +251,22 @@ enum PersonMaskEngine {
   /// (y-up vs pixel-row y-down) disagrees with mask rows on
   /// device — check with a vertical-motion warp test.
   static let flowSignY: Float = 1
+  /// Flow-skip / periodic-verify thresholds (perf pass
+  /// 2026-12-28). Deliberately NOT folded into Recipe.keyPart:
+  /// caches baked before them ran full optical flow and
+  /// per-sample semantic verification — a superset of this
+  /// work — so serving them stays quality-safe and upgrading
+  /// does not force a mass reprepare. The low-power shed IS
+  /// folded into the key (Recipe.lowPowerShed): a shed matte
+  /// is a subset and must never pose as the full recipe.
+  /// Sampled mean-abs mask diff (0...255, stride 4) at or
+  /// below which an interval is near-static: ~1 px of edge
+  /// motion at stored size, so zero flow warps identically.
+  static let flowSkipStaticDiff = 0.35
+  /// Semantic re-verification cadence while a take stays
+  /// instance-empty or at the 4-instance crowd cap (the first
+  /// such frame always verifies; see segmentFrame).
+  static let verifyIntervalSeconds = 1.0
 
   struct Recipe {
     var fps: Double
@@ -254,6 +276,25 @@ enum PersonMaskEngine {
     /// standard recipe's key string is byte-identical to before
     /// (540|960|1280) and existing caches stay valid.
     var maskShortEdge: Int = PersonMaskEngine.maskShortEdge
+    /// Baked under Low Power Mode shedding (no optical flow,
+    /// no semantic verify rung). Part of the cache key when
+    /// true — appended as a suffix so the full recipe's key
+    /// string stays byte-identical and existing full caches
+    /// keep hitting. Snapshotted by recipe() at prepare time
+    /// and held for the whole job: a mid-job Low Power flip
+    /// neither sheds a full bake nor upgrades a shed one
+    /// halfway (thermal pause still protects the device).
+    /// Readers fall back to the alternate shed/full cache
+    /// (provider/pin), so a flip between gate and render
+    /// degrades to the other matte, never to a dead end; a
+    /// later full prepare upgrades a shed cache in place.
+    var lowPowerShed: Bool = false
+    /// The same recipe with the shed flag flipped.
+    var shedAlternate: Recipe {
+      var copy = self
+      copy.lowPowerShed.toggle()
+      return copy
+    }
     var maskLongEdge: Int { maskShortEdge * 16 / 9 }
     var maskLongEdgeCap: Int { max(PersonMaskEngine.maskLongEdgeCap, maskLongEdge) }
     /// Encode ceiling scales with stored area: the 4 Mbps cap
@@ -282,6 +323,7 @@ enum PersonMaskEngine {
         + "|\(e.emaAlphaDisagree)"
         + "|\(e.flowSign)|\(e.flowSignY)"
         + "|\(e.bitrateFactor)|\(e.bitrateMin)|\(bitrateMax)"
+        + (lowPowerShed ? "|lp-shed" : "")
     }
   }
 
@@ -316,7 +358,12 @@ enum PersonMaskEngine {
       : clampedShortEdge >= 720 ? 20.0 : 30.0
     return Recipe(
       fps: min(requestedFps, fpsCap), quality: clampedQuality,
-      maskShortEdge: clampedShortEdge)
+      maskShortEdge: clampedShortEdge,
+      // Snapshot Low Power at recipe derivation: prepare bakes
+      // exactly this flag into the key, status/provider/pin
+      // derive the same flag while the mode holds, and their
+      // alternate-cache fallback covers a flip in between.
+      lowPowerShed: ProcessInfo.processInfo.isLowPowerModeEnabled)
   }
 
   /// Take-local source time for a composition time inside one
@@ -388,6 +435,16 @@ enum PersonMaskEngine {
       try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
     return directory
+  }
+
+  /// Cache directory for a take+recipe, or nil when the source
+  /// file cannot be stat'ed (cacheKey needs size+mtime).
+  private static func directory(
+    for url: URL, takeId: String, recipe: Recipe, create: Bool = false
+  ) -> URL? {
+    guard let key = cacheKey(for: url, takeId: takeId, recipe: recipe)
+    else { return nil }
+    return cacheDirectory(key: key, takeId: takeId, create: create)
   }
 
   /// Manifest + mask-file consistency (mirror:
@@ -523,11 +580,16 @@ enum PersonMaskEngine {
   /// Cancel an in-flight preparation for a take (no-op otherwise).
   static func cancel(takeUri: String, takeId: String = "", fps: Double, quality: String, maskShortEdge: Double = Double(PersonMaskEngine.maskShortEdge)) {
     let url = PersonMaskEngineSupport.resolveURL(takeUri)
-    guard let key = cacheKey(for: url, takeId: takeId, recipe: recipe(fps: fps, quality: quality, maskShortEdge: maskShortEdge)),
-      let box = job(for: key)
-    else { return }
-    box.cancel()
-    gate.cancel(id: box.id)
+    let recipe = recipe(fps: fps, quality: quality, maskShortEdge: maskShortEdge)
+    // Both shed variants: the job may have been claimed under
+    // the other Low Power state than this call derives.
+    for candidate in [recipe, recipe.shedAlternate] {
+      guard let key = cacheKey(for: url, takeId: takeId, recipe: candidate),
+        let box = job(for: key)
+      else { continue }
+      box.cancel()
+      gate.cancel(id: box.id)
+    }
   }
 
   /// Cancel every queued/running preparation for a take id.
@@ -564,10 +626,23 @@ enum PersonMaskEngine {
   static func pin(takeUri: String, takeId: String, fps: Double, quality: String, maskShortEdge: Double = Double(PersonMaskEngine.maskShortEdge)) -> Bool {
     let recipe = recipe(fps: fps, quality: quality, maskShortEdge: maskShortEdge)
     let url = PersonMaskEngineSupport.resolveURL(takeUri)
-    guard let key = cacheKey(for: url, takeId: takeId, recipe: recipe),
-      let directory = cacheDirectory(key: key, takeId: takeId, create: false),
-      readIndex(directory: directory) != nil
-    else { return false }
+    // Full matte first, shed as fallback — the same preference
+    // provider() serves, so the lease covers the directory
+    // actually read. Low Power may have flipped between the
+    // export gate's prepare and this pin; pinning the matte
+    // that exists beats failing the lease.
+    var directory: URL?
+    for candidate in recipe.lowPowerShed
+      ? [recipe.shedAlternate, recipe] : [recipe, recipe.shedAlternate]
+    {
+      if let dir = self.directory(for: url, takeId: takeId, recipe: candidate),
+        readIndex(directory: dir) != nil
+      {
+        directory = dir
+        break
+      }
+    }
+    guard let directory else { return false }
     pinsLock.lock()
     // Bounded registry: a pin leak must not grow this dictionary
     // (and block pruning) without limit. 64 concurrent pinned
@@ -587,14 +662,21 @@ enum PersonMaskEngine {
   static func unpin(takeUri: String, takeId: String, fps: Double, quality: String, maskShortEdge: Double = Double(PersonMaskEngine.maskShortEdge)) {
     let recipe = recipe(fps: fps, quality: quality, maskShortEdge: maskShortEdge)
     let url = PersonMaskEngineSupport.resolveURL(takeUri)
-    guard let key = cacheKey(for: url, takeId: takeId, recipe: recipe),
-      let directory = cacheDirectory(key: key, takeId: takeId, create: false)
-    else { return }
+    // Decrement whichever shed variant is actually pinned (pin
+    // may have chosen the alternate; Low Power may have flipped
+    // since). One unpin releases one pin.
+    let names = (recipe.lowPowerShed
+      ? [recipe.shedAlternate, recipe] : [recipe, recipe.shedAlternate]
+    ).compactMap {
+      self.directory(for: url, takeId: takeId, recipe: $0)?.lastPathComponent
+    }
     pinsLock.lock()
-    let name = directory.lastPathComponent
-    if let count = pinnedDirectories[name] {
-      if count <= 1 { pinnedDirectories.removeValue(forKey: name) }
-      else { pinnedDirectories[name] = count - 1 }
+    for name in names {
+      if let count = pinnedDirectories[name] {
+        if count <= 1 { pinnedDirectories.removeValue(forKey: name) }
+        else { pinnedDirectories[name] = count - 1 }
+        break
+      }
     }
     pinsLock.unlock()
     // Deferred eviction: whatever prune skipped while pinned
@@ -635,14 +717,32 @@ enum PersonMaskEngine {
 
   /// Status JSON: {"status":"ready"|"preparing"|"missing", ...}.
   static func statusJSON(takeUri: String, takeId: String = "", fps: Double, quality: String, maskShortEdge: Double = Double(PersonMaskEngine.maskShortEdge)) -> String {
-    let recipe = recipe(fps: fps, quality: quality, maskShortEdge: maskShortEdge)
-    let url = PersonMaskEngineSupport.resolveURL(takeUri)
-    guard let key = cacheKey(for: url, takeId: takeId, recipe: recipe),
-      let directory = cacheDirectory(key: key, takeId: takeId, create: false)
+    statusJSON(
+      recipe: recipe(fps: fps, quality: quality, maskShortEdge: maskShortEdge),
+      url: PersonMaskEngineSupport.resolveURL(takeUri), takeId: takeId)
+  }
+
+  /// Status for an already-derived recipe. prepare() reports
+  /// through this with its snapshotted recipe: re-deriving at
+  /// return time would read a Low Power flip during the bake
+  /// as "missing" for the matte that just landed.
+  private static func statusJSON(recipe: Recipe, url: URL, takeId: String) -> String {
+    guard cacheKey(for: url, takeId: takeId, recipe: recipe) != nil
     else {
       return personMaskJSONString(["status": "missing"])
     }
-    if let index = readIndex(directory: directory) {
+    // A shed (Low Power) request is satisfied by the full cache
+    // when one exists — no reason to bake a lesser matte. The
+    // reverse is NOT ready: a full request with only a shed
+    // cache must read missing so prepare upgrades it (provider()
+    // still serves the shed matte meanwhile, so preview never
+    // waits on the upgrade).
+    let readyCandidates = recipe.lowPowerShed
+      ? [recipe.shedAlternate, recipe] : [recipe]
+    for candidate in readyCandidates {
+      guard let directory = self.directory(for: url, takeId: takeId, recipe: candidate),
+        let index = readIndex(directory: directory)
+      else { continue }
       stampUsed(directory: directory)
       let videoURL = directory.appendingPathComponent("mask.mov")
       let bytes = (try? FileManager.default.attributesOfItem(atPath: videoURL.path))?[.size] as? NSNumber
@@ -663,7 +763,12 @@ enum PersonMaskEngine {
         "cached": true,
       ])
     }
-    if let box = job(for: key) {
+    // In-flight under either shed variant (Low Power may have
+    // flipped since the job was claimed).
+    for candidate in [recipe, recipe.shedAlternate] {
+      guard let candidateKey = cacheKey(for: url, takeId: takeId, recipe: candidate),
+        let box = job(for: candidateKey)
+      else { continue }
       return personMaskJSONString([
         "status": "preparing", "progress": box.progress, "stage": box.stage,
       ])
@@ -696,13 +801,24 @@ enum PersonMaskEngine {
     let recipe = recipe(fps: fps, quality: quality, maskShortEdge: maskShortEdge)
     let url = PersonMaskEngineSupport.resolveURL(takeUri)
     guard let key = cacheKey(for: url, takeId: takeId, recipe: recipe),
-      let directory = cacheDirectory(key: key, takeId: takeId, create: true)
+      let directory = cacheDirectory(key: key, takeId: takeId, create: false)
     else {
       recordFailure(takeId: takeId, reason: "cache-key-or-directory")
       progress(0, "failed")
       return nil
     }
-    if let index = readIndex(directory: directory) {
+    // Cache hit: the exact recipe, or — under Low Power — the
+    // full cache (never bake a shed matte over a full one). A
+    // full request with only a shed cache falls through and
+    // upgrades it; the shed directory stays for provider()
+    // until the full bake lands.
+    let hitCandidates = recipe.lowPowerShed
+      ? [recipe.shedAlternate, recipe] : [recipe]
+    for candidate in hitCandidates {
+      guard let candidateDirectory = self.directory(
+        for: url, takeId: takeId, recipe: candidate),
+        let index = readIndex(directory: candidateDirectory)
+      else { continue }
       // Verify the mask video itself, not just the manifest: a
       // truncated/corrupt mask.mov (crash, disk pressure, partial
       // restore) otherwise reports ready forever while every
@@ -711,27 +827,27 @@ enum PersonMaskEngine {
       let manifestDuration =
         (index["durationSeconds"] as? NSNumber)?.doubleValue ?? 0
       let maskAsset = AVURLAsset(
-        url: directory.appendingPathComponent("mask.mov"))
+        url: candidateDirectory.appendingPathComponent("mask.mov"))
       let maskDuration = (try? await maskAsset.load(.duration))?.seconds ?? 0
       if maskDuration.isFinite, maskDuration > 0,
         abs(maskDuration - manifestDuration) <= 1.0
       {
-        stampUsed(directory: directory)
+        stampUsed(directory: candidateDirectory)
         // Mask is on disk: no negative-cache entry (recorded
         // under any takeId form while it was missing/preparing)
         // may keep provider() returning nil for it.
         clearProviderMisses()
         progress(1, "cached")
-        return statusJSON(
-          takeUri: takeUri, takeId: takeId, fps: fps, quality: quality,
-          maskShortEdge: maskShortEdge)
+        return statusJSON(recipe: recipe, url: url, takeId: takeId)
       }
       try? FileManager.default.removeItem(
-        at: directory.appendingPathComponent("mask.mov"))
+        at: candidateDirectory.appendingPathComponent("mask.mov"))
       try? FileManager.default.removeItem(
-        at: directory.appendingPathComponent("index.json"))
+        at: candidateDirectory.appendingPathComponent("index.json"))
       invalidateProviders(takeId: takeId)
     }
+    try? FileManager.default.createDirectory(
+      at: directory, withIntermediateDirectories: true)
     if deferInLowPower && ProcessInfo.processInfo.isLowPowerModeEnabled {
       progress(0, "deferred-low-power")
       return nil
@@ -763,9 +879,7 @@ enum PersonMaskEngine {
           // clear as the other prepare success exits.
           clearProviderMisses()
           progress(1, "cached")
-          return statusJSON(
-            takeUri: takeUri, takeId: takeId, fps: fps, quality: quality,
-            maskShortEdge: maskShortEdge)
+          return statusJSON(recipe: recipe, url: url, takeId: takeId)
         }
         continue
       }
@@ -796,6 +910,20 @@ enum PersonMaskEngine {
       progress(0, "cancelled")
       return nil
     }
+    // A twin job under the other shed variant may have landed
+    // while this one queued on the gate: re-check the hit
+    // candidates before paying for a second bake.
+    for candidate in hitCandidates {
+      if let candidateDirectory = self.directory(
+        for: url, takeId: takeId, recipe: candidate),
+        readIndex(directory: candidateDirectory) != nil
+      {
+        gate.release()
+        clearProviderMisses()
+        progress(1, "cached")
+        return statusJSON(recipe: recipe, url: url, takeId: takeId)
+      }
+    }
     sweepCache(excluding: directory)
     let ok = await compute(
       url: url, takeId: takeId, directory: directory, recipe: recipe, box: box
@@ -819,9 +947,7 @@ enum PersonMaskEngine {
     // freshly baked mask reaching the compositor.
     clearProviderMisses()
     progress(1, "done")
-    return statusJSON(
-      takeUri: takeUri, takeId: takeId, fps: fps, quality: quality,
-      maskShortEdge: maskShortEdge)
+    return statusJSON(recipe: recipe, url: url, takeId: takeId)
   }
 
   // -- Compute pipeline --
@@ -994,6 +1120,22 @@ enum PersonMaskEngine {
     let ciContext = CIContext(options: [
       .useSoftwareRenderer: false, .cacheIntermediates: false,
     ])
+    // Per-job Vision lane: reused instance request + periodic-
+    // verify state, touched only on this serial compute loop
+    // (and every perform additionally holds
+    // personMaskVisionLock), so reuse is thread-safe by
+    // construction. The flow request cannot join the lane: its
+    // targeted image is bound at init with no public setter,
+    // so reusing it across buffer pairs would risk warping
+    // against a stale target — it stays per-call (computeFlow).
+    let lane = MaskVisionLane(
+      verifyEverySamples: max(
+        1, Int((recipe.fps * verifyIntervalSeconds).rounded())))
+    // Pooled flow-resolution buffers: previous + current are
+    // held simultaneously, the pool recycles the rest instead
+    // of an IOSurface allocation per sample.
+    let flowBufferPool = makeFlowBufferPool(
+      width: flowWidth, height: flowHeight)
     let zeroMask = [UInt8](repeating: 0, count: width * height)
     let zeroFlow = [Int8](repeating: 0, count: flowWidth * flowHeight * 2)
     let targetSamples = max(1, Int((durationSeconds * recipe.fps).rounded()))
@@ -1017,6 +1159,8 @@ enum PersonMaskEngine {
     var phaseCount = 0
     var sampleCount = 0
     var previousRaw: [UInt8]?
+    var previousAuthoritativeEmpty = false
+    var previousHeld = false
     var previousFlowBuffer: CVPixelBuffer?
     var lastProgressAt = Date.distantPast
     func report(_ value: Double, _ stage: String, force: Bool = false) {
@@ -1086,13 +1230,17 @@ enum PersonMaskEngine {
       // sample (no semantic verify rung) and no optical flow.
       // Invalid flow already degrades to no-flow EMA alpha +
       // alpha-blend midpoints, so the matte stays usable; the
-      // alternative is jetsam/thermal death mid-take.
-      let shedWork = ProcessInfo.processInfo.isLowPowerModeEnabled
+      // alternative is jetsam/thermal death mid-take. The shed
+      // decision is the recipe's snapshot (folded into the
+      // cache key), held for the whole job — not re-read per
+      // sample, so a mid-job flip cannot bake a half-shed
+      // matte under either key.
+      let shedWork = recipe.lowPowerShed
       let segmented = autoreleasepool {
         segmentFrame(
           pixelBuffer: pixelBuffer, request: request, quality: recipe.quality,
           ciContext: ciContext, width: width, height: height,
-          shedVerify: shedWork)
+          shedVerify: shedWork, lane: lane)
       }
       if let segmented {
         segmentationSources[segmented.source, default: 0] += 1
@@ -1104,13 +1252,34 @@ enum PersonMaskEngine {
         : autoreleasepool {
           downscaleBuffer(
             pixelBuffer, width: flowWidth, height: flowHeight,
-            ciContext: ciContext)
+            ciContext: ciContext, pool: flowBufferPool)
         }
       var forwardFlow = zeroFlow
       var backwardFlow = zeroFlow
       var forwardValid = false
       var backwardValid = false
-      if sampleCount > 0, let previousFlowBuffer, let flowBuffer {
+      // Flow skip: zero flow, marked VALID (identity warp,
+      // still-alpha EMA, midpoint = blend of near-identical
+      // masks) when the interval cannot move the matte —
+      // both sides authoritative-empty, or the mask itself is
+      // near-static (sampled diff <= flowSkipStaticDiff; a
+      // panning camera over a frame-static person is exactly
+      // this, and background flow would warp the mask wrongly).
+      // Never on held/fabricated samples or decode-gap slots:
+      // those keep invalid flow so cut/dropout logic sees the
+      // gap. The downscaled buffer is still produced above —
+      // the next interval may need it as its source.
+      let currentEmpty = segmented?.authoritativeEmpty ?? false
+      let skipFlow = !shedWork && sampleCount > 0 && due == 1
+        && !rawHeld && !previousHeld
+        && ((previousAuthoritativeEmpty && currentEmpty)
+          || (previousRaw.map {
+            sampledMeanAbsDiff($0, raw) <= flowSkipStaticDiff
+          } ?? false))
+      if skipFlow {
+        forwardValid = true
+        backwardValid = true
+      } else if sampleCount > 0, let previousFlowBuffer, let flowBuffer {
         if let flow = autoreleasepool(invoking: { computeFlow(
           from: previousFlowBuffer, to: flowBuffer,
           flowWidth: flowWidth, flowHeight: flowHeight,
@@ -1167,6 +1336,8 @@ enum PersonMaskEngine {
         sampleCount += 1
       }
       previousRaw = raw
+      previousAuthoritativeEmpty = currentEmpty
+      previousHeld = rawHeld
       previousFlowBuffer = flowBuffer
       report(Double(sampleCount) / Double(max(1, targetSamples)) * 0.55, "segmenting")
       if sampleCount >= targetSamples && pts >= durationSeconds - 1.0 / recipe.fps {
@@ -1454,6 +1625,9 @@ enum PersonMaskEngine {
       "sampleFps": recipe.fps,
       "bakedFps": bakedFps,
       "quality": recipe.quality,
+      // Baked under Low Power shedding (diagnostics; the shed
+      // flag itself lives in the cache directory key).
+      "lowPowerShed": recipe.lowPowerShed,
       // Which ladder rung produced the samples (instance /
       // instance+crowd-semantic / semantic / empty-verified…).
       "segmentationSources": segmentationSources,
@@ -1487,9 +1661,63 @@ enum PersonMaskEngine {
 
   /// One segmented sample: stored-size grayscale bytes plus
   /// which ladder rung produced them (index diagnostics).
+  /// `authoritativeEmpty` = this sample confidently has no
+  /// person (instance-empty, semantic-verified empty, or a
+  /// semantic matte with ~zero coverage) — the flow-skip and
+  /// coverage logic key off it; a held/fabricated sample is
+  /// never authoritative (caller sets that side).
   private struct SegmentedFrame {
     var bytes: [UInt8]
     var source: String
+    var authoritativeEmpty: Bool = false
+  }
+
+  /// Per-job Vision lane (serial compute loop only; every
+  /// perform also holds personMaskVisionLock). Holds the
+  /// reused person-instance request — creating it per sample
+  /// was pure allocation churn, and results are consumed
+  /// (bytes extracted) before the next perform overwrites
+  /// them — plus the periodic-verify state below. Stored as
+  /// AnyObject because the request type is iOS 17+ and the
+  /// lane itself must exist on older systems.
+  private final class MaskVisionLane {
+    var instanceRequest: AnyObject?
+    /// Samples between semantic re-verifications (~1 s).
+    let verifyEverySamples: Int
+    /// Consecutive instance-empty / crowd-cap samples in the
+    /// current run, and samples since the last verification
+    /// of each kind. The FIRST frame of a run always verifies;
+    /// a steady run re-verifies on the cadence, so a person
+    /// the instance rung systematically misses (or a 5th
+    /// person past the cap) is caught within ~1 s instead of
+    /// paying a semantic .accurate pass on every sample of an
+    /// empty room / steady crowd. While verified-empty the
+    /// coverage guard degrades the stage to the original
+    /// frame, so the bounded delay never erases anyone.
+    var emptyRun = 0
+    var crowdRun = 0
+    var sinceEmptyVerify = 0
+    var sinceCrowdVerify = 0
+    /// Verification found a person the instance rung missed:
+    /// it is blind on this footage, so verify EVERY empty
+    /// sample until the instance rung sees someone again.
+    var instanceBlind = false
+    /// Crowd verification added real area past the instance
+    /// union (someone IS truncated at the cap): verify every
+    /// crowd sample while the crowd persists.
+    var crowdTruncated = false
+    init(verifyEverySamples: Int) {
+      self.verifyEverySamples = max(1, verifyEverySamples)
+    }
+    /// A normal 1-3 instance frame ends both runs.
+    func resetRuns() {
+      emptyRun = 0
+      crowdRun = 0
+      sinceEmptyVerify = 0
+      sinceCrowdVerify = 0
+      instanceBlind = false
+      crowdTruncated = false
+    }
   }
 
   /// Vision on one raw frame → stored-size grayscale matte
@@ -1513,8 +1741,12 @@ enum PersonMaskEngine {
   ///            • 1–3 instances → instance matte alone.
   ///            • 4 instances (the API cap; a 5th person may
   ///              be truncated) → max(instance, semantic
-  ///              .accurate) so nobody is cut out of the union.
-  ///            • 0 instances → semantic .accurate verifies:
+  ///              .accurate) so nobody is cut out of the union,
+  ///              verified on the first crowd frame, then
+  ///              periodically (MaskVisionLane) — every frame
+  ///              only while truncation is proven.
+  ///            • 0 instances → semantic .accurate verifies on
+  ///              the first empty frame, then periodically:
   ///              real coverage wins (instance model missed),
   ///              otherwise authoritative empty.
   ///            • throw/no result → semantic .accurate.
@@ -1528,7 +1760,8 @@ enum PersonMaskEngine {
     ciContext: CIContext,
     width: Int,
     height: Int,
-    shedVerify: Bool = false
+    shedVerify: Bool = false,
+    lane: MaskVisionLane
   ) -> SegmentedFrame? {
     func semantic() -> [UInt8]? {
       semanticMaskBytes(
@@ -1538,31 +1771,73 @@ enum PersonMaskEngine {
     if quality == "auto", #available(iOS 17.0, *) {
       switch instanceMaskBytes(
         pixelBuffer: pixelBuffer, ciContext: ciContext,
-        width: width, height: height)
+        width: width, height: height, lane: lane)
       {
       case .mask(let bytes, let instanceCount):
-        if instanceCount >= 4, !shedVerify, let verified = semantic() {
-          return SegmentedFrame(
-            bytes: unionMasks(bytes, verified), source: "instance+crowd-semantic")
+        if instanceCount >= 4 {
+          lane.crowdRun += 1
+          lane.emptyRun = 0
+          lane.instanceBlind = false
+          let verifyDue = lane.crowdTruncated || lane.crowdRun == 1
+            || lane.sinceCrowdVerify >= lane.verifyEverySamples
+          if !shedVerify, verifyDue, let verified = semantic() {
+            lane.sinceCrowdVerify = 0
+            let union = unionMasks(bytes, verified)
+            // Proven truncation keeps per-sample verification;
+            // a union that adds nothing returns to the cadence.
+            lane.crowdTruncated =
+              maskArea(union) > maskArea(bytes) + 0.0005
+            return SegmentedFrame(
+              bytes: union, source: "instance+crowd-semantic")
+          }
+          lane.sinceCrowdVerify += 1
+          return SegmentedFrame(bytes: bytes, source: "instance-crowd")
         }
+        lane.resetRuns()
         return SegmentedFrame(bytes: bytes, source: "instance")
       case .empty:
-        if !shedVerify, let verified = semantic(),
-          maskArea(verified) > 0.0005
-        {
-          return SegmentedFrame(bytes: verified, source: "semantic-verify-empty")
+        lane.emptyRun += 1
+        lane.crowdRun = 0
+        lane.crowdTruncated = false
+        let verifyDue = lane.instanceBlind || lane.emptyRun == 1
+          || lane.sinceEmptyVerify >= lane.verifyEverySamples
+        if !shedVerify, verifyDue {
+          guard let verified = semantic() else {
+            // Transient failure: retry next sample, do not mark
+            // authoritative-empty or reset the cadence.
+            lane.sinceEmptyVerify = lane.verifyEverySamples
+            return SegmentedFrame(
+              bytes: [UInt8](repeating: 0, count: width * height),
+              source: "empty-unverified")
+          }
+          lane.sinceEmptyVerify = 0
+          if maskArea(verified) > 0.0005 {
+            lane.instanceBlind = true
+            return SegmentedFrame(
+              bytes: verified, source: "semantic-verify-empty")
+          }
+          lane.instanceBlind = false
+          return SegmentedFrame(
+            bytes: [UInt8](repeating: 0, count: width * height),
+            source: "empty-verified", authoritativeEmpty: true)
         }
+        lane.sinceEmptyVerify += 1
         return SegmentedFrame(
           bytes: [UInt8](repeating: 0, count: width * height),
-          source: "empty-verified")
+          source: "empty-instance", authoritativeEmpty: true)
       case .failed:
+        // Next empty/crowd frame verifies afresh: a failure
+        // breaks the run evidence the cadence relies on.
+        lane.emptyRun = 0
+        lane.crowdRun = 0
         break
       }
     }
     guard let bytes = semantic() else { return nil }
     return SegmentedFrame(
       bytes: bytes,
-      source: quality == "auto" ? "semantic-accurate-fallback" : "semantic-\(quality)")
+      source: quality == "auto" ? "semantic-accurate-fallback" : "semantic-\(quality)",
+      authoritativeEmpty: sampledCoverage(bytes) <= 0.0005)
   }
 
   private enum InstanceOutcome {
@@ -1572,19 +1847,28 @@ enum PersonMaskEngine {
   }
 
   /// Person-instance union matte for one frame (iOS 17+).
-  /// The request is created per sample: storing an iOS-17-only
-  /// request type would need availability-boxing, and request
-  /// creation is negligible next to inference. (The semantic
-  /// request stays reused — its fast tier is stateful.)
+  /// The request is reused per job via the lane (serial loop +
+  /// personMaskVisionLock; results are extracted to bytes
+  /// before the next perform, so nothing reads a stale
+  /// observation). Revision pinned once at creation.
   @available(iOS 17.0, *)
   private static func instanceMaskBytes(
     pixelBuffer: CVPixelBuffer,
     ciContext: CIContext,
     width: Int,
-    height: Int
+    height: Int,
+    lane: MaskVisionLane
   ) -> InstanceOutcome {
-    let request = VNGeneratePersonInstanceMaskRequest()
-    request.revision = VNGeneratePersonInstanceMaskRequestRevision1
+    let request: VNGeneratePersonInstanceMaskRequest
+    if let reused = lane.instanceRequest
+      as? VNGeneratePersonInstanceMaskRequest
+    {
+      request = reused
+    } else {
+      request = VNGeneratePersonInstanceMaskRequest()
+      request.revision = VNGeneratePersonInstanceMaskRequestRevision1
+      lane.instanceRequest = request
+    }
     let handler = VNImageRequestHandler(
       cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
     // Vision throws Swift errors for ordinary failures but can
@@ -1696,18 +1980,56 @@ enum PersonMaskEngine {
     return out
   }
 
+  /// Pool for flow-resolution downscale buffers (one per job).
+  /// Minimum count 2 = previous + current held at once; the
+  /// pool grows past that only while buffers are retained and
+  /// recycles them on release. Nil on failure — downscaleBuffer
+  /// falls back to a direct allocation.
+  private static func makeFlowBufferPool(
+    width: Int, height: Int
+  ) -> CVPixelBufferPool? {
+    guard width > 0, height > 0, width <= 1920, height <= 1920
+    else { return nil }
+    let poolAttributes: [String: Any] = [
+      kCVPixelBufferPoolMinimumBufferCountKey as String: 2
+    ]
+    let bufferAttributes: [String: Any] = [
+      kCVPixelBufferPixelFormatTypeKey as String:
+        kCVPixelFormatType_32BGRA,
+      kCVPixelBufferWidthKey as String: width,
+      kCVPixelBufferHeightKey as String: height,
+      kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+    ]
+    var pool: CVPixelBufferPool?
+    let status = CVPixelBufferPoolCreate(
+      nil, poolAttributes as CFDictionary,
+      bufferAttributes as CFDictionary, &pool)
+    guard status == kCVReturnSuccess else { return nil }
+    return pool
+  }
+
   private static func downscaleBuffer(
-    _ pixelBuffer: CVPixelBuffer, width: Int, height: Int, ciContext: CIContext
+    _ pixelBuffer: CVPixelBuffer, width: Int, height: Int,
+    ciContext: CIContext, pool: CVPixelBufferPool? = nil
   ) -> CVPixelBuffer? {
     guard width > 0, height > 0, width <= 1920, height <= 1920 else { return nil }
     var created: CVPixelBuffer?
-    let attributes: [String: Any] = [
-      kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
-    ]
-    let status = CVPixelBufferCreate(
-      nil, width, height, kCVPixelFormatType_32BGRA,
-      attributes as CFDictionary, &created)
-    guard status == kCVReturnSuccess, let buffer = created else { return nil }
+    if let pool {
+      // Pooled buffers are distinct while retained, so writing
+      // the current frame can never overwrite the previous
+      // frame the flow pair still reads.
+      CVPixelBufferPoolCreatePixelBuffer(nil, pool, &created)
+    }
+    if created == nil {
+      let attributes: [String: Any] = [
+        kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+      ]
+      let status = CVPixelBufferCreate(
+        nil, width, height, kCVPixelFormatType_32BGRA,
+        attributes as CFDictionary, &created)
+      guard status == kCVReturnSuccess else { return nil }
+    }
+    guard let buffer = created else { return nil }
     let image = CIImage(cvPixelBuffer: pixelBuffer)
     guard image.extent.width.isFinite, image.extent.height.isFinite,
       image.extent.width > 0, image.extent.height > 0
@@ -1727,6 +2049,11 @@ enum PersonMaskEngine {
   /// Optical flow from `source` to `target` at flow resolution,
   /// quantized to Int8 mask-pixel displacements (dx, dy pairs).
   /// Nil on any failure — callers fall back to alpha blending.
+  /// The request is created per call on purpose: the targeted
+  /// image is bound at init (VNTargetedImageRequest has no
+  /// public setter), so a reused request could warp against a
+  /// stale target once pooled buffers recycle. Only the
+  /// instance/semantic requests join the per-job lane.
   private static func computeFlow(
     from source: CVPixelBuffer,
     to target: CVPixelBuffer,
@@ -1812,6 +2139,27 @@ enum PersonMaskEngine {
       i += 4
     }
     return Double(sum) / Double(count * 255)
+  }
+
+  /// Stride-4 sampled mean-abs diff (0...255) for the
+  /// near-static flow skip: the decision only needs
+  /// ~1.0-vs-clearly-moving, and a full pass over a
+  /// 1080x1920 matte per sample would eat the saving.
+  /// Mismatched/empty inputs read as maximally different
+  /// (never skip on doubt).
+  private static func sampledMeanAbsDiff(
+    _ a: [UInt8], _ b: [UInt8]
+  ) -> Double {
+    guard a.count == b.count, !a.isEmpty else { return 255 }
+    var sum = 0
+    var count = 0
+    var i = 0
+    while i < a.count {
+      sum += abs(Int(a[i]) - Int(b[i]))
+      count += 1
+      i += 4
+    }
+    return Double(sum) / Double(count)
   }
 
   private static func meanAbsDiff(_ a: [UInt8], _ b: [UInt8]) -> Double {
@@ -2426,10 +2774,24 @@ enum PersonMaskEngine {
     let missGeneration = providerMissGeneration
     providersLock.unlock()
     let url = PersonMaskEngineSupport.resolveURL(takeUri)
-    guard let cacheKey = cacheKey(for: url, takeId: takeId, recipe: recipe),
-      let directory = cacheDirectory(key: cacheKey, takeId: takeId, create: false),
-      let created = PersonMaskProvider(directory: directory)
-    else {
+    // Full matte first, shed as fallback: a Low Power flip
+    // must not drop a baked matte to live segmentation, and a
+    // shed bake must not shadow a full one. Registered under
+    // the requested key, so per-frame calls stay on the
+    // in-memory path; preview and export run this same
+    // lookup, so they serve the same matte either way.
+    var found: (directory: URL, provider: PersonMaskProvider)?
+    for candidate in recipe.lowPowerShed
+      ? [recipe.shedAlternate, recipe] : [recipe, recipe.shedAlternate]
+    {
+      if let dir = self.directory(for: url, takeId: takeId, recipe: candidate),
+        let provider = PersonMaskProvider(directory: dir)
+      {
+        found = (dir, provider)
+        break
+      }
+    }
+    guard let (directory, created) = found else {
       providersLock.lock()
       if providerMissGeneration == missGeneration {
         if providerMisses.count > 64 { providerMisses.removeAll() }

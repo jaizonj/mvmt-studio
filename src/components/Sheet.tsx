@@ -1,4 +1,3 @@
-import { BlurView } from 'expo-blur';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Modal, Pressable, StyleSheet, Text, View, type LayoutChangeEvent } from 'react-native';
 import Animated, {
@@ -85,7 +84,10 @@ export function Sheet({ visible, onClose, title, children }: SheetProps) {
       <Animated.View
         onLayout={onSheetLayout}
         style={[styles.sheet, { paddingBottom: Math.max(insets.bottom, spacing.lg) }, sheetStyle]}>
-        <BlurView intensity={70} tint="dark" style={StyleSheet.absoluteFill} />
+        {/* No BlurView (perf): the sheet surface is opaque
+            colors.panel, so a full-sheet blur layer over it only
+            re-blurred a flat colour every frame of the spring —
+            the static panel background is the same look. */}
         <View style={styles.handle} />
         <View style={styles.header}>
           <Text style={styles.title}>{title}</Text>
