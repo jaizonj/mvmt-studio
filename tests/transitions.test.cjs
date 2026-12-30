@@ -4,8 +4,9 @@
  * Covers docs/TRANSITION-ENGINE.md §11 (unit half) and the showcase
  * contract in docs/TRANSITION-SHOWCASE.md:
  *  - catalog completeness: 18 classic + 14 music-native = 32, plus
- *    the 2 masked-native entries (34 shipped), plus the 20
- *    creative designed entries (54 total), every field sane;
+ *    the 2 masked-native entries, plus the 20 creative entries
+ *    (2026-12-26) and the 20 expansion entries (2026-12-29) —
+ *    74 total, all shipped, every field sane;
  *  - progress params at 0 / 0.5 / 1 for every entry (easing +
  *    envelope endpoints are identity — no bleed, no flicker);
  *  - duration + param clamping, handle clamping;
@@ -45,6 +46,7 @@ const {
   SHIPPED_TRANSITION_IDS,
   DESIGNED_TRANSITION_IDS,
   CREATIVE_TRANSITION_IDS,
+  EXPANSION_TRANSITION_IDS,
   isTransitionShipped,
   inertTransitionParams,
   transitionStatusNote,
@@ -78,8 +80,11 @@ const EXPECTED_CLASSIC = [
   'cross-dissolve', 'dip', 'whip-pan', 'zoom-blur', 'spin', 'slide', 'push',
   'wipe', 'iris', 'glitch', 'rgb-split', 'film-burn', 'light-leak',
   'morph-warp', 'kaleidoscope', 'pixelate', 'swirl', 'page-curl',
-  // Creative designed batch 2026-12-26, in catalog order.
+  // Creative batch 2026-12-26, in catalog order.
   'photo-polaroid', 'photo-stamp', 'photo-stack', 'torn-paper', 'sticker-peel',
+  // Expansion batch 2026-12-29, in catalog order.
+  'clock-wipe', 'blinds', 'checkerboard', 'heart-wipe', 'star-wipe',
+  'diagonal-slide', 'door-split', 'cube-fold', 'gradient-blur-wipe',
 ];
 const EXPECTED_MUSIC = [
   'beat-drop-zoom', 'bass-shake', 'lyric-swipe', 'strobe-cut', 'vinyl-spin',
@@ -87,6 +92,10 @@ const EXPECTED_MUSIC = [
   'tempo-ramp', 'flash-burst', 'split-wipe', 'shutter',
   'scribble-wipe', 'inset-zoom', 'chalk-sketch', 'ink-splash',
   'halftone-dissolve', 'mirror-shard', 'film-strip',
+  // Expansion batch 2026-12-29, in catalog order.
+  'stretch-squeeze', 'roll', 'bounce-drop', 'swing', 'zoom-rotate',
+  'tv-off', 'confetti-burst', 'bokeh-dissolve', 'smoke-dissolve',
+  'ripple', 'fisheye-warp',
 ];
 const EXPECTED_MASKED = [
   'occlusion-wipe', 'location-jump-cut',
@@ -100,21 +109,82 @@ const EXPECTED_CREATIVE = [
   'chalk-sketch', 'ink-splash', 'halftone-dissolve', 'neon-trace',
   'mirror-shard', 'film-strip', 'spray-stencil', 'echo-step-print',
 ];
+// Exact nativeParams per creative kind, audited 2026-12-29
+// against the TransitionCreative.swift param reads.
+const EXPECTED_CREATIVE_NATIVE = {
+  'outline-flash': ['flashes', 'glow', 'hue'],
+  'hearts-burst': ['count', 'spread', 'hue'],
+  'freeze-ghost': ['echoes', 'spacing', 'opacity'],
+  'scribble-wipe': ['direction', 'strokes', 'roughness'],
+  'clone-split': ['clones', 'spread', 'axis'],
+  'inset-zoom': ['zoom', 'origin', 'borderWidth'],
+  'silhouette': ['color', 'hold', 'feather'],
+  'photo-polaroid': ['tilt', 'shadow', 'flash'],
+  'photo-stamp': ['stamps', 'tilt', 'perforation'],
+  'photo-stack': ['cards', 'fan', 'direction'],
+  'torn-paper': ['direction', 'roughness', 'edgeWidth'],
+  'sticker-peel': ['corner', 'curl', 'gloss'],
+  'chalk-sketch': ['density', 'dust', 'invert'],
+  'ink-splash': ['droplets', 'spread', 'hue'],
+  'halftone-dissolve': ['dotSize', 'angle', 'contrast'],
+  'neon-trace': ['hue', 'glow', 'trail'],
+  'mirror-shard': ['shards', 'dispersion', 'rotation'],
+  'film-strip': ['frames', 'direction', 'sprockets'],
+  'spray-stencil': ['overspray', 'grain', 'hue'],
+  'echo-step-print': ['steps', 'spacing', 'fade'],
+};
+const EXPECTED_EXPANSION = [
+  'clock-wipe', 'blinds', 'checkerboard', 'heart-wipe',
+  'star-wipe', 'diagonal-slide', 'stretch-squeeze', 'roll',
+  'bounce-drop', 'swing', 'door-split', 'zoom-rotate', 'tv-off',
+  'confetti-burst', 'bokeh-dissolve', 'smoke-dissolve', 'ripple',
+  'fisheye-warp', 'cube-fold', 'gradient-blur-wipe',
+];
+// Exact generic param contract per expansion kind, audited
+// against the TransitionCreative.swift 2026-12-29 kernels:
+// each reads only a subset of count / spread / softness /
+// direction (intensity rides the universal descriptor field).
+// heart-wipe has no direction; diagonal-slide / roll /
+// door-split / fisheye-warp / cube-fold / gradient-blur-wipe
+// have no count.
+const EXPECTED_EXPANSION_NATIVE = {
+  'clock-wipe': ['direction', 'count', 'spread', 'softness'],
+  blinds: ['direction', 'count', 'spread', 'softness'],
+  checkerboard: ['direction', 'count', 'spread', 'softness'],
+  'heart-wipe': ['count', 'spread', 'softness'],
+  'star-wipe': ['direction', 'count', 'spread', 'softness'],
+  'diagonal-slide': ['direction', 'spread', 'softness'],
+  'stretch-squeeze': ['direction', 'count', 'spread', 'softness'],
+  roll: ['direction', 'spread', 'softness'],
+  'bounce-drop': ['direction', 'count', 'spread', 'softness'],
+  swing: ['direction', 'count', 'spread', 'softness'],
+  'door-split': ['direction', 'spread', 'softness'],
+  'zoom-rotate': ['direction', 'count', 'spread', 'softness'],
+  'tv-off': ['direction', 'count', 'spread', 'softness'],
+  'confetti-burst': ['direction', 'count', 'spread', 'softness'],
+  'bokeh-dissolve': ['direction', 'count', 'spread', 'softness'],
+  'smoke-dissolve': ['direction', 'count', 'spread', 'softness'],
+  ripple: ['direction', 'count', 'spread', 'softness'],
+  'fisheye-warp': ['direction', 'spread', 'softness'],
+  'cube-fold': ['direction', 'spread', 'softness'],
+  'gradient-blur-wipe': ['direction', 'spread', 'softness'],
+};
 
 // ---------------------------------------------------------------------------
 // Catalog completeness
 // ---------------------------------------------------------------------------
 
-test('catalog: 34 shipped entries plus 20 creative designed (54 total)', () => {
+test('catalog: 74 shipped entries (32 classic + 32 music + 10 masked)', () => {
   const byFamily = (family) => TRANSITION_CATALOG.filter((e) => e.family === family).map((e) => e.id);
   assert.deepEqual(byFamily('classic'), EXPECTED_CLASSIC);
   assert.deepEqual(byFamily('music'), EXPECTED_MUSIC);
   assert.deepEqual(byFamily('masked'), EXPECTED_MASKED);
   assert.deepEqual([...CREATIVE_TRANSITION_IDS], EXPECTED_CREATIVE);
-  assert.equal(TRANSITION_CATALOG.length, 54);
+  assert.deepEqual([...EXPANSION_TRANSITION_IDS], EXPECTED_EXPANSION);
+  assert.equal(TRANSITION_CATALOG.length, 74);
   const ids = TRANSITION_CATALOG.map((e) => e.id);
   assert.equal(new Set(ids).size, ids.length, 'ids are unique');
-  assert.equal(TRANSITION_BY_ID.size, 54);
+  assert.equal(TRANSITION_BY_ID.size, 74);
   for (const id of ids) assert.equal(getTransition(id).id, id);
   assert.throws(() => getTransition('nope'));
   assert.equal(isTransitionId('whip-pan'), true);
@@ -176,22 +246,20 @@ test('catalog: every entry is complete and internally consistent', () => {
   }
 });
 
-test('catalog: 34 shipped + 20 designed (kernel+routing audited); legacy kinds alias', () => {
-  // 2026-12-24 audit: core 15 + occlusion/location in
-  // Transitions.swift, creative 15 in TransitionCreative.swift,
-  // all routed via transitionInStyleKind. Status must stay
-  // truthful: a kind without a routed kernel flips to 'designed'
-  // and this count changes with it. 2026-12-26: flash-burst /
-  // split-wipe are designed entries reusing the strobe /
-  // mask-wipe kernels (exact nativeParams) pending the native
-  // kind alias — picker badges PREVIEW + fallback disclosed.
+test('catalog: all 74 shipped (kernel+routing audited); legacy kinds alias', () => {
+  // Audits: 2026-12-24/26 core 15 + occlusion/location +
+  // flash-burst/split-wipe in Transitions.swift, creative 15 in
+  // TransitionCreative.swift, all routed via
+  // transitionInStyleKind. 2026-12-29: the 20 creative kinds
+  // flipped designed → shipped (kernels + routes audited,
+  // nativeParams below) and the 20 expansion kinds landed
+  // shipped. Status must stay truthful: a kind without a
+  // routed kernel flips to 'designed' and these counts change
+  // with it.
   const shipped = TRANSITION_CATALOG.filter((e) => e.kernelStatus === 'shipped').map((e) => e.id);
-  assert.equal(shipped.length, 34);
+  assert.equal(shipped.length, 74);
   assert.deepEqual([...SHIPPED_TRANSITION_IDS].sort(), [...shipped].sort());
-  // Creative batch: designed until Swift kernels + routing are
-  // audited. Flipping one to shipped must update this list, its
-  // nativeParams, and the Auto eligibility count below together.
-  assert.deepEqual([...DESIGNED_TRANSITION_IDS], EXPECTED_CREATIVE);
+  assert.deepEqual([...DESIGNED_TRANSITION_IDS], []);
   for (const e of TRANSITION_CATALOG) {
     assert.equal(isTransitionShipped(e.id), e.kernelStatus === 'shipped', e.id);
   }
@@ -227,35 +295,93 @@ test('catalog: 34 shipped + 20 designed (kernel+routing audited); legacy kinds a
     'lyric-swipe': ['followLyric'],
     'location-jump-cut': ['holdPerson'],
   });
-  // Designed kinds: no native params read yet, so every catalog
-  // param is inert (picker exposes none) and the fallback is a
-  // shipped kind the PREVIEW note discloses by name.
+  // Creative kinds (shipped 2026-12-29): nativeParams is exactly
+  // the audited Swift read set, so no catalog param is inert and
+  // no PREVIEW note remains — masked kinds disclose only their
+  // whole-frame degradation via renderNote.
   for (const id of EXPECTED_CREATIVE) {
     const def = getTransition(id);
-    assert.deepEqual(def.nativeParams, [], `${id}: no native params yet`);
-    assert.deepEqual(
-      inertTransitionParams(def),
-      def.params.map((param) => param.key),
-      `${id}: all params inert until kernel ships`,
-    );
+    assert.equal(def.kernelStatus, 'shipped', id);
+    assert.deepEqual(def.nativeParams, EXPECTED_CREATIVE_NATIVE[id], `${id}: nativeParams audited`);
+    assert.deepEqual(inertTransitionParams(def), [], `${id}: no inert params`);
     assert.ok(isTransitionShipped(def.fallbackId), `${id}: fallback shipped`);
-    assert.equal(
-      transitionStatusNote(def),
-      `Preview — renders as ${getTransition(def.fallbackId).name} until its kernel ships.`,
-      `${id}: PREVIEW note discloses fallback`,
-    );
+    assert.equal(transitionStatusNote(def), def.renderNote, `${id}: no PREVIEW note`);
     assert.ok(def.params.length >= 2, `${id}: param contract present`);
+  }
+  // Expansion kinds (2026-12-29): shipped, catalog params +
+  // nativeParams are exactly the generic count / spread /
+  // softness / direction subset the Swift kernel reads (no
+  // per-kind key names, no catalog intensity), fallback
+  // shipped, no PREVIEW note.
+  for (const id of EXPECTED_EXPANSION) {
+    const def = getTransition(id);
+    assert.equal(def.kernelStatus, 'shipped', id);
+    assert.deepEqual(def.nativeParams, EXPECTED_EXPANSION_NATIVE[id], `${id}: nativeParams audited`);
+    assert.deepEqual(
+      def.params.map((param) => param.key),
+      EXPECTED_EXPANSION_NATIVE[id],
+      `${id}: catalog params are the generic contract`,
+    );
+    for (const param of def.params) {
+      assert.ok(
+        ['count', 'spread', 'softness', 'direction'].includes(param.key),
+        `${id}: ${param.key} is a generic key`,
+      );
+      if (param.key === 'spread' || param.key === 'softness') {
+        assert.deepEqual([param.min, param.max], [0, 1], `${id}.${param.key}: 0..1`);
+      }
+    }
+    assert.deepEqual(inertTransitionParams(def), [], `${id}: no inert params`);
+    assert.ok(isTransitionShipped(def.fallbackId), `${id}: fallback shipped`);
+    assert.equal(transitionStatusNote(def), def.renderNote, `${id}: no PREVIEW note`);
+    assert.ok(def.params.length >= 2, `${id}: param contract present`);
+  }
+  // Direction vocabularies match what each kernel branches on:
+  // non-travel enums reach the kernel verbatim, travel kinds
+  // use the universal left/right/up/down control, and
+  // confetti defaults to a centre burst.
+  const directionOf = (id) => getTransition(id).params.find((param) => param.key === 'direction');
+  assert.deepEqual(directionOf('clock-wipe').options, ['clockwise', 'counter']);
+  assert.equal(directionOf('clock-wipe').default, 'clockwise');
+  assert.deepEqual(directionOf('blinds').options, ['horizontal', 'vertical']);
+  assert.deepEqual(directionOf('tv-off').options, ['horizontal', 'vertical']);
+  assert.deepEqual(directionOf('confetti-burst').options, ['center', 'left', 'right', 'up', 'down']);
+  assert.equal(directionOf('confetti-burst').default, 'center');
+  assert.equal(directionOf('heart-wipe'), undefined, 'heart-wipe reads no direction');
+  for (const id of ['checkerboard', 'star-wipe', 'diagonal-slide', 'stretch-squeeze',
+    'roll', 'bounce-drop', 'swing', 'door-split', 'zoom-rotate', 'bokeh-dissolve',
+    'smoke-dissolve', 'ripple', 'fisheye-warp', 'cube-fold', 'gradient-blur-wipe']) {
+    assert.deepEqual(directionOf(id).options, ['left', 'right', 'up', 'down'], `${id}: travel direction`);
+    assert.equal(directionOf(id).default, 'left', `${id}: universal default`);
+  }
+  // Count defaults/ranges are the kernels' own clamp + default
+  // (spot-check the kinds whose count is not a plain tally).
+  const countOf = (id) => getTransition(id).params.find((param) => param.key === 'count');
+  assert.deepEqual(
+    [countOf('clock-wipe').label, countOf('clock-wipe').min, countOf('clock-wipe').max, countOf('clock-wipe').default],
+    ['Dial ticks', 0, 24, 12],
+  );
+  assert.deepEqual(
+    [countOf('confetti-burst').min, countOf('confetti-burst').max, countOf('confetti-burst').default],
+    [20, 220, 90],
+  );
+  assert.deepEqual(
+    [countOf('tv-off').min, countOf('tv-off').max, countOf('tv-off').default],
+    [8, 80, 40],
+  );
+  for (const id of ['diagonal-slide', 'roll', 'door-split', 'fisheye-warp', 'cube-fold', 'gradient-blur-wipe']) {
+    assert.equal(countOf(id), undefined, `${id}: kernel reads no count`);
   }
   // Conditional kinds disclose; plain kinds need no note.
   assert.match(transitionStatusNote(getTransition('occlusion-wipe')), /person/);
   assert.match(transitionStatusNote(getTransition('location-jump-cut')), /background/);
   assert.equal(transitionStatusNote(getTransition('wipe')), undefined);
   // Scored-Auto eligibility is the shipped set (crossfade
-  // spelling) — designed kinds are never scorer picks; the
+  // spelling) — all 74 kinds since 2026-12-29; the
   // per-boundary rotation is a shipped subset.
-  assert.equal(AUTO_DEFAULT_KINDS.length, 34);
-  for (const id of EXPECTED_CREATIVE) {
-    assert.ok(!AUTO_DEFAULT_KINDS.includes(id), `${id} not scorer-eligible`);
+  assert.equal(AUTO_DEFAULT_KINDS.length, 74);
+  for (const id of [...EXPECTED_CREATIVE, ...EXPECTED_EXPANSION]) {
+    assert.ok(AUTO_DEFAULT_KINDS.includes(id), `${id} scorer-eligible`);
   }
   assert.ok(AUTO_DEFAULT_KINDS.includes('crossfade'));
   assert.ok(!AUTO_DEFAULT_KINDS.includes('cross-dissolve'));
@@ -1409,7 +1535,7 @@ test('preview parity: every catalog kind reaches the preview request + native ro
   assert.match(moduleSwift, /avTry \{ videoComposition\.instructions = instructions \}/,
     'instructions reassigned after final field mutation (copy-on-set)');
 
-  assert.equal(TRANSITION_CATALOG.length, 54);
+  assert.equal(TRANSITION_CATALOG.length, 74);
   for (const entry of TRANSITION_CATALOG) {
     const edl = makeEdl([
       { id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 180 },

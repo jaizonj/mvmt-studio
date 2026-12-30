@@ -1,6 +1,7 @@
 import type {
   CompositeClipBackground,
   CompositeClipInput,
+  CompositeClipVideoEffect,
   CompositeRequest,
   ResolvedLookParams,
 } from '../../modules/mvmt-compositor/src/index';
@@ -42,6 +43,18 @@ import {
   sanitizeBeatGrid,
   type BeatGrid,
 } from './beatGrid';
+import {
+  getVideoEffectDef,
+  resolveVideoEffects,
+  sanitizeVideoEffects,
+  type ResolvedVideoEffect,
+  type VideoEffectInstance,
+} from './videoEffects';
+// Type-only: autoEffects.ts imports values from this module, so a
+// runtime import back would cycle. The placement stack's runtime
+// sanitisation (preset-id validation, cap) lives at the trust
+// boundary in persistence.ts; layout only carries the stack.
+import type { AutoPlacement } from './autoEffects';
 
 export type { BeatGrid } from './beatGrid';
 
@@ -152,9 +165,11 @@ export interface EdlSegment {
    * take's person effect; null = explicit NONE on this cut (the
    * take's effect is suppressed here, plate otherwise as
    * resolved); a config = this cut's effect. A config renders
-   * over the exact original room plate (kind 'blurred',
-   * blurAmount 0, dimAmount 0) — outline effects never replace
-   * the background. `maskEnabled: false` still suppresses
+   * over the resolved plate (poster/ambient/yours) — only
+   * `outlineOnly: true` forces the exact original room plate
+   * (kind 'blurred', blurAmount 0, dimAmount 0); a config with
+   * no plate to resolve (legacy orphan) keeps the room.
+   * `maskEnabled: false` still suppresses
    * everything on the cut. Carried by layoutSegments /
    * validateEdl / persistence and honoured by
    * edlToCompositeRequest (preview = export, one builder).
@@ -198,6 +213,25 @@ export interface EdlSegment {
    * maskRequiredTakeIds includes it so its mask is prepared.
    */
   cloneTakeId?: string;
+  /**
+   * Per-cut video effects stack (CapCut-style sustained /
+   * animation effects; catalog + instance contract in
+   * src/lib/videoEffects.ts). Whole-frame effects over the staged
+   * clip — they need NO person mask, so they never add the take
+   * to maskRequiredTakeIds and render on masked and unmasked cuts
+   * alike (`maskEnabled: false` suppresses the plate/effect
+   * layer, not these). Windows are cut-local TIMELINE frames
+   * (startOffsetFrames from the cut start; absent = catalog
+   * anchor, absent duration = catalog default / whole cut).
+   * Absent = no effects (legacy cuts store and request
+   * byte-identically; an empty stack is never stored — layout
+   * drops it back to absent). Carried by layoutSegments (copied,
+   * explicit offsets clamped into the cut) / validateEdl /
+   * editModes splits / persistence and honoured by
+   * edlToCompositeRequest, the one preview=export request
+   * builder.
+   */
+  videoEffects?: VideoEffectInstance[];
 }
 
 /** The per-cut mask fields forwarded to the take-background
@@ -274,6 +308,61 @@ export function sanitizeBackgroundOpacity(value: unknown): number | undefined {
  */
 export function sanitizeCloneTakeId(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+/**
+ * Sanitised per-cut video effects stack: the catalog sanitiser
+ * (src/lib/videoEffects.ts — unknown kinds dropped, params
+ * completed/clamped, duplicate ids keep the first, capped per
+ * cut) plus the EDL-level rules: absent/junk/empty reads as
+ * absent (undefined — a legacy cut stores and requests
+ * byte-identically, an empty stack is never stored), the result
+ * is always a fresh copy (instances and params cloned, so layout
+ * never aliases the caller's objects), and an explicit
+ * `startOffsetFrames` clamps into the cut when its timeline
+ * length is known — an offset at/past the cut end would never
+ * start, so it lands on the last frame instead of silently
+ * vanishing after a trim/split. Anchor-default windows (no
+ * explicit offset) are untouched: they re-resolve against
+ * whatever length the cut ends up. The single sanitisation
+ * point — layout, validation and the request builder all read
+ * the field through here (persistence reads the catalog
+ * sanitiser directly; hydration doesn't know the laid-out
+ * timeline length, layout clamps on the next commit).
+ */
+export function sanitizeSegmentVideoEffects(
+  value: unknown,
+  timelineDurationFrames?: number,
+): VideoEffectInstance[] | undefined {
+  const clean = sanitizeVideoEffects(value);
+  if (clean.length === 0) return undefined;
+  if (
+    timelineDurationFrames === undefined ||
+    !Number.isFinite(timelineDurationFrames) ||
+    timelineDurationFrames < 1
+  ) {
+    return clean;
+  }
+  const maxOffset = Math.floor(timelineDurationFrames) - 1;
+  return clean.map((effect) =>
+    effect.startOffsetFrames !== undefined && effect.startOffsetFrames > maxOffset
+      ? { ...effect, startOffsetFrames: maxOffset }
+      : effect,
+  );
+}
+
+/**
+ * Carried Auto placement stack for a layout rebuild: a fresh copy
+ * (array + entries) when the base EDL carries placements, absent
+ * when it carries none/an empty stack (legacy byte-identical).
+ * Structural only — preset-id validation and the 24 cap are
+ * hydration's job (persistence.ts); layout is internal and must
+ * not drop a placement the editor just recorded.
+ */
+function carriedAutoPlacements(base: Edl): AutoPlacement[] | undefined {
+  const placements = base.autoPlacements;
+  if (!Array.isArray(placements) || placements.length === 0) return undefined;
+  return placements.map((placement) => ({ ...placement }));
 }
 
 /**
@@ -812,6 +901,20 @@ export interface Edl {
   /** Sum of segment durations; kept explicit and checked by validateEdl. */
   totalFrames: number;
   audio: EdlAudio;
+  /**
+   * Recorded Auto placements (src/lib/autoEffects.ts): which vibe
+   * preset was applied to which timeline frames, stacking in
+   * apply order. Bookkeeping for labelling / re-applying scoped
+   * vibes — the placements' effects already live on the segments
+   * (transitionIn / maskEffect), so rendering never reads this.
+   * Absent = no scoped placements recorded (legacy EDLs hydrate
+   * and store byte-identically; an empty stack is never stored).
+   * Carried by layoutSegments (copied; every rebuild through
+   * layout — validate, rhythm modes, keyframe speeds, editor
+   * commits — keeps it), sanitised at hydration in
+   * persistence.ts (known presets only, capped at 24).
+   */
+  autoPlacements?: AutoPlacement[];
 }
 
 /** Measured facts about one source asset (from native inspectAsset). */
@@ -985,6 +1088,7 @@ export function layoutSegments(
     outlineOnly?: boolean;
     backgroundOpacity?: number;
     cloneTakeId?: string;
+    videoEffects?: VideoEffectInstance[];
   }[],
   base: Edl,
 ): Edl {
@@ -1000,6 +1104,7 @@ export function layoutSegments(
         outlineOnly: _rawOutlineOnly,
         backgroundOpacity: _rawBackgroundOpacity,
         cloneTakeId: _rawCloneTakeId,
+        videoEffects: _rawVideoEffects,
         ...rest
       } = p;
       // The first segment has no entry boundary — its transition
@@ -1025,6 +1130,14 @@ export function layoutSegments(
       // (incl. explicit 1) and a take id round-trip.
       const backgroundOpacity = sanitizeBackgroundOpacity(_rawBackgroundOpacity);
       const cloneTakeId = sanitizeCloneTakeId(_rawCloneTakeId);
+      // Per-cut video effects ride layout the same way: absent/
+      // junk/empty store nothing, a stack is copied (never
+      // aliased) with explicit window offsets clamped into this
+      // cut's timeline length.
+      const videoEffects = sanitizeSegmentVideoEffects(
+        _rawVideoEffects,
+        segmentTimelineDurationFrames({ ...rest, timelineStartFrame: 0 }),
+      );
       const segment: EdlSegment = {
         ...rest,
         ...(transitionIn ? { transitionIn } : {}),
@@ -1034,12 +1147,23 @@ export function layoutSegments(
         ...(outlineOnly ? { outlineOnly } : {}),
         ...(backgroundOpacity !== undefined ? { backgroundOpacity } : {}),
         ...(cloneTakeId ? { cloneTakeId } : {}),
+        ...(videoEffects ? { videoEffects } : {}),
         timelineStartFrame: cursor,
       };
       cursor += segmentTimelineDurationFrames(segment);
       return segment;
     });
-  return { ...base, segments, totalFrames: cursor };
+  // The Auto placement stack rides every layout rebuild (copied,
+  // never aliased; absent/empty stays absent so a legacy EDL
+  // round-trips byte-identically).
+  const autoPlacements = carriedAutoPlacements(base);
+  const { autoPlacements: _basePlacements, ...baseRest } = base;
+  return {
+    ...baseRest,
+    segments,
+    totalFrames: cursor,
+    ...(autoPlacements ? { autoPlacements } : {}),
+  };
 }
 
 export interface EdlValidation {
@@ -1073,6 +1197,7 @@ export function validateEdl(edl: Edl, assets: AssetMeasure[]): EdlValidation {
     outlineOnly?: boolean;
     backgroundOpacity?: number;
     cloneTakeId?: string;
+    videoEffects?: VideoEffectInstance[];
   }[] = [];
 
   for (const segment of edl.segments) {
@@ -1112,6 +1237,10 @@ export function validateEdl(edl: Edl, assets: AssetMeasure[]): EdlValidation {
     // Opacity override + clone source ride validation too.
     const backgroundOpacity = sanitizeBackgroundOpacity(segment.backgroundOpacity);
     const cloneTakeId = sanitizeCloneTakeId(segment.cloneTakeId);
+    // Per-cut video effects ride validation too (copied;
+    // layoutSegments clamps explicit offsets into the clamped
+    // cut's timeline length on the way through).
+    const videoEffects = sanitizeSegmentVideoEffects(segment.videoEffects);
     kept.push({
       id: segment.id,
       takeId: segment.takeId,
@@ -1126,6 +1255,7 @@ export function validateEdl(edl: Edl, assets: AssetMeasure[]): EdlValidation {
       ...(outlineOnly ? { outlineOnly } : {}),
       ...(backgroundOpacity !== undefined ? { backgroundOpacity } : {}),
       ...(cloneTakeId ? { cloneTakeId } : {}),
+      ...(videoEffects ? { videoEffects } : {}),
     });
   }
 
@@ -1253,6 +1383,9 @@ export function edlWithKeyframeSpeeds(
       ...(sanitizeCloneTakeId(segment.cloneTakeId)
         ? { cloneTakeId: sanitizeCloneTakeId(segment.cloneTakeId) }
         : {}),
+      ...(sanitizeSegmentVideoEffects(segment.videoEffects)
+        ? { videoEffects: sanitizeSegmentVideoEffects(segment.videoEffects) }
+        : {}),
     };
   });
   return layoutSegments(partials, edl);
@@ -1334,6 +1467,131 @@ export function outlinePlateBackground(
   };
 }
 
+/**
+ * Resolved video-effect params → the bridge's numeric dictionary
+ * (JSON), driven by the catalog param specs
+ * (src/lib/videoEffects.ts) and the VideoEffects.swift header
+ * contract — enum params cannot cross as strings:
+ * - number params ride by name, clamped by the catalog sanitiser;
+ * - boolean params ride as 1/0;
+ * - `direction` enums encode as the `direction` SIGN: +1 = the
+ *   catalog default direction for the kind (spin clockwise,
+ *   slide-in from the left, slide-out to the right), -1 =
+ *   reversed. Compass directions (left/right/up/down) also emit
+ *   `vertical` (1 for up/down, 0 for left/right — Swift reads
+ *   `vertical > 0.5` for the axis); the sign follows screen
+ *   polarity relative to the default, so slide-in up is +1
+ *   vertical (from the top, like from the left) and slide-out
+ *   down is +1 vertical (to the bottom, like to the right).
+ *   whip-move additionally emits `angle` (radians) for vertical
+ *   whips — its kernel rotates the whip axis by `angle` and does
+ *   not read direction/vertical yet;
+ * - ken-burns `mode` in/out encodes as the same direction sign
+ *   (+1 pushing in, -1 pulling out — the kernel's `dir`);
+ * - `axis` enums (rgb-split / stretch / squeeze) and mirror-split
+ *   `mode` encode as `vertical`: 1 vertical/top-bottom, 0
+ *   horizontal/left-right, 0.5 diagonal/quad (no Swift axis
+ *   support yet — 0.5 is not > 0.5, so those render on the
+ *   horizontal/default axis until a kernel reads them);
+ * - every remaining enum (curve / colour / palette / mode)
+ *   encodes as its catalog option index under its own key —
+ *   lossless, and unknown params are ignored natively until a
+ *   kernel reads them.
+ * Exported for tests; the request builder is the only caller.
+ */
+export function videoEffectParamsJson(effect: ResolvedVideoEffect): string {
+  const def = getVideoEffectDef(effect.kind);
+  const params: Record<string, number> = {};
+  const polarity = (value: string): number =>
+    value === 'right' || value === 'down' ? 1 : -1;
+  for (const spec of def.params) {
+    const value = effect.params[spec.key];
+    if (spec.kind === 'number') {
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        params[spec.key] = value;
+      }
+      continue;
+    }
+    if (spec.kind === 'boolean') {
+      params[spec.key] = value === true ? 1 : 0;
+      continue;
+    }
+    // Enum: resolved params always carry a legal option (the
+    // catalog sanitiser defaults anything else).
+    const option = typeof value === 'string' ? value : String(spec.default);
+    const options = spec.options ?? [];
+    if (spec.key === 'direction') {
+      const compass = options.every((o) =>
+        ['left', 'right', 'up', 'down'].includes(o),
+      );
+      if (compass) {
+        params.direction = polarity(option) * polarity(String(spec.default));
+        params.vertical = option === 'up' || option === 'down' ? 1 : 0;
+        if (effect.kind === 'whip-move' && params.vertical === 1) {
+          params.angle = Math.PI / 2;
+        }
+      } else {
+        // clockwise/counter: default is +1, the other way -1.
+        params.direction = option === spec.default ? 1 : -1;
+      }
+    } else if (
+      spec.key === 'mode' &&
+      options.length === 2 &&
+      options.includes('in') &&
+      options.includes('out')
+    ) {
+      // ken-burns push-in / pull-back rides the direction sign.
+      params.direction = option === spec.default ? 1 : -1;
+    } else if (spec.key === 'axis' || (spec.key === 'mode' && options.includes('left-right'))) {
+      params.vertical =
+        option === 'vertical' || option === 'top-bottom'
+          ? 1
+          : option === 'diagonal' || option === 'quad'
+            ? 0.5
+            : 0;
+      if (spec.key === 'mode') params.mode = options.indexOf(option);
+    } else {
+      params[spec.key] = options.indexOf(option);
+    }
+  }
+  return JSON.stringify(params);
+}
+
+/**
+ * A segment's video effects resolved for the bridge: catalog
+ * windows resolved against the segment's TIMELINE length (a
+ * slowed cut's effects span its stretched timeline, matching
+ * what plays), frames converted to clip-local seconds at the
+ * project fps. Effects whose window starts at/past the cut end
+ * never play and drop; absent/junk/empty = undefined, so the
+ * clip carries no `videoEffects` key and legacy requests stay
+ * byte-identical. Whole-frame effects — no person mask needed
+ * (maskRequiredTakeIds deliberately never reads this).
+ */
+export function compositeVideoEffectsForSegment(
+  segment: EdlSegment,
+  fps: number,
+): CompositeClipVideoEffect[] | undefined {
+  const instances = sanitizeSegmentVideoEffects(segment.videoEffects);
+  if (!instances) return undefined;
+  const timelineFrames = segmentTimelineDurationFrames(segment);
+  const resolved = resolveVideoEffects(instances, timelineFrames).filter(
+    (effect) =>
+      effect.startOffsetFrames < timelineFrames &&
+      effect.durationFrames !== null &&
+      effect.durationFrames > 0,
+  );
+  if (resolved.length === 0) return undefined;
+  return resolved.map((effect) => ({
+    kind: effect.kind,
+    intensity: effect.intensity,
+    startOffsetSeconds: framesToSeconds(effect.startOffsetFrames, fps),
+    durationSeconds: framesToSeconds(effect.durationFrames as number, fps),
+    seed: effect.seed,
+    paramsJson: videoEffectParamsJson(effect),
+  }));
+}
+
 export function edlToCompositeRequest(
   edl: Edl,
   takeUri: (takeId: string) => string | undefined,
@@ -1392,12 +1650,14 @@ export function edlToCompositeRequest(
      * opposite of what the cut says.
      *
      * The segment's per-cut mask effect / outline flag ride as
-     * the third argument (CutMaskOverride, sanitised): a
-     * maskEffect config or outlineOnly forces the exact
-     * original-room plate (kind 'blurred', blur 0, dim 0) with
-     * render = the cut effect (or the take's effect when
-     * inheriting), and maskEffect null suppresses the take's
-     * effect on this cut. The builder enforces all of it itself
+     * the third argument (CutMaskOverride, sanitised): ONLY
+     * outlineOnly forces the exact original-room plate (kind
+     * 'blurred', blur 0, dim 0); a maskEffect config without it
+     * renders over the resolved plate (legacy orphan with no
+     * plate keeps the room), render = the cut effect (or the
+     * take's effect when inheriting), and maskEffect null
+     * suppresses the take's effect on this cut. The builder
+     * enforces all of it itself
      * (outlinePlateBackground) whether or not the resolver
      * honours the third argument — backgroundRequestForTake
      * does, so the wired path and the fallback agree.
@@ -1509,14 +1769,15 @@ export function edlToCompositeRequest(
     // requires both sides' masks — that is the boundary's need,
     // not the plate's).
     const maskEnabled = sanitizeMaskEnabled(segment.maskEnabled);
-    // Per-cut mask effect / outline flag (2026-12-26): sanitised
-    // here like maskEnabled. maskEnabled false suppresses ALL of
-    // it (original room, no plate, no effect). A maskEffect
-    // config or outlineOnly forces the exact original-room
-    // plate with render = cut effect, else the take's effect
-    // (inherit) — enforced below even if the resolver ignored
-    // the forwarded CutMaskOverride or yielded no plate at all
-    // (a cut effect on a plate-less take still renders).
+    // Per-cut mask effect / outline flag (2026-12-26, decoupled
+    // 2026-12-30): sanitised here like maskEnabled. maskEnabled
+    // false suppresses ALL of it (original room, no plate, no
+    // effect). ONLY outlineOnly forces the exact original-room
+    // plate; a maskEffect config without it renders over the
+    // resolved plate, and a legacy orphan (config, no plate)
+    // keeps the room — enforced below even if the resolver
+    // ignored the forwarded CutMaskOverride or yielded no plate
+    // at all (a cut effect on a plate-less take still renders).
     // maskEffect null is explicit none: the take's plate stays,
     // its effect is stripped for this cut.
     const maskEffect = sanitizeMaskEffect(segment.maskEffect);
@@ -1525,6 +1786,12 @@ export function edlToCompositeRequest(
     // here like the mask fields and forwarded to the resolver.
     const backgroundOpacity = sanitizeBackgroundOpacity(segment.backgroundOpacity);
     const cloneTakeId = sanitizeCloneTakeId(segment.cloneTakeId);
+    // Per-cut video effects: resolved against the segment's
+    // timeline length, whole-frame — maskEnabled false does NOT
+    // suppress them (that switch is the plate/person layer), and
+    // they need no person mask. Absent = no key, legacy request
+    // byte-identical.
+    const videoEffects = compositeVideoEffectsForSegment(segment, edl.fps);
     const resolvedBackground =
       maskEnabled === false
         ? undefined
@@ -1537,7 +1804,22 @@ export function edlToCompositeRequest(
           (maskEnabled === true ? defaultMaskEnabledBackground() : undefined));
     const rawClipBackground = ((): CompositeClipBackground | undefined => {
       if (maskEnabled === false) return undefined;
-      if (maskEffect || outlineOnly) {
+      if (maskEffect && !outlineOnly && resolvedBackground) {
+        // Decoupled: the cut effect renders OVER the resolved
+        // plate (poster/ambient/yours + its opacity/clone,
+        // re-resolved authoritatively below), replacing the
+        // take's effect stack for this cut only.
+        const { render: _takeRender, renderLayers: _takeLayers, ...plate } =
+          resolvedBackground;
+        return {
+          ...plate,
+          render: personRenderPayload(maskEffect) as CompositeClipBackground['render'],
+        };
+      }
+      if (outlineOnly || maskEffect) {
+        // outlineOnly: exact original room. maskEffect reaching
+        // here has no resolved plate — legacy orphan, keeps the
+        // room so the effect still renders.
         // Cut config wins over the take stack (single render,
         // no renderLayers); inherit keeps the resolver's
         // render/renderLayers (the take effect); explicit null
@@ -1720,6 +2002,7 @@ export function edlToCompositeRequest(
             personOffsetY: person.offsetY,
           }
         : {}),
+      ...(videoEffects ? { videoEffects } : {}),
       muted: !options.includeTakeAudio,
       volume: 1,
     };

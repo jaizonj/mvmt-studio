@@ -7,29 +7,45 @@
  * unit-tested in plain Node and shared by the editor UI, `edl.ts` and the
  * composition-request builder without import cycles.
  *
- * STATUS (audited 2026-12-26 against the Swift sources): the
- * first 34 ids have a native kernel AND a builder route — core
- * 15 + occlusion / location jump-cut + flash-burst / split-wipe
- * in Transitions.swift, creative 15 in TransitionCreative.swift,
- * all reached via `transitionInStyleKind` →
- * `MvmtTransitionKind.gpuKind` → `MvmtTransitionRenderer.blend`.
- * The two reference-video entries added 2026-12-26
- * ('flash-burst', 'split-wipe') render in blend() from the
- * flash/wipe primitives with their own envelopes (split-wipe
- * direction picks barn-door vs centre-expand); they are
- * 'shipped', not PREVIEW.
+ * STATUS (audited 2026-12-29 against the Swift sources): all
+ * 74 catalog ids are 'shipped'. The first 34 (core 15 +
+ * occlusion / location jump-cut + flash-burst / split-wipe in
+ * Transitions.swift, creative 15 in TransitionCreative.swift)
+ * were audited 2026-12-26. The 20 creative kinds appended
+ * 2026-12-26 (CREATIVE_TRANSITION_IDS: outline-flash …
+ * echo-step-print) flipped designed → shipped 2026-12-29:
+ * kernels exist in TransitionCreative.swift, routes exist in
+ * Transitions.swift (`transitionInStyleKind` →
+ * `MvmtTransitionKind.gpuKind` → `MvmtTransitionRenderer.blend`),
+ * and each entry's `nativeParams` now lists exactly the param
+ * keys its kernel reads (verified against the Swift `param(` /
+ * `paramBool(` / `params[…]` / `namedColor` reads; travel
+ * `direction` rides the universal descriptor field the builder
+ * shadows from the catalog param). Masked creative kinds read
+ * the staged person masks when present and degrade to a
+ * whole-frame version of the same effect without one — never
+ * a hole, never their `fallbackId` (that stays the
+ * kernel-unavailable degradation). The 20 expansion kinds
+ * appended 2026-12-29 (EXPANSION_TRANSITION_IDS: clock-wipe …
+ * gradient-blur-wipe) are likewise 'shipped'. Their kernels
+ * read ONLY the generic keys count / spread / softness /
+ * direction (per-kind meaning, clamp range and default in
+ * each kernel's doc comment in TransitionCreative.swift —
+ * e.g. clock-wipe count = dial ticks), plus universal
+ * descriptor intensity; catalog params + `nativeParams` for
+ * those 20 are exactly that subset (heart-wipe / star-wipe
+ * have no direction; diagonal-slide / roll / door-split /
+ * fisheye-warp / cube-fold / gradient-blur-wipe have no
+ * count). Travel direction (left/right/up/down) rides the
+ * universal descriptor field the builder shadows from the
+ * catalog param; the non-travel direction enums
+ * (clock-wipe clockwise/counter, blinds + tv-off
+ * horizontal/vertical, confetti-burst center + travel) reach
+ * the kernel verbatim via `transitionInParamsJson`.
+ * heart-wipe / star-wipe rims also read a `hue` name via
+ * `namedColor` with pink / gold defaults — no catalog param
+ * (generic contract only); universal `colorHex` tints them.
  *
- * The 20 creative entries appended 2026-12-26
- * (CREATIVE_TRANSITION_IDS: outline-flash … echo-step-print)
- * are 'designed': catalog + Auto-preset contract only, no Swift
- * kernel or builder route yet, `nativeParams: []` so the picker
- * exposes no inert controls and badges them PREVIEW with the
- * fallback disclosed. Their `params` are the contract the
- * native kernel must read; flipping one to 'shipped' requires
- * the kernel + route audit above AND listing the param keys it
- * actually reads in `nativeParams`. Stored designed kinds
- * resolve/sanitise like any catalog kind today, so projects
- * using them need no migration when the kernels land.
  * Plain dip / cross-dissolve keep the legacy opacity ramps (linear,
  * byte-identical); non-default dip colour/hold, dissolve gamma, an
  * explicit easing or a `colorHex` routes them onto the GPU kernel
@@ -86,12 +102,22 @@ export type ClassicTransitionId =
   | 'pixelate'
   | 'swirl'
   | 'page-curl'
-  // Creative batch 2026-12-26 (designed — see header).
+  // Creative batch 2026-12-26 (shipped — see header).
   | 'photo-polaroid'
   | 'photo-stamp'
   | 'photo-stack'
   | 'torn-paper'
-  | 'sticker-peel';
+  | 'sticker-peel'
+  // Expansion batch 2026-12-29 (shipped — see header).
+  | 'clock-wipe'
+  | 'blinds'
+  | 'checkerboard'
+  | 'heart-wipe'
+  | 'star-wipe'
+  | 'diagonal-slide'
+  | 'door-split'
+  | 'cube-fold'
+  | 'gradient-blur-wipe';
 
 /** The 12 original music-native transitions + 2 reference-video
  *  entries (2026-12-26, designed — see header). */
@@ -110,22 +136,35 @@ export type MusicTransitionId =
   | 'shutter'
   | 'flash-burst'
   | 'split-wipe'
-  // Creative batch 2026-12-26 (designed — see header).
+  // Creative batch 2026-12-26 (shipped — see header).
   | 'scribble-wipe'
   | 'inset-zoom'
   | 'chalk-sketch'
   | 'ink-splash'
   | 'halftone-dissolve'
   | 'mirror-shard'
-  | 'film-strip';
+  | 'film-strip'
+  // Expansion batch 2026-12-29 (shipped — see header).
+  | 'stretch-squeeze'
+  | 'roll'
+  | 'bounce-drop'
+  | 'swing'
+  | 'zoom-rotate'
+  | 'tv-off'
+  | 'confetti-burst'
+  | 'bokeh-dissolve'
+  | 'smoke-dissolve'
+  | 'ripple'
+  | 'fisheye-warp';
 
 /** Transitions that only exist because of person masking. */
 export type MaskedTransitionId =
   | 'occlusion-wipe'
   | 'location-jump-cut'
-  // Creative batch 2026-12-26 (designed — see header). These
+  // Creative batch 2026-12-26 (shipped — see header). These
   // read the person mask on either side; without a person they
-  // degrade to their shipped fallbackId, never a black frame.
+  // degrade to a whole-frame version of the same effect, never
+  // a black frame.
   | 'outline-flash'
   | 'hearts-burst'
   | 'freeze-ghost'
@@ -137,11 +176,12 @@ export type MaskedTransitionId =
 
 /**
  * The 20 creative kinds added 2026-12-26, in catalog order.
- * All 'designed' until their Swift kernels + builder routes are
- * audited (header); Auto vibe presets (autoEffects.ts) already
- * assign them in combos so stored cuts render for real the day
- * a kernel ships, while the feature-scored Auto picker
- * (transitionAuto.ts) stays shipped-only.
+ * 'designed' on arrival; flipped to 'shipped' 2026-12-29 once
+ * their TransitionCreative.swift kernels + builder routes were
+ * audited and `nativeParams` populated (header). Auto vibe
+ * presets (autoEffects.ts) assign them in combos; the
+ * feature-scored Auto picker (transitionAuto.ts) is
+ * shipped-only, so they are scorer-eligible now too.
  */
 export const CREATIVE_TRANSITION_IDS: readonly TransitionId[] = [
   'outline-flash', 'hearts-burst', 'freeze-ghost', 'scribble-wipe',
@@ -149,6 +189,20 @@ export const CREATIVE_TRANSITION_IDS: readonly TransitionId[] = [
   'photo-stamp', 'photo-stack', 'torn-paper', 'sticker-peel',
   'chalk-sketch', 'ink-splash', 'halftone-dissolve', 'neon-trace',
   'mirror-shard', 'film-strip', 'spray-stencil', 'echo-step-print',
+];
+
+/**
+ * The 20 expansion kinds added 2026-12-29, in catalog order.
+ * All 'shipped' (header); catalog params + `nativeParams` on
+ * each entry are exactly the generic count / spread /
+ * softness / direction subset its kernel reads.
+ */
+export const EXPANSION_TRANSITION_IDS: readonly TransitionId[] = [
+  'clock-wipe', 'blinds', 'checkerboard', 'heart-wipe',
+  'star-wipe', 'diagonal-slide', 'stretch-squeeze', 'roll',
+  'bounce-drop', 'swing', 'door-split', 'zoom-rotate', 'tv-off',
+  'confetti-burst', 'bokeh-dissolve', 'smoke-dissolve', 'ripple',
+  'fisheye-warp', 'cube-fold', 'gradient-blur-wipe',
 ];
 
 export type TransitionId = ClassicTransitionId | MusicTransitionId | MaskedTransitionId;
@@ -262,6 +316,20 @@ const direction = (def: string = 'left'): TransitionParamSpec =>
   enm('direction', 'Direction', DIRECTIONS, def, true);
 const intensity = (def = 0.6): TransitionParamSpec => num('intensity', 'Intensity', 0, 1, def, 0.01, true);
 const softness = (def = 0.15): TransitionParamSpec => num('softness', 'Softness', 0, 1, def);
+// Expansion-batch generic contract (2026-12-29 kernels in
+// TransitionCreative.swift): every kernel reads some subset of
+// count / spread / softness / direction — no per-kind key names.
+// Labels and count ranges/defaults below are per kind, taken
+// from each kernel's clamp + `param(..., default:)` read, so the
+// catalog default is the kernel default. `intensity` is NOT a
+// catalog param for these kinds: it rides the universal
+// descriptor field (bell envelope + explicit reads).
+const count = (label: string, min: number, max: number, def: number, step = 1): TransitionParamSpec =>
+  num('count', label, min, max, def, step, true);
+const spread = (label: string, def: number): TransitionParamSpec =>
+  num('spread', label, 0, 1, def, 0.01, true);
+const softnessAs = (label: string, def: number, primary = false): TransitionParamSpec =>
+  num('softness', label, 0, 1, def, 0.01, primary);
 
 // ---------------------------------------------------------------------------
 // Catalog entry
@@ -337,10 +405,10 @@ type EntryInit = Omit<
   Partial<Pick<TransitionCatalogEntry, 'kernelStatus' | 'backgroundModes' | 'defaultBackgroundMode'>>;
 
 const entry = (init: EntryInit): TransitionCatalogEntry => ({
-  // Audited 2026-12-26: the first 34 catalog ids have a routed
-  // Swift kernel (header). A new entry without one MUST pass
-  // kernelStatus: 'designed' explicitly, as the creative batch
-  // below does.
+  // Audited 2026-12-29: all 74 catalog ids have a routed Swift
+  // kernel (header). A new entry without one MUST pass
+  // kernelStatus: 'designed' explicitly and list
+  // `nativeParams: []` until its kernel + route are audited.
   kernelStatus: 'shipped',
   backgroundModes: ALL_BG_MODES,
   defaultBackgroundMode: 'with-clip',
@@ -348,8 +416,9 @@ const entry = (init: EntryInit): TransitionCatalogEntry => ({
 });
 
 // ---------------------------------------------------------------------------
-// The catalog: 18 classic + 14 music-native + 2 masked-native
-// (all shipped), then the 20 creative designed entries
+// The catalog: 18 classic + 14 music-native + 2 masked-native,
+// then the 20 creative entries (2026-12-26) and the 20
+// expansion entries (2026-12-29) — 74 total, all shipped
 // ---------------------------------------------------------------------------
 
 export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
@@ -835,20 +904,19 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
       bool('holdPerson', 'Hold performer frame', false),
     ],
   }),
-  // ---- Creative batch 2026-12-26 (designed — header) -------------------
-  // No Swift kernel / builder route yet: kernelStatus 'designed',
-  // nativeParams [] (picker badges PREVIEW, exposes no inert
-  // controls, discloses fallbackId). `params` below are the
-  // contract the native kernel must read when it lands; until
-  // then every param is inert and rendering degrades to the
-  // shipped fallback / legacy crossfade ramp, never black.
-  // Masked kinds default to continuity (same room, person layer
-  // transitions) and degrade to with-clip when backgrounds
-  // differ or masks are not ready (resolveBackgroundMode).
+  // ---- Creative batch 2026-12-26 (shipped 2026-12-29 — header) -------
+  // Kernels in TransitionCreative.swift, routes in
+  // Transitions.swift; `nativeParams` lists exactly the param
+  // keys each kernel reads, so every catalog param below is a
+  // live control. Masked kinds default to continuity (same
+  // room, person layer transitions), degrade to with-clip when
+  // backgrounds differ or masks are not ready
+  // (resolveBackgroundMode), and render whole-frame when no
+  // person mask is staged — never black.
   entry({
     id: 'outline-flash', name: 'Outline Flash', family: 'masked',
-    kernelStatus: 'designed', nativeParams: [],
-    renderNote: 'Needs a person in frame; without one it renders as a flash burst.',
+    nativeParams: ['flashes', 'glow', 'hue'],
+    renderNote: 'Needs a person for the masked version; without one it renders whole-frame.',
     blurb: 'Your outline strobes bright, then the next shot lands.',
     kernel: 'mask-outline', gpuTier: 'mask',
     defaultDurationFrames: 8, minDurationFrames: 4, maxDurationFrames: 18,
@@ -863,8 +931,8 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
   }),
   entry({
     id: 'hearts-burst', name: 'Hearts Burst', family: 'masked',
-    kernelStatus: 'designed', nativeParams: [],
-    renderNote: 'Needs a person in frame; without one it renders as a flash burst.',
+    nativeParams: ['count', 'spread', 'hue'],
+    renderNote: 'Needs a person for the masked version; without one it renders whole-frame.',
     blurb: 'Hearts burst out from you and carry the cut.',
     kernel: 'mask-particles', gpuTier: 'mask',
     defaultDurationFrames: 12, minDurationFrames: 6, maxDurationFrames: 30,
@@ -879,8 +947,8 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
   }),
   entry({
     id: 'freeze-ghost', name: 'Freeze Ghost', family: 'masked',
-    kernelStatus: 'designed', nativeParams: [],
-    renderNote: 'Needs a person in frame; without one it renders as an echo ghost.',
+    nativeParams: ['echoes', 'spacing', 'opacity'],
+    renderNote: 'Needs a person for the masked version; without one it renders whole-frame.',
     blurb: 'Frozen ghost copies of you hang, then melt into the next shot.',
     kernel: 'mask-temporal', gpuTier: 'mask',
     defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
@@ -895,7 +963,7 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
   }),
   entry({
     id: 'scribble-wipe', name: 'Scribble Wipe', family: 'music',
-    kernelStatus: 'designed', nativeParams: [],
+    nativeParams: ['direction', 'strokes', 'roughness'],
     blurb: 'A marker scribbles across and wipes the next shot in.',
     kernel: 'mask-wipe', gpuTier: 'blend',
     defaultDurationFrames: 12, minDurationFrames: 6, maxDurationFrames: 30,
@@ -910,8 +978,8 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
   }),
   entry({
     id: 'clone-split', name: 'Clone Split', family: 'masked',
-    kernelStatus: 'designed', nativeParams: [],
-    renderNote: 'Needs a person in frame; without one it renders as a mirror flip.',
+    nativeParams: ['clones', 'spread', 'axis'],
+    renderNote: 'Needs a person for the masked version; without one it renders whole-frame.',
     blurb: 'You split into clones, then snap back as the next shot.',
     kernel: 'mask-clone', gpuTier: 'mask',
     defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
@@ -926,7 +994,7 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
   }),
   entry({
     id: 'inset-zoom', name: 'Inset Zoom', family: 'music',
-    kernelStatus: 'designed', nativeParams: [],
+    nativeParams: ['zoom', 'origin', 'borderWidth'],
     blurb: 'The next shot starts as a framed inset and zooms full.',
     kernel: 'affine-inset', gpuTier: 'affine',
     defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 30,
@@ -940,8 +1008,8 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
   }),
   entry({
     id: 'silhouette', name: 'Silhouette', family: 'masked',
-    kernelStatus: 'designed', nativeParams: [],
-    renderNote: 'Needs a person in frame; without one it renders as a dip.',
+    nativeParams: ['color', 'hold', 'feather'],
+    renderNote: 'Needs a person for the masked version; without one it renders whole-frame.',
     blurb: 'You flatten to a solid silhouette, then the next shot fills in.',
     kernel: 'mask-silhouette', gpuTier: 'mask',
     defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 30,
@@ -956,7 +1024,7 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
   }),
   entry({
     id: 'photo-polaroid', name: 'Photo Polaroid', family: 'classic',
-    kernelStatus: 'designed', nativeParams: [],
+    nativeParams: ['tilt', 'shadow', 'flash'],
     blurb: 'The shot drops in as a tilted polaroid, flash and all.',
     kernel: 'photo-card', gpuTier: 'affine',
     defaultDurationFrames: 18, minDurationFrames: 8, maxDurationFrames: 45,
@@ -971,7 +1039,7 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
   }),
   entry({
     id: 'photo-stamp', name: 'Photo Stamp', family: 'classic',
-    kernelStatus: 'designed', nativeParams: [],
+    nativeParams: ['stamps', 'tilt', 'perforation'],
     blurb: 'The next shot stamps down like a postage stamp.',
     kernel: 'photo-card', gpuTier: 'affine',
     defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 30,
@@ -986,7 +1054,7 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
   }),
   entry({
     id: 'photo-stack', name: 'Photo Stack', family: 'classic',
-    kernelStatus: 'designed', nativeParams: [],
+    nativeParams: ['cards', 'fan', 'direction'],
     blurb: 'Prints fan out in a stack and settle on the next shot.',
     kernel: 'photo-card', gpuTier: 'affine',
     defaultDurationFrames: 18, minDurationFrames: 8, maxDurationFrames: 45,
@@ -1001,7 +1069,7 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
   }),
   entry({
     id: 'torn-paper', name: 'Torn Paper', family: 'classic',
-    kernelStatus: 'designed', nativeParams: [],
+    nativeParams: ['direction', 'roughness', 'edgeWidth'],
     blurb: 'The frame tears like paper and the next shot shows through.',
     kernel: 'mask-tear', gpuTier: 'warp',
     defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
@@ -1016,7 +1084,7 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
   }),
   entry({
     id: 'sticker-peel', name: 'Sticker Peel', family: 'classic',
-    kernelStatus: 'designed', nativeParams: [],
+    nativeParams: ['corner', 'curl', 'gloss'],
     blurb: 'The shot peels off like a sticker, glossy curl and all.',
     kernel: 'warp-peel', gpuTier: 'warp',
     defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
@@ -1031,7 +1099,7 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
   }),
   entry({
     id: 'chalk-sketch', name: 'Chalk Sketch', family: 'music',
-    kernelStatus: 'designed', nativeParams: [],
+    nativeParams: ['density', 'dust', 'invert'],
     blurb: 'The shot redraws itself in chalk, then fills back in.',
     kernel: 'overlay-sketch', gpuTier: 'multi-sample',
     defaultDurationFrames: 18, minDurationFrames: 8, maxDurationFrames: 45,
@@ -1046,7 +1114,7 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
   }),
   entry({
     id: 'ink-splash', name: 'Ink Splash', family: 'music',
-    kernelStatus: 'designed', nativeParams: [],
+    nativeParams: ['droplets', 'spread', 'hue'],
     blurb: 'Ink splashes across the frame and reveals the next shot.',
     kernel: 'overlay-ink', gpuTier: 'warp',
     defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 30,
@@ -1061,7 +1129,7 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
   }),
   entry({
     id: 'halftone-dissolve', name: 'Halftone Dissolve', family: 'music',
-    kernelStatus: 'designed', nativeParams: [],
+    nativeParams: ['dotSize', 'angle', 'contrast'],
     blurb: 'The shot breaks into print dots, then the next resolves.',
     kernel: 'halftone', gpuTier: 'blend',
     defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
@@ -1076,8 +1144,8 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
   }),
   entry({
     id: 'neon-trace', name: 'Neon Trace', family: 'masked',
-    kernelStatus: 'designed', nativeParams: [],
-    renderNote: 'Needs a person in frame; without one it renders as a neon trail.',
+    nativeParams: ['hue', 'glow', 'trail'],
+    renderNote: 'Needs a person for the masked version; without one it renders whole-frame.',
     blurb: 'A neon line traces your outline into the next shot.',
     kernel: 'mask-outline', gpuTier: 'mask',
     defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
@@ -1092,7 +1160,7 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
   }),
   entry({
     id: 'mirror-shard', name: 'Mirror Shard', family: 'music',
-    kernelStatus: 'designed', nativeParams: [],
+    nativeParams: ['shards', 'dispersion', 'rotation'],
     blurb: 'The frame cracks into mirror shards and reassembles.',
     kernel: 'warp-shard', gpuTier: 'warp',
     defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
@@ -1107,7 +1175,7 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
   }),
   entry({
     id: 'film-strip', name: 'Film Strip', family: 'music',
-    kernelStatus: 'designed', nativeParams: [],
+    nativeParams: ['frames', 'direction', 'sprockets'],
     blurb: 'Frames scroll past on a film strip into the next shot.',
     kernel: 'affine-strip', gpuTier: 'affine',
     defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
@@ -1122,8 +1190,8 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
   }),
   entry({
     id: 'spray-stencil', name: 'Spray Stencil', family: 'masked',
-    kernelStatus: 'designed', nativeParams: [],
-    renderNote: 'Needs a person in frame; without one it renders as an occlusion wipe.',
+    nativeParams: ['overspray', 'grain', 'hue'],
+    renderNote: 'Needs a person for the masked version; without one it renders whole-frame.',
     blurb: 'Spray paint stencils your shape, then the next shot fills it.',
     kernel: 'mask-stencil', gpuTier: 'mask',
     defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
@@ -1138,8 +1206,8 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
   }),
   entry({
     id: 'echo-step-print', name: 'Echo Step Print', family: 'masked',
-    kernelStatus: 'designed', nativeParams: [],
-    renderNote: 'Needs a person in frame; without one it renders as an echo ghost.',
+    nativeParams: ['steps', 'spacing', 'fade'],
+    renderNote: 'Needs a person for the masked version; without one it renders whole-frame.',
     blurb: 'Printed echo steps trail you across the cut.',
     kernel: 'mask-temporal', gpuTier: 'mask',
     defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
@@ -1150,6 +1218,329 @@ export const TRANSITION_CATALOG: readonly TransitionCatalogEntry[] = [
       num('steps', 'Echo steps', 2, 8, 4, 1, true),
       num('spacing', 'Spacing', 0, 1, 0.5, 0.01, true),
       num('fade', 'Fade', 0, 1, 0.6),
+    ],
+  }),
+  // ---- Expansion batch 2026-12-29 (shipped — header) ------------------
+  // 9 classic + 11 music-native. Generic contract only: params
+  // are the count / spread / softness / direction subset each
+  // TransitionCreative.swift kernel reads, with per-kind labels
+  // and the kernel's own clamp range + default (count/spread/
+  // softnessAs helpers above). Travel `direction` rides the
+  // universal descriptor field the builder shadows from the
+  // catalog param (default 'left', as rendered); non-travel
+  // direction enums (clock/blinds/tv-off/confetti) are sent
+  // verbatim. Frame-graphic warps/overlays are frame-only
+  // background modes (spec §6.2); wipes and affine moves
+  // honour every mode.
+  entry({
+    id: 'clock-wipe', name: 'Clock Wipe', family: 'classic',
+    nativeParams: ['direction', 'count', 'spread', 'softness'],
+    blurb: 'A clock hand sweeps the next shot in around the centre.',
+    kernel: 'mask-wipe', gpuTier: 'blend',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 45,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: false, fallbackId: 'wipe',
+    params: [
+      enm('direction', 'Direction', ['clockwise', 'counter'], 'clockwise', true),
+      count('Dial ticks', 0, 24, 12),
+      spread('Hand weight', 0.5),
+      softnessAs('Edge feather', 0.15),
+    ],
+  }),
+  entry({
+    id: 'blinds', name: 'Blinds', family: 'classic',
+    nativeParams: ['direction', 'count', 'spread', 'softness'],
+    blurb: 'Venetian slats open one by one onto the next shot.',
+    kernel: 'mask-wipe', gpuTier: 'blend',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 45,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: false, fallbackId: 'shutter',
+    params: [
+      enm('direction', 'Orientation', ['horizontal', 'vertical'], 'horizontal', true),
+      count('Slats', 3, 24, 9),
+      spread('Stagger', 0.45),
+      softnessAs('Edge feather', 0.2),
+    ],
+  }),
+  entry({
+    id: 'checkerboard', name: 'Checkerboard', family: 'classic',
+    nativeParams: ['direction', 'count', 'spread', 'softness'],
+    blurb: 'Checker squares flip over in a wave to the next shot.',
+    kernel: 'mask-wipe', gpuTier: 'blend',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 45,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: false, fallbackId: 'pixelate',
+    params: [
+      direction(),
+      count('Squares across', 4, 16, 8),
+      spread('Wave strength', 0.5),
+      softnessAs('Edge feather', 0.15),
+    ],
+  }),
+  entry({
+    id: 'heart-wipe', name: 'Heart Wipe', family: 'classic',
+    nativeParams: ['count', 'spread', 'softness'],
+    blurb: 'The next shot opens inside a growing heart.',
+    kernel: 'mask-wipe', gpuTier: 'blend',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 45,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: false, fallbackId: 'iris',
+    params: [
+      count('Satellite hearts', 0, 12, 6),
+      spread('Satellite reach', 0.6),
+      softnessAs('Edge feather', 0.25, true),
+    ],
+  }),
+  entry({
+    id: 'star-wipe', name: 'Star Wipe', family: 'classic',
+    nativeParams: ['direction', 'count', 'spread', 'softness'],
+    blurb: 'A star bursts open from the centre into the next shot.',
+    kernel: 'mask-wipe', gpuTier: 'blend',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 45,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: false, fallbackId: 'iris',
+    params: [
+      direction(),
+      count('Points', 4, 12, 5),
+      spread('Inner radius', 0.5),
+      softnessAs('Edge feather', 0.2),
+    ],
+  }),
+  entry({
+    id: 'diagonal-slide', name: 'Diagonal Slide', family: 'classic',
+    nativeParams: ['direction', 'spread', 'softness'],
+    blurb: 'The next shot slides in on a diagonal, card over card.',
+    kernel: 'affine', gpuTier: 'affine',
+    defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 45,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: false, fallbackId: 'slide',
+    params: [
+      direction(),
+      spread('Parallax', 0.5),
+      softnessAs('Motion blur', 0.4, true),
+    ],
+  }),
+  entry({
+    id: 'stretch-squeeze', name: 'Stretch Squeeze', family: 'music',
+    nativeParams: ['direction', 'count', 'spread', 'softness'],
+    blurb: 'The frame stretches like taffy, then snaps into the next shot.',
+    kernel: 'warp-stretch', gpuTier: 'warp',
+    defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 30,
+    easing: 'snap', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: true, fallbackId: 'zoom-blur',
+    // direction up/down stretches vertically; left/right
+    // (default) horizontally — the kernel's travel axis.
+    params: [
+      direction(),
+      count('Settle wobbles', 1, 6, 2),
+      spread('Stretch', 0.6),
+      softnessAs('Motion blur', 0.45),
+    ],
+  }),
+  entry({
+    id: 'roll', name: 'Roll', family: 'music',
+    nativeParams: ['direction', 'spread', 'softness'],
+    blurb: 'The shot rolls over like a barrel into the next take.',
+    kernel: 'warp-roll', gpuTier: 'multi-sample',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: false, fallbackId: 'spin',
+    params: [
+      direction(),
+      spread('Cylinder width', 0.5),
+      softnessAs('Shadow reach', 0.5, true),
+    ],
+  }),
+  entry({
+    id: 'bounce-drop', name: 'Bounce Drop', family: 'music',
+    nativeParams: ['direction', 'count', 'spread', 'softness'],
+    blurb: 'The next shot drops in and bounces to a settle.',
+    kernel: 'affine-bounce', gpuTier: 'affine',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
+    easing: 'ease-out', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: true, fallbackId: 'slide',
+    // Travel direction: up rises from below, anything else
+    // drops in; left/right also set the drift side.
+    params: [
+      direction(),
+      count('Dust puffs', 0, 24, 10),
+      spread('Drift', 0.55),
+      softnessAs('Shadow blur', 0.5),
+    ],
+  }),
+  entry({
+    id: 'swing', name: 'Swing', family: 'music',
+    nativeParams: ['direction', 'count', 'spread', 'softness'],
+    blurb: 'The frame swings on a hinge and lands on the next shot.',
+    kernel: 'affine-swing', gpuTier: 'multi-sample',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: true, fallbackId: 'spin',
+    params: [
+      direction(),
+      count('Half-swings', 1, 6, 3),
+      spread('Swing amplitude', 0.6),
+      softnessAs('Motion blur', 0.35),
+    ],
+  }),
+  entry({
+    id: 'door-split', name: 'Door Split', family: 'classic',
+    nativeParams: ['direction', 'spread', 'softness'],
+    blurb: 'Double doors swing open onto the next shot.',
+    kernel: 'mask-wipe', gpuTier: 'affine',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 45,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: false, fallbackId: 'split-wipe',
+    // Travel direction: up/down hinges the doors top/bottom,
+    // left/right (default) at the sides.
+    params: [
+      direction(),
+      spread('Light spill', 0.55),
+      softnessAs('Seam feather', 0.4, true),
+    ],
+  }),
+  entry({
+    id: 'zoom-rotate', name: 'Zoom Rotate', family: 'music',
+    nativeParams: ['direction', 'count', 'spread', 'softness'],
+    blurb: 'Punch in while the frame twists, land on the next shot.',
+    kernel: 'affine-blur', gpuTier: 'multi-sample',
+    defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 30,
+    easing: 'snap', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: true, fallbackId: 'zoom-blur',
+    params: [
+      direction(),
+      count('Echoes', 0, 4, 2),
+      spread('Twist', 0.6),
+      softnessAs('Zoom blur', 0.45),
+    ],
+  }),
+  entry({
+    id: 'tv-off', name: 'TV Off', family: 'music',
+    nativeParams: ['direction', 'count', 'spread', 'softness'],
+    blurb: 'The picture collapses to a line and a dot, then the next shot powers on.',
+    kernel: 'overlay-tv', gpuTier: 'blend',
+    defaultDurationFrames: 12, minDurationFrames: 4, maxDurationFrames: 30,
+    easing: 'snap', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: true, fallbackId: 'dip',
+    params: [
+      enm('direction', 'Orientation', ['horizontal', 'vertical'], 'horizontal', true),
+      count('Scanlines', 8, 80, 40),
+      spread('Line glow', 0.55),
+      softnessAs('Glow blur', 0.5),
+    ],
+  }),
+  entry({
+    id: 'confetti-burst', name: 'Confetti Burst', family: 'music',
+    nativeParams: ['direction', 'count', 'spread', 'softness'],
+    blurb: 'Confetti explodes across the cut and settles on the next shot.',
+    kernel: 'particles', gpuTier: 'multi-sample',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
+    easing: 'ease-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: true, fallbackId: 'flash-burst',
+    // direction center bursts from the focal point; a travel
+    // direction launches from the opposite frame edge.
+    params: [
+      enm('direction', 'Burst direction', ['center', 'left', 'right', 'up', 'down'], 'center', true),
+      count('Confetti pieces', 20, 220, 90, 5),
+      spread('Burst radius', 0.65),
+      softnessAs('Flutter', 0.4),
+    ],
+  }),
+  entry({
+    id: 'bokeh-dissolve', name: 'Bokeh Dissolve', family: 'music',
+    nativeParams: ['direction', 'count', 'spread', 'softness'],
+    blurb: 'Soft bokeh orbs bloom over the cut and clear on the next shot.',
+    kernel: 'overlay-bokeh', gpuTier: 'multi-sample',
+    defaultDurationFrames: 18, minDurationFrames: 8, maxDurationFrames: 45,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: false, fallbackId: 'cross-dissolve',
+    params: [
+      direction(),
+      count('Orbs', 6, 60, 26),
+      spread('Orb size', 0.6),
+      softnessAs('Orb softness', 0.65),
+    ],
+  }),
+  entry({
+    id: 'smoke-dissolve', name: 'Smoke Dissolve', family: 'music',
+    nativeParams: ['direction', 'count', 'spread', 'softness'],
+    blurb: 'Smoke drifts through the frame and the next shot emerges.',
+    kernel: 'overlay-smoke', gpuTier: 'multi-sample',
+    defaultDurationFrames: 18, minDurationFrames: 8, maxDurationFrames: 45,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: false, fallbackId: 'cross-dissolve',
+    params: [
+      direction(),
+      count('Smoke puffs', 0, 28, 14),
+      spread('Billow scale', 0.6),
+      softnessAs('Edge softness', 0.55),
+    ],
+  }),
+  entry({
+    id: 'ripple', name: 'Ripple', family: 'music',
+    nativeParams: ['direction', 'count', 'spread', 'softness'],
+    blurb: 'A ripple spreads from the centre and settles on the next shot.',
+    kernel: 'warp-ripple', gpuTier: 'warp',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
+    easing: 'ease-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: true, fallbackId: 'morph-warp',
+    params: [
+      direction(),
+      count('Rings', 2, 14, 6),
+      spread('Wave height', 0.6),
+      softnessAs('Wave smoothing', 0.5),
+    ],
+  }),
+  entry({
+    id: 'fisheye-warp', name: 'Fisheye Warp', family: 'music',
+    nativeParams: ['direction', 'spread', 'softness'],
+    blurb: 'The frame bulges through a fisheye lens into the next shot.',
+    kernel: 'warp-fisheye', gpuTier: 'warp',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: true, fallbackId: 'morph-warp',
+    params: [
+      direction(),
+      spread('Bulge', 0.65),
+      softnessAs('Lens radius', 0.5, true),
+    ],
+  }),
+  entry({
+    id: 'cube-fold', name: 'Cube Fold', family: 'classic',
+    nativeParams: ['direction', 'spread', 'softness'],
+    blurb: 'The frame folds like a cube face turning to the next shot.',
+    kernel: 'warp-cube', gpuTier: 'affine',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 36,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    backgroundModes: FRAME_BG_MODES,
+    peaksAtBoundary: false, fallbackId: 'mirror-flip',
+    params: [
+      direction(),
+      spread('Fold depth', 0.55),
+      softnessAs('Fold feather', 0.4, true),
+    ],
+  }),
+  entry({
+    id: 'gradient-blur-wipe', name: 'Gradient Blur Wipe', family: 'classic',
+    nativeParams: ['direction', 'spread', 'softness'],
+    blurb: 'A soft band of blur sweeps the next shot in behind it.',
+    kernel: 'blur-wipe', gpuTier: 'multi-sample',
+    defaultDurationFrames: 15, minDurationFrames: 6, maxDurationFrames: 45,
+    easing: 'ease-in-out', handleNeed: 'both', maskNeed: 'none',
+    peaksAtBoundary: false, fallbackId: 'wipe',
+    params: [
+      direction(),
+      spread('Blur', 0.6),
+      softnessAs('Band width', 0.55, true),
     ],
   }),
 ];
@@ -1180,12 +1571,13 @@ export const SHIPPED_TRANSITION_IDS: readonly TransitionId[] = TRANSITION_CATALO
   (e) => e.kernelStatus === 'shipped',
 ).map((e) => e.id);
 
-/** Ids that are spec-only. The picker badges these PREVIEW and
- *  discloses the fallback; the feature-scored Auto picker
- *  (transitionAuto.ts, AUTO_DEFAULT_KINDS) must never pick one.
- *  Explicit Auto vibe presets (autoEffects.ts) DO assign them —
- *  a deliberate user tap on a named combo, stored verbatim so
- *  the cut renders for real once its kernel ships. */
+/** Ids that are spec-only (none since the 2026-12-29 audit —
+ *  header). The picker badges these PREVIEW and discloses the
+ *  fallback; the feature-scored Auto picker (transitionAuto.ts,
+ *  AUTO_DEFAULT_KINDS) must never pick one. Explicit Auto vibe
+ *  presets (autoEffects.ts) DO assign them — a deliberate user
+ *  tap on a named combo, stored verbatim so the cut renders
+ *  for real once its kernel ships. */
 export const DESIGNED_TRANSITION_IDS: readonly TransitionId[] = TRANSITION_CATALOG.filter(
   (e) => e.kernelStatus === 'designed',
 ).map((e) => e.id);

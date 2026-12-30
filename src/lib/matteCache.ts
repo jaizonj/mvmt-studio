@@ -24,7 +24,7 @@
 
 export const PERSON_MASK_RECIPE = {
   /** Manual bump for baked-shape changes with no constant to fold. */
-  version: 5,
+  version: 6,
   /** Segmentation sample rate; baked mask rate is 2x (flow midpoints). */
   fps: 15,
   /** 'auto' = HQ person-isolation ladder (instance union iOS 17+,

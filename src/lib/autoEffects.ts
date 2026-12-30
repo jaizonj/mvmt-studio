@@ -4,6 +4,7 @@ import {
   sanitizeMaskEffect,
   sanitizeOutlineOnly,
   sanitizeTransitionIn,
+  segmentTimelineDurationFrames,
   type EdlSegment,
   type EdlSegmentTransition,
   type TransitionDirection,
@@ -57,6 +58,37 @@ import type { ShuffleFrequency } from '../types';
  * no Swift kernel yet (picker badges them PREVIEW, fallback
  * disclosed); they are stored verbatim here so the same cuts
  * render for real when the kernels ship, with no re-apply.
+ *
+ * Range-scoped apply (Auto placement core): passing
+ * `opts.range` restyles only the segments whose
+ * `timelineStartFrame` falls in `[startFrame, endFrame)`;
+ * every outside segment is returned verbatim (same object, no
+ * sanitising), so scoped presets stack field-by-field over
+ * earlier ones. Inside the range the pattern phase is LOCAL:
+ * the entry segment (first in scope) takes
+ * `transitionPattern[0]` — the preset's main transition — on
+ * its entry boundary and `outlinePattern[0]` on its cut, and
+ * interior segments cycle from step 1 by their position in
+ * scope, whether or not a locked cut in between was skipped.
+ * Transition seeds derive from preset + range start + segment
+ * start, so the same scoped tap is byte-identical on re-apply
+ * (idempotent) while a different range start re-seeds. Locked
+ * transitions are never overwritten in either mode. One
+ * scoped/whole difference, deliberate: in SCOPED mode
+ * `maskEnabled: false` is a locked mask override — the cut's
+ * mask layer (maskEffect / outlineOnly / maskEnabled) is kept
+ * verbatim and counted in `skippedLockedCount`, because a
+ * scoped tap must not silently un-suppress a cut the user
+ * turned off; in WHOLE mode the historical behaviour stands
+ * (assigning an outline pattern lifts the suppression so the
+ * tapped vibe actually shows). A preset without an
+ * outlinePattern never writes the mask layer in scoped mode,
+ * which is what lets a transition-only preset stack over an
+ * earlier outline placement. Presets never carry a Look:
+ * `lookId` is always 'original' (raw footage). The result is
+ * plain data — the editor commits `segments` through its
+ * existing commit/history path, so scoped applies are undoable
+ * exactly like whole ones.
  */
 
 export type AutoEffectPresetId =
@@ -831,6 +863,133 @@ export function getAutoEffectPreset(
   return AUTO_EFFECT_PRESETS.find((preset) => preset.id === presetId);
 }
 
+/** Timeline frame range, `endFrame` exclusive. */
+export interface AutoEffectRange {
+  startFrame: number;
+  endFrame: number;
+}
+
+/**
+ * One recorded Auto placement: which preset was applied to
+ * which timeline frames. Placements stack in apply order (a
+ * later placement's fields win where scopes overlap — see the
+ * scoped-apply contract in the file header); the stack is how
+ * the editor labels/re-applies scoped vibes without touching
+ * segment data. Frames are timeline frames, end exclusive.
+ */
+export interface AutoPlacement extends AutoEffectRange {
+  presetId: AutoEffectPresetId;
+}
+
+/** How a placement's frames are picked from the cut. */
+export interface AutoPlacementScope {
+  /**
+   * Frames span exactly these segments (min start, max timeline
+   * end). Unknown ids are ignored; no match = no placement
+   * (never a silent whole-timeline fallback).
+   */
+  segmentIds?: readonly string[];
+  /**
+   * Frames snap OUTWARD to the segments overlapping this range,
+   * so the placement covers whole cuts and the scoped apply's
+   * start-frame membership includes exactly those cuts.
+   */
+  range?: AutoEffectRange;
+}
+
+/** Integer, non-negative, non-empty range — or null. */
+function normalizeAutoRange(
+  range: AutoEffectRange | undefined,
+): AutoEffectRange | null {
+  if (!range) return null;
+  const { startFrame, endFrame } = range;
+  if (!Number.isFinite(startFrame) || !Number.isFinite(endFrame)) return null;
+  const start = Math.max(0, Math.floor(startFrame));
+  const end = Math.ceil(endFrame);
+  return end > start ? { startFrame: start, endFrame: end } : null;
+}
+
+function segmentTimelineEndFrame(segment: EdlSegment): number {
+  return segment.timelineStartFrame + segmentTimelineDurationFrames(segment);
+}
+
+/**
+ * Derive a placement's frames from segments: the whole cut by
+ * default, the named segments with `scope.segmentIds`, or the
+ * segments overlapping `scope.range` (snapped outward to whole
+ * cuts). Returns null for an unknown preset, an empty cut, or
+ * a scope matching no segment — callers treat null as "nothing
+ * to place", never as whole-timeline.
+ */
+export function placementForScope(
+  presetId: AutoEffectPresetId | (string & {}),
+  segments: readonly EdlSegment[],
+  scope: AutoPlacementScope = {},
+): AutoPlacement | null {
+  if (!isAutoEffectPresetId(presetId)) return null;
+  let selected: readonly EdlSegment[];
+  if (scope.segmentIds && scope.segmentIds.length > 0) {
+    const ids = new Set(scope.segmentIds);
+    selected = segments.filter((segment) => ids.has(segment.id));
+  } else if (scope.range) {
+    const range = normalizeAutoRange(scope.range);
+    if (!range) return null;
+    selected = segments.filter(
+      (segment) =>
+        segment.timelineStartFrame < range.endFrame &&
+        segmentTimelineEndFrame(segment) > range.startFrame,
+    );
+  } else {
+    selected = segments;
+  }
+  if (selected.length === 0) return null;
+  const startFrame = Math.max(
+    0,
+    Math.floor(Math.min(...selected.map((s) => s.timelineStartFrame))),
+  );
+  const endFrame = Math.ceil(
+    Math.max(...selected.map(segmentTimelineEndFrame)),
+  );
+  if (endFrame <= startFrame) return null;
+  return { presetId, startFrame, endFrame };
+}
+
+/** Same preset over the same frames. */
+export function isSameAutoPlacement(
+  a: AutoPlacement,
+  b: AutoPlacement,
+): boolean {
+  return (
+    a.presetId === b.presetId &&
+    a.startFrame === b.startFrame &&
+    a.endFrame === b.endFrame
+  );
+}
+
+/**
+ * Append a placement to the stack. An identical placement on
+ * TOP of the stack is deduped (re-tapping the same scoped
+ * preset is idempotent — the same stack reference is returned,
+ * so callers can skip a state update); the same placement
+ * deeper in the stack is a genuine new layer and appends.
+ * Invalid placements (unknown preset, empty/inverted frames)
+ * return the stack unchanged rather than throwing into a tap
+ * handler. Frames are normalised to integers on the copy.
+ */
+export function appendAutoPlacement(
+  stack: readonly AutoPlacement[],
+  placement: AutoPlacement,
+): AutoPlacement[] {
+  const range = normalizeAutoRange(placement);
+  if (!range || !isAutoEffectPresetId(placement.presetId)) {
+    return stack as AutoPlacement[];
+  }
+  const next: AutoPlacement = { presetId: placement.presetId, ...range };
+  const top = stack[stack.length - 1];
+  if (top && isSameAutoPlacement(top, next)) return stack as AutoPlacement[];
+  return [...stack, next];
+}
+
 export interface ApplyAutoEffectOptions {
   /**
    * Keep the user's existing per-cut choices: any existing
@@ -839,26 +998,72 @@ export interface ApplyAutoEffectOptions {
    * Locked transitions are kept either way.
    */
   preserveOverrides?: boolean;
+  /**
+   * Range-scoped apply: only segments whose timelineStartFrame
+   * is in [startFrame, endFrame) are restyled (a segment
+   * starting before the range is outside even if it plays into
+   * it; one starting inside is in even if it plays past the
+   * end). Outside segments return verbatim. Pattern phase is
+   * local to the range — see the file header. An invalid/empty
+   * range applies to nothing (all segments verbatim, counts 0,
+   * placement null); it never falls back to whole-timeline.
+   * Scoped callers should commit `segments` only: the returned
+   * shuffleFrequency/rhythmModeId describe the preset, and
+   * running a rhythm re-cut would break the scope.
+   */
+  range?: AutoEffectRange;
 }
 
 export interface ApplyAutoEffectResult {
-  /** New segment copies — timing/source/takes untouched. */
+  /**
+   * Segment copies for restyled cuts — timing/source/takes
+   * untouched. In scoped mode, outside segments are the SAME
+   * objects passed in (verbatim).
+   */
   segments: EdlSegment[];
   shuffleFrequency: ShuffleFrequency;
+  /** Always 'original': presets never grade, footage stays raw. */
   lookId: string;
   rhythmModeId?: RhythmModeId;
+  /**
+   * In-scope segments that received at least one preset field
+   * (a transition and/or an outline-pattern assignment). A
+   * segment can count here AND in skippedLockedCount (e.g.
+   * locked transition kept, outline assigned).
+   */
+  appliedCount: number;
+  /**
+   * In-scope segments where a locked choice was kept instead of
+   * overwritten: a locked transitionIn in either mode, plus —
+   * scoped mode only — a `maskEnabled: false` mask override
+   * under an outline-pattern preset. Counted once per segment.
+   * preserveOverrides keeps are user overrides, not locks, and
+   * are not counted here.
+   */
+  skippedLockedCount: number;
+  /**
+   * The placement this apply represents (preset + frames), for
+   * appendAutoPlacement — null when nothing was applied, so a
+   * no-op tap never pollutes the stack.
+   */
+  placement: AutoPlacement | null;
 }
 
 /**
- * Apply a vibe preset to segments, deterministically. Every
- * boundary except the first segment's gets the preset's
- * transition combo (cycled, with durations/intensity/direction
- * and a deterministic seed); outline presets also cycle their
- * per-cut outline pattern over every segment. Returns the
- * shuffle pace / rhythm for the editor to apply through
- * its normal setters and commit path (undoable there).
- * Throws on an unknown preset id — a silent no-op would read
- * as a broken tap.
+ * Apply a vibe preset to segments, deterministically. Whole
+ * mode (no `opts.range`): every boundary except the first
+ * segment's gets the preset's transition combo (cycled, with
+ * durations/intensity/direction and a deterministic seed);
+ * outline presets also cycle their per-cut outline pattern
+ * over every segment. Scoped mode (`opts.range`): only
+ * in-range segments are restyled, with local pattern phase —
+ * entry boundary takes transitionPattern[0], interior cycles
+ * from step 1 — and outside segments return verbatim (file
+ * header has the full contract). Returns the shuffle pace /
+ * rhythm for the editor to apply through its normal setters
+ * and commit path (undoable there), plus applied/skipped-locked
+ * counts and the placement for the stack. Throws on an unknown
+ * preset id — a silent no-op would read as a broken tap.
  */
 export function applyAutoEffectPreset(
   segments: readonly EdlSegment[],
@@ -875,8 +1080,133 @@ export function applyAutoEffectPreset(
   const preset = AUTO_EFFECT_PRESETS[presetIndex];
   const preserve = opts.preserveOverrides === true;
 
+  const outlineAssignment = (mode: PersonEffectMode | null) =>
+    mode
+      ? {
+          ...PERSON_RENDER_DEFAULTS[mode],
+          posterizePalette: [...PERSON_RENDER_DEFAULTS[mode].posterizePalette],
+        }
+      : null;
+
+  const finish = (
+    nextSegments: EdlSegment[],
+    appliedCount: number,
+    skippedLockedCount: number,
+    placement: AutoPlacement | null,
+  ): ApplyAutoEffectResult => ({
+    segments: nextSegments,
+    shuffleFrequency: preset.shuffleFrequency,
+    lookId: 'original', // presets never grade: raw/original always
+    ...(preset.rhythmModeId ? { rhythmModeId: preset.rhythmModeId } : {}),
+    appliedCount,
+    skippedLockedCount,
+    placement: appliedCount > 0 ? placement : null,
+  });
+
+  // ---- Range-scoped apply ------------------------------------
+  if (opts.range !== undefined) {
+    const range = normalizeAutoRange(opts.range);
+    let appliedCount = 0;
+    let skippedLockedCount = 0;
+    // Position within scope drives BOTH pattern phases; it
+    // advances for every in-scope segment, locked or not, so a
+    // skipped cut never shifts its neighbours' steps.
+    let localIndex = -1;
+    const nextSegments = segments.map((segment, index) => {
+      const inScope =
+        range !== null &&
+        segment.timelineStartFrame >= range.startFrame &&
+        segment.timelineStartFrame < range.endFrame;
+      // Outside (or empty range): verbatim, same object — no
+      // sanitising, no copy. This is what makes placements
+      // stack without disturbing each other.
+      if (!inScope) return segment;
+      localIndex += 1;
+      const local = localIndex;
+      const next: EdlSegment = { ...segment };
+      let wrote = false;
+      let skippedLocked = false;
+
+      // Transition: entry segment (local 0) takes the preset's
+      // main step, interior cycles from step 1. The timeline's
+      // first segment has no entry boundary even when it is in
+      // scope — it stores no transition, and the next in-scope
+      // segment still takes step 1 (phase is positional).
+      const existing = sanitizeTransitionIn(segment.transitionIn);
+      if (index === 0) {
+        delete next.transitionIn;
+      } else if (existing?.locked) {
+        skippedLocked = true; // kept verbatim via the shallow copy
+      } else if (preserve && existing) {
+        // User override kept verbatim.
+      } else {
+        const step =
+          preset.transitionPattern[local % preset.transitionPattern.length];
+        const assigned: EdlSegmentTransition | undefined =
+          sanitizeTransitionIn({
+            kind: step.kind,
+            durationFrames: step.durationFrames,
+            ...(step.intensity !== undefined
+              ? { intensity: step.intensity }
+              : {}),
+            ...(step.direction ? { direction: step.direction } : {}),
+            ...(step.easing ? { easing: step.easing } : {}),
+            // Deterministic from preset + range start + segment
+            // start: same scoped tap re-seeds identically
+            // (idempotent), a different range start re-seeds.
+            seed:
+              ((presetIndex + 1) * 1_000_003 +
+                range.startFrame * 9_176 +
+                Math.floor(segment.timelineStartFrame) * 137) %
+              2_147_483_647,
+          });
+        if (assigned) {
+          next.transitionIn = assigned;
+          wrote = true;
+        } else delete next.transitionIn;
+      }
+
+      // Outline layer: only an outline-pattern preset writes it.
+      // No pattern = the layer rides through verbatim, so a
+      // transition-only placement stacks over an earlier outline
+      // placement (field merge). maskEnabled:false is a LOCKED
+      // mask override in scoped mode (whole mode differs — file
+      // header): layer kept verbatim, counted as skipped-locked.
+      if (preset.outlinePattern) {
+        const hasMaskOverride =
+          sanitizeMaskEffect(segment.maskEffect) !== undefined ||
+          sanitizeOutlineOnly(segment.outlineOnly) !== undefined;
+        if (segment.maskEnabled === false) {
+          skippedLocked = true;
+        } else if (preserve && hasMaskOverride) {
+          // User override kept verbatim.
+        } else {
+          const mode =
+            preset.outlinePattern[local % preset.outlinePattern.length];
+          next.maskEffect = outlineAssignment(mode);
+          next.outlineOnly = true;
+          wrote = true;
+        }
+      }
+
+      if (wrote) appliedCount += 1;
+      if (skippedLocked) skippedLockedCount += 1;
+      return next;
+    });
+    return finish(
+      nextSegments,
+      appliedCount,
+      skippedLockedCount,
+      range ? { presetId: preset.id, ...range } : null,
+    );
+  }
+
+  // ---- Whole-timeline apply (historical behaviour) -----------
+  let appliedCount = 0;
+  let skippedLockedCount = 0;
   const nextSegments = segments.map((segment, index) => {
     const next: EdlSegment = { ...segment };
+    let wrote = false;
 
     // Transitions: every cut except the first. Locked always
     // respected; preserveOverrides keeps any existing boundary.
@@ -885,6 +1215,7 @@ export function applyAutoEffectPreset(
       delete next.transitionIn;
     } else if (existing?.locked || (preserve && existing)) {
       next.transitionIn = existing;
+      if (existing?.locked) skippedLockedCount += 1;
     } else {
       const step =
         preset.transitionPattern[(index - 1) % preset.transitionPattern.length];
@@ -898,8 +1229,10 @@ export function applyAutoEffectPreset(
         // kinds vary cut to cut, identically on every apply.
         seed: (presetIndex + 1) * 10_000 + index * 137,
       });
-      if (assigned) next.transitionIn = assigned;
-      else delete next.transitionIn;
+      if (assigned) {
+        next.transitionIn = assigned;
+        wrote = true;
+      } else delete next.transitionIn;
     }
 
     // Per-cut outline pattern (some presets): cycle by segment
@@ -912,19 +1245,17 @@ export function applyAutoEffectPreset(
       existingMaskEffect !== undefined || existingOutlineOnly !== undefined;
     if (preset.outlinePattern && !(preserve && hasMaskOverride)) {
       const mode = preset.outlinePattern[index % preset.outlinePattern.length];
-      next.maskEffect = mode
-        ? {
-            ...PERSON_RENDER_DEFAULTS[mode],
-            posterizePalette: [...PERSON_RENDER_DEFAULTS[mode].posterizePalette],
-          }
-        : null;
+      next.maskEffect = outlineAssignment(mode);
       next.outlineOnly = true;
+      wrote = true;
       // The pattern is the point of the tap: a cut previously
       // suppressed with maskEnabled:false would silently hide
       // every assigned outline (request builder suppresses all),
       // so assigning the pattern lifts the suppression — same
       // rule as the Mask tab's withOutline. Preserved overrides
-      // (branch above not taken) keep their suppression.
+      // (branch above not taken) keep their suppression. NOTE:
+      // scoped mode deliberately does NOT lift it — there
+      // maskEnabled:false is a locked mask override.
       if (next.maskEnabled === false) delete next.maskEnabled;
     } else {
       // No pattern (or preserved override): normalise the stored
@@ -945,13 +1276,14 @@ export function applyAutoEffectPreset(
     if (cloneTakeId) next.cloneTakeId = cloneTakeId;
     else delete next.cloneTakeId;
 
+    if (wrote) appliedCount += 1;
     return next;
   });
 
-  return {
-    segments: nextSegments,
-    shuffleFrequency: preset.shuffleFrequency,
-    lookId: 'original', // presets never grade: raw/original always
-    ...(preset.rhythmModeId ? { rhythmModeId: preset.rhythmModeId } : {}),
-  };
+  return finish(
+    nextSegments,
+    appliedCount,
+    skippedLockedCount,
+    placementForScope(preset.id, segments),
+  );
 }

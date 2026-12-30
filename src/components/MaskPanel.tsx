@@ -311,7 +311,7 @@ const MaskProgressStatus = memo(function MaskProgressStatus({
       <View>
         <Text style={styles.caption}>
           {maskState.stage === 'paused-thermal'
-            ? 'Preparing mask — paused to let the phone cool. Preview is interim until it finishes.'
+            ? 'Paused — phone hot, will retry when cool. Preview is interim until it finishes.'
             : `Preparing mask — ${Math.round(maskState.progress * 100)}%. Preview is interim until it finishes.`}
         </Text>
         <View style={styles.maskProgressTrack}>
@@ -331,6 +331,23 @@ const MaskProgressStatus = memo(function MaskProgressStatus({
       </View>
     );
   }
+  if (maskState.status === 'paused-thermal') {
+    // Distinct from a failure: a cooldown retry is already
+    // scheduled; tapping retries now anyway (manual bypass).
+    return (
+      <Pressable
+        onPress={() => {
+          hapticSelection();
+          if (take) void ensurePersonMasks(take, { manual: true });
+        }}
+        accessibilityRole="button"
+        accessibilityLabel="Retry mask preparation now">
+        <Text style={styles.caption}>
+          {maskState.message ?? 'Paused — phone hot, will retry when cool'} — tap to retry now.
+        </Text>
+      </Pressable>
+    );
+  }
   if (
     maskState.status === 'failed' ||
     maskState.status === 'cancelled' ||
@@ -340,14 +357,16 @@ const MaskProgressStatus = memo(function MaskProgressStatus({
       <Pressable
         onPress={() => {
           hapticSelection();
-          if (take) void ensurePersonMasks(take);
+          if (take) void ensurePersonMasks(take, { manual: true });
         }}
         accessibilityRole="button"
         accessibilityLabel="Retry mask preparation">
         <Text style={styles.caption}>
           {maskState.status === 'deferred'
             ? 'Mask preparation deferred (Low Power Mode) — tap to prepare now.'
-            : 'Mask preparation did not finish — tap to retry.'}
+            : maskState.message
+              ? `${maskState.message} Tap to retry now.`
+              : 'Mask preparation did not finish — tap to retry.'}
         </Text>
       </Pressable>
     );
@@ -520,6 +539,7 @@ export const MaskPanel = memo(function MaskPanel({
   cutLabel,
   onApplyOutlineEffect,
   onClearOutlineEffect,
+  onBackgroundPicked,
   cutBackgroundOpacity,
   onCutBackgroundOpacityChange,
 }: {
@@ -557,6 +577,12 @@ export const MaskPanel = memo(function MaskPanel({
   ) => void;
   /** Drop the override entirely — back to inheriting the take. */
   onClearOutlineEffect?: (scope: 'cut' | 'all') => void;
+  /** Latest intent wins (2026-12-30 decoupling): a plate pick or
+   *  mask switch-on fires this with the affected take ids; the
+   *  editor clears outlineOnly + lifts maskEnabled:false on
+   *  those takes' cuts (keeping maskEffect, which now renders
+   *  over the picked plate). */
+  onBackgroundPicked?: (takeIds: readonly string[]) => void;
   /** Selected cut's background-opacity override 0..1;
    *  undefined = inherit the take plate's opacity. The editor
    *  owns the EDL field (EdlSegment.backgroundOpacity). */
@@ -664,7 +690,16 @@ export const MaskPanel = memo(function MaskPanel({
     setPendingAnimate(null);
     setNote(null);
     studio.applyTakeBackground(applyToAll ? 'all' : [selectedTake.id], background);
+    // Plate pick = latest intent: the picked plate must show,
+    // not stay hidden behind an outline-only cut / suppressed
+    // cut. Switching the mask OFF (background null) is not a
+    // pick and fires nothing.
+    if (background) notifyBackgroundPicked();
   };
+  const notifyBackgroundPicked = () =>
+    onBackgroundPicked?.(
+      applyToAll ? studio.takes.map((t) => t.id) : selectedTake ? [selectedTake.id] : [],
+    );
   /** Mask-stack edits (edge / light match / composite)
    *  patch each target take's OWN mask via applyTakeEffects — NOT
    *  the legacy background function form, which returned null for
@@ -826,6 +861,8 @@ export const MaskPanel = memo(function MaskPanel({
             gradientEnd: action.preset.end,
             gradientDirection: action.preset.direction,
           });
+          // A preset tile is a plate pick too (latest intent).
+          notifyBackgroundPicked();
           break;
         case 'solid':
           apply({
@@ -1044,6 +1081,8 @@ export const MaskPanel = memo(function MaskPanel({
         (selectedTake ? remembered[selectedTake.id] : undefined) ??
         fallback,
     }));
+    // Switch-on is a plate pick too (latest intent wins).
+    onBackgroundPicked?.(targets.map((t) => t.id));
   };
   // Person scale / position for the targeted take(s): the
   // take's own transform when set, else the project framing.
@@ -1190,14 +1229,23 @@ export const MaskPanel = memo(function MaskPanel({
       <MaskProgressWatcher
         takeId={maskTake?.id ?? null}
         takeUri={maskTake?.uri ?? null}
-        autoStart={!!current}
+        autoStart={!!current || outlineOnly || !!outlineEffect}
       />
       {/* Primary: outline effects over the original room. */}
       <Text style={styles.outlineTitle}>Mask effects</Text>
       <Text style={styles.caption}>
-        Artistic, outline and clone effects on you, room untouched — no background swap needed.
-        {outlineEffect && outlineOnly ? ` Now: ${outlineStateLabel}.` : ''}
+        Artistic, outline and clone effects on you — over your background when one is on,
+        room untouched when it is not.
+        {outlineEffect !== undefined ? ` Now: ${outlineStateLabel}.` : ''}
       </Text>
+      {/* Mask status/retry for outline-only (and orphan-effect)
+          cuts too: these need the mask with no plate on, and the
+          background section below starts collapsed — without
+          this the prep state was invisible and unretryable. The
+          background section keeps its own copy while open. */}
+      {(outlineOnly || outlineEffect) && !(backgroundOpen && current) ? (
+        <MaskProgressStatus takeId={maskTake?.id ?? null} takeUri={maskTake?.uri ?? null} />
+      ) : null}
       {hasSelectedCut ? (
         <SegmentedControl<'cut' | 'all'>
           options={[

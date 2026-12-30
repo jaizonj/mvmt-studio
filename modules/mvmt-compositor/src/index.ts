@@ -6,6 +6,7 @@ import type { ViewStyle } from 'react-native';
 // Swift engine mirrors it and tests/matte-cache.test.cjs fails on
 // drift. Bridge defaults below read from it — no second literals.
 import { PERSON_MASK_RECIPE } from '../../../src/lib/matteCache';
+import type { VideoEffectKind } from '../../../src/lib/videoEffects';
 
 /**
  * MvmtCompositor — MVMT Studio's native media engine (iOS only).
@@ -378,7 +379,25 @@ export interface CompositePersonRender {
     | 'inset-clone'
     | 'twin-clone'
     | 'triple-clone'
-    | 'mirror-clone';
+    | 'mirror-clone'
+    // Artistic person modes (2026-12-30): native mode strings are
+    // the stored ids verbatim (posterStencil.ts PERSON_EFFECT_MODES
+    // / NATIVE_PERSON_RENDER_MODE) — the full artistic set must be
+    // spellable here or personRenderPayload needs a cast to cross.
+    | 'torn-paper'
+    | 'sticker-peel'
+    | 'chalk-sketch'
+    | 'ink-splash'
+    | 'halftone-dissolve'
+    | 'neon-trace'
+    | 'mirror-shard'
+    | 'film-strip'
+    | 'spray-stencil'
+    | 'echo-step-print'
+    | 'photo-polaroid'
+    | 'photo-stamp'
+    | 'photo-stack'
+    | 'outline-flash';
   /** Primary effect colour (#RRGGBB): silhouette fill, halftone
    *  ink, neon line/glow, splatter droplets, sticker outline,
    *  echo clones. */
@@ -455,6 +474,45 @@ export interface CompositePersonRender {
   echoOpacity: number;
   /** Sticker drop-shadow strength 0..1 (app sends 0). */
   shadowStrength: number;
+}
+
+/**
+ * One resolved per-cut video effect (CapCut-style sustained /
+ * animation effect, src/lib/videoEffects.ts catalog), as resolved
+ * by edlToCompositeRequest against the segment's TIMELINE length:
+ * the window is concrete clip-local seconds (catalog anchor /
+ * whole-cut defaults already folded in, clamped into the cut), so
+ * the native kernel (VideoEffects.swift MvmtVideoEffectSpec) never
+ * re-derives edit decisions. Preview and export carry the identical
+ * list through the one request builder.
+ *
+ * `paramsJson` is the numeric param dictionary as JSON (Expo
+ * records have no mixed-value dictionary field — same discipline
+ * as transitionInParamsJson): catalog number params ride by name,
+ * booleans as 1/0, and enum params are encoded numerically per the
+ * VideoEffects.swift header — direction-like enums as `direction`
+ * sign (+1 = the catalog default direction for the kind, -1 =
+ * reversed), axis-like enums as `vertical` (1 = vertical axis,
+ * 0 = horizontal, 0.5 = diagonal/quad where the catalog offers
+ * it), remaining enums as their catalog option index under their
+ * own key (unknown params are ignored natively until a kernel
+ * reads them). Encoding lives in src/lib/edl.ts
+ * (videoEffectParamsJson), driven by the catalog param specs.
+ */
+export interface CompositeClipVideoEffect {
+  /** Catalog kind id (src/lib/videoEffects.ts VideoEffectKind). */
+  kind: VideoEffectKind;
+  /** Universal strength 0..1. */
+  intensity: number;
+  /** Window start, clip-local seconds from the cut start. */
+  startOffsetSeconds: number;
+  /** Window length in seconds (whole-cut effects carry the cut's
+   *  full timeline length). */
+  durationSeconds: number;
+  /** Deterministic noise seed, assigned once on apply. */
+  seed: number;
+  /** Numeric params as JSON — see the interface header. */
+  paramsJson: string;
 }
 
 export interface CompositeClipInput {
@@ -542,6 +600,15 @@ export interface CompositeClipInput {
   locationJumpCutOffsetFrames?: number;
   /** Person-masking background for this clip; absent = None. */
   background?: CompositeClipBackground;
+  /**
+   * Per-cut video effects stack (<= 8, applied in order over the
+   * staged frame — mask/background/Look already applied), resolved
+   * by edlToCompositeRequest. Whole-frame effects: they need NO
+   * person mask, so their presence never adds the take to
+   * maskRequiredTakeIds. Absent = no effects, the historical
+   * request byte-identical.
+   */
+  videoEffects?: CompositeClipVideoEffect[];
   /**
    * This clip's OWN resolved look (per-take look, stamped by
    * withPerTakeLooks in src/lib/backgrounds.ts). Only read when

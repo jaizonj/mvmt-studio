@@ -237,7 +237,6 @@ export const NativePreview = memo(
   const lastPositionRef = useRef(0);
   const builtOnceRef = useRef(false);
   const buildingRef = useRef(false);
-  const pausedRef = useRef(paused);
   // Serialized latest-only build queue (P0 above). All queue state
   // lives in refs: scheduling a build must not re-render, and the
   // timer/in-flight callbacks below close over stable refs only.
@@ -302,21 +301,22 @@ export const NativePreview = memo(
       // Superseded while resolving the tier: skip the native build
       // entirely instead of building a composition nobody wants.
       if (isStale()) return;
-      // Release the old preview BEFORE rebuilding when paused: the
-      // user is not watching motion, so a black frame under the
-      // Updating indicator is safe, and freeing the old masked
-      // composition first means two never coexist. Awaited, so the
-      // memory is actually back before createPreview allocates.
-      // While PLAYING the old preview keeps playing (smooth, no
-      // black flash) and is released after the swap below — still
-      // at most old + one building, never a concurrent pile-up.
-      if (pausedRef.current && previewIdRef.current) {
-        const previousId = previewIdRef.current;
-        previewIdRef.current = null;
-        setPreviewId(null);
-        await releasePreview(previousId).catch(() => undefined);
-        if (isStale()) return;
-      }
+      // Keep the old preview until the new one is ready, paused
+      // or playing: the paused path used to release
+      // first (black frame under the Updating indicator, native
+      // view torn down and recreated, an awaited release before
+      // createPreview could even start). Keeping it is the same
+      // bound the playing path already ran under — the serialized
+      // latest-only queue means at most old + one building ever
+      // coexist, never a pile-up — and a paused old preview is
+      // not decoding motion, so coexistence costs less than the
+      // playing case, not more. Everything that targets the
+      // visible preview re-applies on swap by previewId effect
+      // (paused state, compare, morph, position seek below), and
+      // a failed build now keeps the working frame while paused
+      // exactly as it already did while playing, instead of
+      // dropping to the fallback. The old id is released after
+      // the swap below.
       const id = await createPreview({
         ...previewRenderRequest(job.request, canvasScale),
         ...(compareRef.current ? { previewCompare: compareRef.current } : {}),
@@ -348,8 +348,8 @@ export const NativePreview = memo(
       if (!isStale()) {
         buildingRef.current = false;
         // Keep the working frame if we have one; only a build with
-        // no surviving preview (first build, or old released while
-        // paused) replaces preview with the fallback.
+        // no surviving preview (first build) replaces preview
+        // with the fallback.
         if (!previewIdRef.current) setFailed(true);
         onStatusRef.current?.('error');
       }
@@ -444,12 +444,11 @@ export const NativePreview = memo(
     };
   }, []);
 
-  // Play/pause follows the prop — a control, not a rebuild. The
-  // ref copy is read at build start (after the debounce), so a
-  // pause-then-edit in the same render still releases the old
-  // preview before rebuilding.
+  // Play/pause follows the prop — a control, not a rebuild. Keyed
+  // by previewId too, so a rebuild swap re-applies the current
+  // paused state to the new preview (the old one kept the old
+  // state until release, paused or playing alike).
   useEffect(() => {
-    pausedRef.current = paused;
     if (previewId) void setPreviewPaused(previewId, paused).catch(() => undefined);
   }, [previewId, paused]);
 

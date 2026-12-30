@@ -10,6 +10,89 @@ import UIKit
 // records empty and assign each field (see CompositeResultRecord use
 // in the engine below).
 
+/// One per-clip whole-frame video effect (VideoEffects.swift
+/// kernels; catalog src/lib/videoEffects.ts). JS sends the
+/// RESOLVED form: concrete clip-local window in seconds (whole-cut
+/// and end-anchored windows already resolved against the cut
+/// length) and paramsJson as a flat numeric map — enum params
+/// pre-encoded by the bridge (direction as a sign, axis as
+/// "vertical" > 0.5; see VideoEffects.swift header). Every field
+/// defaults so a malformed entry degrades to a dropped effect in
+/// `spec` below, never a failed bridge conversion for the whole
+/// composition.
+struct CompositeVideoEffectRecord: Record {
+  /// Catalog kind id, e.g. 'shake' / 'fade-in'. Unknown kinds are
+  /// identity in the kernel, never a substitution.
+  @Field
+  var kind: String = ""
+
+  /// Universal strength 0..1.
+  @Field
+  var intensity: Double = 1
+
+  /// Window start, clip-local seconds from the segment start.
+  @Field
+  var startOffsetSeconds: Double = 0
+
+  /// Window length seconds (concrete, JS-resolved).
+  @Field
+  var durationSeconds: Double = 0
+
+  /// Deterministic seed (assigned when applied, never re-rolled).
+  @Field
+  var seed: Double = 0
+
+  /// Flat numeric params as JSON; absent = catalog defaults in
+  /// the kernel. Non-numeric values are ignored (enums arrive
+  /// pre-encoded, above); bools read as 1/0.
+  @Field
+  var paramsJson: String? = nil
+
+  /// Bridge record -> kernel spec, or nil when the entry cannot
+  /// change a pixel (empty kind, non-finite window/intensity, or
+  /// intensity at the kernel's identity floor) — dropping those
+  /// here keeps an all-off stack from forcing the custom
+  /// compositor / body-span staging for nothing. Seed is clamped
+  /// in Double first: Int() of a huge/NaN seed traps.
+  var spec: MvmtVideoEffectSpec? {
+    let trimmedKind = kind.trimmingCharacters(in: .whitespaces)
+    guard !trimmedKind.isEmpty,
+      intensity.isFinite, startOffsetSeconds.isFinite,
+      durationSeconds.isFinite
+    else { return nil }
+    let clampedIntensity = max(0, min(1, intensity))
+    guard clampedIntensity > 0.001 else { return nil }
+    var params: [String: Double] = [:]
+    if let paramsJson,
+      let data = paramsJson.data(using: .utf8),
+      let obj = try? JSONSerialization.jsonObject(with: data),
+      let dict = obj as? [String: Any]
+    {
+      for (key, value) in dict {
+        let number: Double?
+        if let nsNumber = value as? NSNumber {
+          number = nsNumber.doubleValue
+        } else if let string = value as? String {
+          number = Double(string)
+        } else {
+          number = nil
+        }
+        if let number, number.isFinite {
+          params[key] = number
+        }
+      }
+    }
+    return MvmtVideoEffectSpec(
+      kind: trimmedKind,
+      intensity: clampedIntensity,
+      startSeconds: startOffsetSeconds,
+      durationSeconds: durationSeconds,
+      seed: seed.isFinite
+        ? Int(min(2_147_483_647, max(-2_147_483_648, seed))) : 0,
+      params: params)
+  }
+}
+
 struct CompositeClipRecord: Record {
   @Field
   var uri: String
@@ -105,6 +188,13 @@ struct CompositeClipRecord: Record {
   /// stage: mask + background compose BEFORE any transition).
   @Field
   var background: CompositeClipBackgroundRecord? = nil
+
+  /// Whole-frame video effects for this clip, in stack order
+  /// (applied over the staged frame, before any transition blend
+  /// and before the Look grade). Absent/empty = none, the
+  /// historical path byte-identical.
+  @Field
+  var videoEffects: [CompositeVideoEffectRecord]? = nil
 
   /// This clip's OWN resolved look (per-take look, stamped by
   /// withPerTakeLooks in src/lib/backgrounds.ts). Only read when
@@ -376,7 +466,11 @@ final class MvmtVideoCompositionInstruction: AVMutableVideoCompositionInstructio
   /// Core GPU transition window (Transitions.swift), if any.
   /// Per-instruction only — no global slot (architecture §4.1).
   var mvmtCoreTransition: MvmtTransitionDescriptor?
-  /// Body span whose clip needs the mask/background stage.
+  /// Body span whose clip needs the mask/background stage — or
+  /// carries video effects (they ride inside the descriptor, as
+  /// they do in mvmtCoreTransition's outgoing/incoming, so
+  /// carriedCopy below and the preview span registry transport
+  /// them with no field of their own).
   var mvmtSingleClip: MvmtClipLayerDescriptor?
   /// Scene-tab before/after compare state (Transitions.swift).
   /// Installed ONLY on preview builds' instructions, shared by
@@ -796,7 +890,14 @@ final class LookVideoCompositor: NSObject, AVVideoCompositing {
   /// GPU-context setup again on the next frame. CIContext is
   /// thread-safe and requests arrive serially on the compositor
   /// queue in practice (frameLock below serializes them outright).
-  private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+  /// cacheIntermediates false (the PersonMaskEngine /
+  /// PosterStencil pattern): every frame's graph is unique
+  /// (new source frame, new progress), so retained intermediates
+  /// are never re-read — caching them only pins full-canvas
+  /// buffers between frames.
+  private let ciContext = CIContext(options: [
+    .useSoftwareRenderer: false, .cacheIntermediates: false,
+  ])
   private var renderContext: AVVideoCompositionRenderContext?
   /// Last render size renderContextChanged reported. State only —
   /// frame rendering always reads request.renderContext.size, so a
@@ -1007,10 +1108,16 @@ final class LookVideoCompositor: NSObject, AVVideoCompositing {
       let renderExtent = CGRect(origin: .zero, size: renderSize)
 
       // Composite the instruction's layers, in array order (later
-      // layers over earlier ones), onto a black base — the EDL
-      // shape is one full-frame layer at a time (sequential cuts),
-      // but the loop is the general one.
-      var composed = CIImage(color: .black).cropped(to: renderExtent)
+      // layers over earlier ones) — the EDL shape is one
+      // full-frame layer at a time (sequential cuts), but the
+      // loop is the general one. Nil until a layer lands: an
+      // opaque full-frame layer occludes everything beneath it,
+      // so the black base is only built under a faded / partial
+      // first layer (dip ramps, scaled-down framing), never
+      // under the common single opaque full-frame layer — one
+      // fewer full-canvas over node per frame. No layers at all
+      // still finishes black below.
+      var composed: CIImage?
       // videoCompositionInstruction is typed as the protocol in
       // current SDKs; layerInstructions lives on the concrete
       // AVVideoCompositionInstruction class (CI 42939378886). A
@@ -1153,7 +1260,26 @@ final class LookVideoCompositor: NSObject, AVVideoCompositing {
           image = image.transformed(by: ciTransform)
         }
 
-        composed = image.composited(over: composed)
+        // Opaque + covering the whole render extent (half-pixel
+        // tolerance for transform rounding): this layer hides
+        // the black base and anything under it, so it becomes
+        // the composite outright. Anything else composites over
+        // what came before, black base first when nothing has.
+        let imageExtent = image.extent
+        if opacity >= 0.999,
+          imageExtent.width.isFinite, imageExtent.height.isFinite,
+          imageExtent.minX <= renderExtent.minX + 0.5,
+          imageExtent.minY <= renderExtent.minY + 0.5,
+          imageExtent.maxX >= renderExtent.maxX - 0.5,
+          imageExtent.maxY >= renderExtent.maxY - 0.5
+        {
+          composed = image
+        } else if let existing = composed {
+          composed = image.composited(over: existing)
+        } else {
+          composed = image.composited(
+            over: CIImage(color: .black).cropped(to: renderExtent))
+        }
       }
 
       // Core transition / staged single clip replaces the plain
@@ -1167,7 +1293,10 @@ final class LookVideoCompositor: NSObject, AVVideoCompositing {
       // Grade the finished composite with the same chain the
       // export transcode applies. gradedImage pins its output to
       // its input's extent, so hand it exactly the render frame.
-      var output = composed.cropped(to: renderExtent)
+      // Nil composite = no layer produced a frame (gap / foreign
+      // instruction): the historical black frame.
+      var output = (composed ?? CIImage(color: .black).cropped(to: renderExtent))
+        .cropped(to: renderExtent)
       var look = LookCompositorStore.current
       if let mvmtInstruction, mvmtInstruction.mvmtParamsInstalled {
         look = mvmtInstruction.mvmtLook
@@ -2110,6 +2239,16 @@ private enum MvmtCompositorEngine {
       let half = $0.transitionInHalfSeconds ?? 0
       return half.isFinite ? min(5, max(0, half)) : 0
     }
+    // Per-clip video effects, parsed ONCE from the bridge records
+    // (malformed/off entries dropped in CompositeVideoEffectRecord
+    // .spec; capped at the kernel's 24). Every consumer reads
+    // these specs — core routing below, the clip-layer descriptors
+    // (clipLayer), body-span staging — never the raw records, so
+    // preview and export stage the identical stack.
+    let clipVideoEffects: [[MvmtVideoEffectSpec]] = clips.map { clip in
+      Array((clip.videoEffects ?? []).compactMap { $0.spec }.prefix(24))
+    }
+    let hasVideoEffects = clipVideoEffects.contains { !$0.isEmpty }
     let coreKinds: [MvmtTransitionKind?] = clips.indices.map { index in
       guard index > 0, transitionHalves[index] > 0 else {
         return nil
@@ -2128,13 +2267,27 @@ private enum MvmtCompositorEngine {
           legacyKind: clips[index].transitionInKind,
           paramsJson: clips[index].transitionInParamsJson,
           colorHex: clips[index].transitionInColorHex,
-          easing: clips[index].transitionInEasing))
+          easing: clips[index].transitionInEasing),
+        // A video effect on either neighbour likewise forces a
+        // legacy dip/crossfade onto the GPU path: the ramp blends
+        // raw frames (effect missing inside the window, pop at
+        // its edges) and body-span staging would swallow a dip
+        // ramp outright. On the GPU path both sides stage +
+        // effect first, then blend — the background rule, same
+        // reason.
+        outgoingHasVideoEffects: !clipVideoEffects[index - 1].isEmpty,
+        incomingHasVideoEffects: !clipVideoEffects[index].isEmpty)
     }
     let hasCoreTransition = coreKinds.contains { $0 != nil }
     let hasBackground = clips.contains { $0.background != nil }
     /// Custom compositor needed on preview AND the first export
-    /// pass (both frames / mask stage live only there).
-    let needsCustomCompositor = hasCoreTransition || hasBackground
+    /// pass (both frames / mask stage / video effects live only
+    /// there). An effect-only composition (no transition, no
+    /// background) still needs it: body spans stage through
+    /// mvmtSingleClip below, and export must burn effects in the
+    /// first pass (overlays/grade defer as for backgrounds).
+    let needsCustomCompositor =
+      hasCoreTransition || hasBackground || hasVideoEffects
 
     // ---- Preload unique clip assets in parallel (perf) ----
     // Dedupe by URI (first-seen order) and load every unique
@@ -2643,7 +2796,12 @@ private enum MvmtCompositorEngine {
         takeUri: clips[clipIndex].uri,
         takeId: clips[clipIndex].takeId ?? "",
         sourceStartSeconds: segmentSourceStarts[clipIndex],
-        speed: segmentSpeeds[clipIndex])
+        speed: segmentSpeeds[clipIndex],
+        // Effects ride inside the descriptor: transition spans
+        // (outgoing/incoming) and body spans (mvmtSingleClip)
+        // both carry them through instruction copy/mutableCopy
+        // and the preview span registry with no extra field.
+        videoEffects: clipVideoEffects[clipIndex])
     }
     func coreDescriptor(
       into i: Int, boundary: CMTime, half: Double,
@@ -2792,14 +2950,21 @@ private enum MvmtCompositorEngine {
           range: CMTimeRange(start: bodyStart, end: bodyEnd),
           layers: [LayerSpec(
             track: compositionVideoTrack, transform: segmentTransforms[index], opacityRamps: ramps)],
-          // Mask/background stage for this clip's body span;
-          // nil for plain clips (today's exact path). Preview
-          // builds with a background SOMEWHERE also stage plain
-          // clips (no opacity ramps — the stage ignores ramps, so
-          // dip spans keep the legacy composite) so Scene-tab
-          // compare (matte especially) reads consistently across
-          // cuts; export builds are untouched.
+          // Mask/background/video-effect stage for this clip's
+          // body span; nil for plain clips (today's exact path).
+          // An effect-only clip (no background) stages here too —
+          // that descriptor is the only seat its effects render
+          // from outside a transition window, preview and export
+          // alike (ramps are empty then: an effect neighbour
+          // forced any dip/crossfade boundary onto the core path
+          // above, so no ramp survives for the stage to swallow).
+          // Preview builds with a background SOMEWHERE also stage
+          // plain clips (no opacity ramps — the stage ignores
+          // ramps, so dip spans keep the legacy composite) so
+          // Scene-tab compare (matte especially) reads
+          // consistently across cuts; export builds are untouched.
           singleClip: clips[index].background != nil
+            || !clipVideoEffects[index].isEmpty
             || (!forExport && hasBackground && ramps.isEmpty)
             ? clipLayer(
               index, track: compositionVideoTrack,

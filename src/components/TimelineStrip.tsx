@@ -527,15 +527,27 @@ function sampleTimesForClip(clip: {
   return times;
 }
 
+/** Bump the thumbnail generation of exactly `clipIds` (new record,
+ *  untouched clips keep their count — and their memo bail-out). */
+function bumpThumbTicks(
+  prev: Record<string, number>,
+  clipIds: Iterable<string>,
+): Record<string, number> {
+  const next = { ...prev };
+  for (const clipId of clipIds) next[clipId] = (next[clipId] ?? 0) + 1;
+  return next;
+}
+
 /**
  * One cut on the strip, memoized on PRIMITIVE props (perf audit
  * 2026-12-24): playback ticks (4Hz) and ruler-scrub moves re-render
  * the strip shell for the playhead, but a segment whose own fields,
  * selection and active flag are unchanged bails out — its filmstrip
  * Images, label and badges are not rebuilt. `thumbTick` is the one
- * deliberate invalidation: it changes when thumbnail generation
- * lands, so placeholders swap for frames exactly as before. During
- * a trim drag only the two cuts whose lengths change re-render.
+ * deliberate invalidation, and it is PER CLIP: it changes only for
+ * the cuts whose thumbnail batch just landed, so one cut's frames
+ * arriving never re-renders every other segment. During a trim
+ * drag only the two cuts whose lengths change re-render.
  */
 const ClipSegment = memo(function ClipSegment({
   clipId,
@@ -715,8 +727,12 @@ function StripHeaderTime({
 function PlayheadLayer({ store, total }: { store: TickStore<number>; total: number }) {
   const playbackSeconds = useTickValue(store);
   const playheadX = Math.min(Math.max(0, playbackSeconds), total) * DEFAULT_PX_PER_SECOND;
+  // Transform, not `left`: a 4Hz playhead move is a compositor
+  // translate of the fixed left:0 box, never a layout pass.
   return (
-    <View style={[styles.playhead, { left: playheadX }]} pointerEvents="none">
+    <View
+      style={[styles.playhead, { transform: [{ translateX: playheadX }] }]}
+      pointerEvents="none">
       <View style={styles.playheadKnob} />
     </View>
   );
@@ -796,10 +812,38 @@ export const TimelineStrip = memo(function TimelineStrip({
   const scrollRef = useRef<ScrollViewInstance>(null);
   const scrollOffsetRef = useRef(0);
   const viewportWidthRef = useRef(0);
-  const [thumbTick, setThumbTick] = useState(0);
+  // Per-clip thumbnail invalidation (clipId -> generation count):
+  // a landed batch bumps only the cuts it generated frames for.
+  const [thumbTicks, setThumbTicks] = useState<Record<string, number>>({});
   // True while a handle/ruler gesture owns the touch — the strip's own
   // horizontal scroll must not fight it.
   const [gestureActive, setGestureActive] = useState(false);
+  // Synchronous mirror for async thumbnail completions (the state
+  // closure they capture is from batch-start), plus the clip ids
+  // whose landed batch is waiting for the gesture to end.
+  const gestureActiveRef = useRef(false);
+  const pendingThumbClipIdsRef = useRef(new Set<string>());
+  // Mounted flag for thumbnail completions. NOT an effect-cleanup
+  // `alive` flag: the generation effect re-runs on gesture
+  // start/end, and its cleanup must not discard a batch that
+  // lands mid-gesture — that batch's invalidation is parked
+  // above and flushed on gesture end. Only unmount discards.
+  const stripMountedRef = useRef(false);
+  useEffect(() => {
+    stripMountedRef.current = true;
+    return () => {
+      stripMountedRef.current = false;
+    };
+  }, []);
+  const handleGestureActiveChange = useCallback((active: boolean) => {
+    gestureActiveRef.current = active;
+    setGestureActive(active);
+    if (!active && pendingThumbClipIdsRef.current.size > 0) {
+      const clipIds = [...pendingThumbClipIdsRef.current];
+      pendingThumbClipIdsRef.current.clear();
+      setThumbTicks((prev) => bumpThumbTicks(prev, clipIds));
+    }
+  }, []);
 
   const total = useMemo(
     () => clips.reduce((sum, c) => sum + Math.max(0, c.lengthSeconds), 0),
@@ -979,10 +1023,21 @@ export const TimelineStrip = memo(function TimelineStrip({
     [clips, samples],
   );
 
-  // Generate any thumbnails not already cached, then re-render once.
+  // Generate any thumbnails not already cached, then re-render
+  // only the cuts the batch served. Never START generation while
+  // a gesture owns the touch: a trim drag rewrites sample times
+  // every move, so starting then burns decoder work on frames
+  // for lengths that no longer exist and lands re-renders
+  // mid-drag. The effect re-runs when the gesture ends and
+  // generates once, for the final lengths. A batch already in
+  // flight when the gesture starts cannot be cancelled
+  // (loadThumbnails has no cancel), so its invalidation is
+  // parked and flushed on gesture end instead of re-rendering
+  // segments under the finger.
   useEffect(() => {
-    let alive = true;
+    if (gestureActive) return;
     const byUri = new Map<string, number[]>();
+    const clipIdsByUri = new Map<string, string[]>();
     for (const clip of clips) {
       if (!clip.sourceUri) continue;
       for (const t of samples.get(clip.id) ?? []) {
@@ -990,18 +1045,27 @@ export const TimelineStrip = memo(function TimelineStrip({
           const list = byUri.get(clip.sourceUri) ?? [];
           list.push(t);
           byUri.set(clip.sourceUri, list);
+          const clipIds = clipIdsByUri.get(clip.sourceUri) ?? [];
+          if (!clipIds.includes(clip.id)) clipIds.push(clip.id);
+          clipIdsByUri.set(clip.sourceUri, clipIds);
         }
       }
     }
     if (byUri.size === 0) return;
+    const servedClipIds = [...new Set([...clipIdsByUri.values()].flat())];
     Promise.all([...byUri.entries()].map(([uri, times]) => loadThumbnails(uri, times))).then(() => {
-      if (alive) setThumbTick((n) => n + 1);
+      if (!stripMountedRef.current) return;
+      if (gestureActiveRef.current) {
+        for (const clipId of servedClipIds) pendingThumbClipIdsRef.current.add(clipId);
+      } else {
+        setThumbTicks((prev) => bumpThumbTicks(prev, servedClipIds));
+      }
     });
-    return () => {
-      alive = false;
-    };
+    // No cleanup discarding the batch (see stripMountedRef): a
+    // superseded batch landing late only bumps its own clips,
+    // which re-read the cache for their current sample times.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [samplesKey]);
+  }, [samplesKey, gestureActive]);
 
   // Keep the playhead in view while the preview plays — never while
   // the user is scrubbing or dragging a trim handle. Subscribed to
@@ -1080,7 +1144,7 @@ export const TimelineStrip = memo(function TimelineStrip({
               enabled={!!onScrub}
               emitScrub={emitScrub}
               hasScrub={hasScrub}
-              onGestureActiveChange={setGestureActive}>
+              onGestureActiveChange={handleGestureActiveChange}>
               {rulerTicks}
             </RulerBand>
             <View style={styles.stripRow}>
@@ -1099,11 +1163,11 @@ export const TimelineStrip = memo(function TimelineStrip({
                     clipCount={clips.length}
                     selected={selectedClipId === clip.id}
                     showTrimHandles={!!onTrimDrag}
-                    thumbTick={thumbTick}
+                    thumbTick={thumbTicks[clip.id] ?? 0}
                     onSelectClip={onSelectClip}
                     emitTrimDrag={emitTrimDrag}
                     getScale={getScale}
-                    onGestureActiveChange={setGestureActive}
+                    onGestureActiveChange={handleGestureActiveChange}
                   />
                 </ShuffleSettle>
               ))}
@@ -1132,7 +1196,7 @@ export const TimelineStrip = memo(function TimelineStrip({
                           emitScrubSeconds={emitScrubSeconds}
                           getScale={getScale}
                           getState={getTransitionState}
-                          onGestureActiveChange={setGestureActive}
+                          onGestureActiveChange={handleGestureActiveChange}
                         />
                       ) : null;
                     boundaryX += Math.max(18, clip.lengthSeconds * pxPerSecond);
@@ -1306,6 +1370,7 @@ const styles = StyleSheet.create({
   },
   playhead: {
     position: 'absolute',
+    left: 0,
     top: 0,
     bottom: 0,
     width: 2,

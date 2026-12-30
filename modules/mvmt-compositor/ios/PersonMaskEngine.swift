@@ -24,9 +24,11 @@ import Vision
 //      person-isolation ladder (docs/audits/ai-isolation-
 //      segmentation.md): quality "auto" (default) = person
 //      INSTANCE mask union (iOS 17+, up to 4 people) with
-//      semantic .accurate verification on the first empty/
-//      crowded frame of a run, then ~1 s periodic (every frame
-//      only while the instance rung is proven blind/truncated);
+//      semantic .accurate verification on EVERY empty frame
+//      (an unverified empty must never bake as authoritative —
+//      recipe v6) and on the first crowded frame of a run, then
+//      ~1 s periodic (every frame only while crowd truncation
+//      is proven);
 //      pre-iOS 17 "auto" = semantic .accurate; explicit
 //      accurate/balanced/fast pin the semantic tier. All
 //      on-device, revisions pinned, one matte format out.
@@ -40,7 +42,8 @@ import Vision
 //      pass — skipped (zero flow, valid) on authoritative-empty
 //      and near-static-mask intervals, where identity warp is
 //      the correct matte motion. Low Power bakes shed the flow
-//      + verify rungs under a distinct cache key (lp-shed).
+//      + crowd-verify rungs under a distinct cache key
+//      (lp-shed); empty-frame verification is never shed.
 //   3. Stabilize at precompute: dropout repair (single/partial/
 //      double + held frames) -> median-of-3 -> bidirectional
 //      motion-compensated EMA, motion-adaptive + confidence-
@@ -204,7 +207,11 @@ enum PersonMaskEngine {
   /// cut-frame snap, sample-phase correction, HEVC bitrate).
   /// v5: person-isolation ladder ("auto" instance-union/accurate,
   /// pinned revisions, authoritative-empty handling).
-  static let recipeVersion = 5
+  /// v6: every instance-empty sample is semantic-verified before
+  /// it may bake authoritative-empty (periodic/Low-Power-shed
+  /// empties previously baked unverified zero mattes — poisoned
+  /// caches must re-prepare, hence the bump).
+  static let recipeVersion = 6
   /// Mirrors PERSON_MASK_RECIPE in src/lib/matteCache.ts — the JS
   /// recipe is the single source; tests/matte-cache.test.cjs
   /// fails on drift. Bump recipeVersion for baked-shape changes
@@ -251,22 +258,34 @@ enum PersonMaskEngine {
   /// (y-up vs pixel-row y-down) disagrees with mask rows on
   /// device — check with a vertical-motion warp test.
   static let flowSignY: Float = 1
-  /// Flow-skip / periodic-verify thresholds (perf pass
+  /// Flow-skip / crowd-verify thresholds (perf pass
   /// 2026-12-28). Deliberately NOT folded into Recipe.keyPart:
-  /// caches baked before them ran full optical flow and
-  /// per-sample semantic verification — a superset of this
-  /// work — so serving them stays quality-safe and upgrading
-  /// does not force a mass reprepare. The low-power shed IS
+  /// they only skip work whose result is provably unchanged
+  /// (near-static flow) or re-check a non-empty crowd matte,
+  /// so tuning them must not force a mass reprepare. (The
+  /// empty-frame verify cadence that used to live here DID
+  /// change baked mattes — recipe v6 removed it and bumped
+  /// recipeVersion instead.) The low-power shed IS
   /// folded into the key (Recipe.lowPowerShed): a shed matte
   /// is a subset and must never pose as the full recipe.
   /// Sampled mean-abs mask diff (0...255, stride 4) at or
   /// below which an interval is near-static: ~1 px of edge
   /// motion at stored size, so zero flow warps identically.
   static let flowSkipStaticDiff = 0.35
-  /// Semantic re-verification cadence while a take stays
-  /// instance-empty or at the 4-instance crowd cap (the first
-  /// such frame always verifies; see segmentFrame).
+  /// Semantic re-verification cadence while a take stays at
+  /// the 4-instance crowd cap (the first such frame always
+  /// verifies; see segmentFrame). Instance-empty frames verify
+  /// EVERY sample (recipe v6) — no cadence applies to them.
   static let verifyIntervalSeconds = 1.0
+  /// Cumulative thermal-pause budget per bake: past this the
+  /// job fails to the live fallback instead of freezing
+  /// unbounded on a hot phone (and instead of shedding work
+  /// mid-bake, which would store a subset matte under the
+  /// full recipe key). Under the JS export gate's 90 s
+  /// paused-thermal watchdog, so the native failure — not a
+  /// watchdog timeout — is what the gate sees. Failure
+  /// behaviour only, deliberately not folded into the key.
+  static let thermalPauseCapSeconds = 60.0
 
   struct Recipe {
     var fps: Double
@@ -277,7 +296,8 @@ enum PersonMaskEngine {
     /// (540|960|1280) and existing caches stay valid.
     var maskShortEdge: Int = PersonMaskEngine.maskShortEdge
     /// Baked under Low Power Mode shedding (no optical flow,
-    /// no semantic verify rung). Part of the cache key when
+    /// no crowd-verify rung; empty-frame semantic verification
+    /// is never shed). Part of the cache key when
     /// true — appended as a suffix so the full recipe's key
     /// string stays byte-identical and existing full caches
     /// keep hitting. Snapshotted by recipe() at prepare time
@@ -1162,6 +1182,17 @@ enum PersonMaskEngine {
     var previousAuthoritativeEmpty = false
     var previousHeld = false
     var previousFlowBuffer: CVPixelBuffer?
+    /// Previous source frame whose flow-resolution downscale
+    /// is deferred (lazy flow prep, below): set instead of
+    /// previousFlowBuffer when the interval that produced it
+    /// skipped flow, materialized only if the next interval
+    /// actually computes flow. At most one of the two is set;
+    /// both nil = shed, or that frame's downscale already
+    /// attempted and failed.
+    var previousFlowSource: CVPixelBuffer?
+    /// Cumulative seconds spent in thermal pause this bake
+    /// (see thermalPauseCapSeconds): bounded, never a freeze.
+    var thermalWaitedSeconds = 0.0
     var lastProgressAt = Date.distantPast
     func report(_ value: Double, _ stage: String, force: Bool = false) {
       let now = Date()
@@ -1187,7 +1218,13 @@ enum PersonMaskEngine {
         return false
       }
       // Thermal pause: precompute is the most expensive thing the
-      // app does; cool down rather than cook the phone.
+      // app does; cool down rather than cook the phone. Bounded
+      // by thermalPauseCapSeconds (cumulative across episodes):
+      // past the cap the bake FAILS to the live fallback rather
+      // than freezing unbounded holding the one-at-a-time gate,
+      // and rather than shedding work mid-bake under the full
+      // recipe key (a subset matte posing as the full recipe).
+      // A later prepare re-bakes once the phone has cooled.
       if ProcessInfo.processInfo.thermalState == .serious
         || ProcessInfo.processInfo.thermalState == .critical
       {
@@ -1200,7 +1237,12 @@ enum PersonMaskEngine {
             cleanupTemps()
             return false
           }
+          if thermalWaitedSeconds >= thermalPauseCapSeconds {
+            cleanupTemps()
+            return false
+          }
           try? await Task.sleep(nanoseconds: 2_000_000_000)
+          thermalWaitedSeconds += 2
         }
         report(Double(sampleCount) / Double(max(1, targetSamples)) * 0.55,
                "segmenting", force: true)
@@ -1226,8 +1268,11 @@ enum PersonMaskEngine {
       // temporaries from one sample must not accumulate across a
       // long take's decode loop — the async task's pool drains
       // far too rarely. Results are value bytes, safe to escape.
-      // Adaptive shedding in Low Power Mode: one Vision pass per
-      // sample (no semantic verify rung) and no optical flow.
+      // Adaptive shedding in Low Power Mode: no crowd-verify
+      // rung and no optical flow. Empty-frame semantic
+      // verification is NEVER shed (recipe v6): a shed empty
+      // baked authoritative-empty is exactly the poisoned
+      // matte this recipe exists to kill.
       // Invalid flow already degrades to no-flow EMA alpha +
       // alpha-blend midpoints, so the matte stays usable; the
       // alternative is jetsam/thermal death mid-take. The shed
@@ -1240,20 +1285,13 @@ enum PersonMaskEngine {
         segmentFrame(
           pixelBuffer: pixelBuffer, request: request, quality: recipe.quality,
           ciContext: ciContext, width: width, height: height,
-          shedVerify: shedWork, lane: lane)
+          shedCrowdVerify: shedWork, lane: lane)
       }
       if let segmented {
         segmentationSources[segmented.source, default: 0] += 1
       }
       let raw = segmented?.bytes ?? previousRaw ?? zeroMask
       let rawHeld = segmented == nil
-      let flowBuffer: CVPixelBuffer? = shedWork
-        ? nil
-        : autoreleasepool {
-          downscaleBuffer(
-            pixelBuffer, width: flowWidth, height: flowHeight,
-            ciContext: ciContext, pool: flowBufferPool)
-        }
       var forwardFlow = zeroFlow
       var backwardFlow = zeroFlow
       var forwardValid = false
@@ -1267,8 +1305,7 @@ enum PersonMaskEngine {
       // this, and background flow would warp the mask wrongly).
       // Never on held/fabricated samples or decode-gap slots:
       // those keep invalid flow so cut/dropout logic sees the
-      // gap. The downscaled buffer is still produced above —
-      // the next interval may need it as its source.
+      // gap.
       let currentEmpty = segmented?.authoritativeEmpty ?? false
       let skipFlow = !shedWork && sampleCount > 0 && due == 1
         && !rawHeld && !previousHeld
@@ -1276,27 +1313,78 @@ enum PersonMaskEngine {
           || (previousRaw.map {
             sampledMeanAbsDiff($0, raw) <= flowSkipStaticDiff
           } ?? false))
+      // Lazy flow downscale: the skip decision needs only the
+      // raw masks, so the CI downscale render (previously paid
+      // on EVERY sample, skipped intervals included, because
+      // the next interval might need this frame as its flow
+      // source) now runs only for an interval that actually
+      // computes flow. A skipped/first frame is retained as
+      // the pending source (one decode-capped frame, bounded)
+      // and downscaled at the next flow interval if one comes;
+      // a run of skipped intervals never renders at all.
+      // Outcomes are unchanged, failure propagation included:
+      // a frame whose downscale fails invalidates exactly the
+      // attempted intervals touching it — materializing it one
+      // interval later discovers the same failure at the first
+      // interval that would have read it, and a failed frame
+      // is never retained for a retry the old code (which set
+      // previousFlowBuffer = nil) would not have made.
+      var nextFlowBuffer: CVPixelBuffer?
+      var nextFlowSource: CVPixelBuffer?
       if skipFlow {
         forwardValid = true
         backwardValid = true
-      } else if sampleCount > 0, let previousFlowBuffer, let flowBuffer {
-        if let flow = autoreleasepool(invoking: { computeFlow(
-          from: previousFlowBuffer, to: flowBuffer,
-          flowWidth: flowWidth, flowHeight: flowHeight,
-          displacementScaleX: Double(width) / Double(flowWidth),
-          displacementScaleY: Double(height) / Double(flowHeight)) })
-        {
-          forwardFlow = flow
-          forwardValid = true
-        }
-        if let flow = autoreleasepool(invoking: { computeFlow(
-          from: flowBuffer, to: previousFlowBuffer,
-          flowWidth: flowWidth, flowHeight: flowHeight,
-          displacementScaleX: Double(width) / Double(flowWidth),
-          displacementScaleY: Double(height) / Double(flowHeight)) })
-        {
-          backwardFlow = flow
-          backwardValid = true
+        nextFlowSource = pixelBuffer
+      } else if shedWork {
+        // Shed: no flow, nothing retained for a later interval.
+      } else if sampleCount == 0 {
+        nextFlowSource = pixelBuffer
+      } else {
+        let previousBuffer = previousFlowBuffer
+          ?? previousFlowSource.flatMap { source in
+            autoreleasepool {
+              downscaleBuffer(
+                source, width: flowWidth, height: flowHeight,
+                ciContext: ciContext, pool: flowBufferPool)
+            }
+          }
+        if let previousBuffer {
+          let flowBuffer = autoreleasepool {
+            downscaleBuffer(
+              pixelBuffer, width: flowWidth, height: flowHeight,
+              ciContext: ciContext, pool: flowBufferPool)
+          }
+          if let flowBuffer {
+            nextFlowBuffer = flowBuffer
+            if let flow = autoreleasepool(invoking: { computeFlow(
+              from: previousBuffer, to: flowBuffer,
+              flowWidth: flowWidth, flowHeight: flowHeight,
+              displacementScaleX: Double(width) / Double(flowWidth),
+              displacementScaleY: Double(height) / Double(flowHeight)) })
+            {
+              forwardFlow = flow
+              forwardValid = true
+            }
+            if let flow = autoreleasepool(invoking: { computeFlow(
+              from: flowBuffer, to: previousBuffer,
+              flowWidth: flowWidth, flowHeight: flowHeight,
+              displacementScaleX: Double(width) / Double(flowWidth),
+              displacementScaleY: Double(height) / Double(flowHeight)) })
+            {
+              backwardFlow = flow
+              backwardValid = true
+            }
+          }
+          // Current downscale attempted and failed: both next*
+          // stay nil, so the next interval reads invalid flow —
+          // identical to previousFlowBuffer = nil before.
+        } else {
+          // Previous frame unavailable (its downscale failed,
+          // then or just now): this interval is invalid-flow,
+          // and the current frame stays pending so the next
+          // interval still gets its flow source, as it did
+          // when the current buffer was produced up front.
+          nextFlowSource = pixelBuffer
         }
       }
       let fbError = forwardValid && backwardValid
@@ -1338,7 +1426,8 @@ enum PersonMaskEngine {
       previousRaw = raw
       previousAuthoritativeEmpty = currentEmpty
       previousHeld = rawHeld
-      previousFlowBuffer = flowBuffer
+      previousFlowBuffer = nextFlowBuffer
+      previousFlowSource = nextFlowSource
       report(Double(sampleCount) / Double(max(1, targetSamples)) * 0.55, "segmenting")
       if sampleCount >= targetSamples && pts >= durationSeconds - 1.0 / recipe.fps {
         break
@@ -1662,8 +1751,9 @@ enum PersonMaskEngine {
   /// One segmented sample: stored-size grayscale bytes plus
   /// which ladder rung produced them (index diagnostics).
   /// `authoritativeEmpty` = this sample confidently has no
-  /// person (instance-empty, semantic-verified empty, or a
-  /// semantic matte with ~zero coverage) — the flow-skip and
+  /// person (semantic-verified empty, or a semantic matte
+  /// with ~zero coverage — never an unverified instance
+  /// empty) — the flow-skip and
   /// coverage logic key off it; a held/fabricated sample is
   /// never authoritative (caller sets that side).
   private struct SegmentedFrame {
@@ -1682,26 +1772,19 @@ enum PersonMaskEngine {
   /// lane itself must exist on older systems.
   private final class MaskVisionLane {
     var instanceRequest: AnyObject?
-    /// Samples between semantic re-verifications (~1 s).
+    /// Samples between crowd semantic re-verifications (~1 s).
     let verifyEverySamples: Int
-    /// Consecutive instance-empty / crowd-cap samples in the
-    /// current run, and samples since the last verification
-    /// of each kind. The FIRST frame of a run always verifies;
-    /// a steady run re-verifies on the cadence, so a person
-    /// the instance rung systematically misses (or a 5th
-    /// person past the cap) is caught within ~1 s instead of
-    /// paying a semantic .accurate pass on every sample of an
-    /// empty room / steady crowd. While verified-empty the
-    /// coverage guard degrades the stage to the original
-    /// frame, so the bounded delay never erases anyone.
-    var emptyRun = 0
+    /// Consecutive crowd-cap samples in the current run, and
+    /// samples since the last crowd verification. The FIRST
+    /// crowd frame always verifies; a steady crowd re-verifies
+    /// on the cadence, so a 5th person past the cap is caught
+    /// within ~1 s instead of paying a semantic .accurate pass
+    /// on every sample of a steady crowd. (Instance-EMPTY
+    /// frames have no cadence: every one verifies, recipe v6 —
+    /// an unverified empty baked as authoritative-empty is a
+    /// poisoned matte, not a perf saving.)
     var crowdRun = 0
-    var sinceEmptyVerify = 0
     var sinceCrowdVerify = 0
-    /// Verification found a person the instance rung missed:
-    /// it is blind on this footage, so verify EVERY empty
-    /// sample until the instance rung sees someone again.
-    var instanceBlind = false
     /// Crowd verification added real area past the instance
     /// union (someone IS truncated at the cap): verify every
     /// crowd sample while the crowd persists.
@@ -1709,13 +1792,10 @@ enum PersonMaskEngine {
     init(verifyEverySamples: Int) {
       self.verifyEverySamples = max(1, verifyEverySamples)
     }
-    /// A normal 1-3 instance frame ends both runs.
+    /// A normal 1-3 instance frame ends the crowd run.
     func resetRuns() {
-      emptyRun = 0
       crowdRun = 0
-      sinceEmptyVerify = 0
       sinceCrowdVerify = 0
-      instanceBlind = false
       crowdTruncated = false
     }
   }
@@ -1745,10 +1825,14 @@ enum PersonMaskEngine {
   ///              verified on the first crowd frame, then
   ///              periodically (MaskVisionLane) — every frame
   ///              only while truncation is proven.
-  ///            • 0 instances → semantic .accurate verifies on
-  ///              the first empty frame, then periodically:
-  ///              real coverage wins (instance model missed),
-  ///              otherwise authoritative empty.
+  ///            • 0 instances (or an instance matte with ~zero
+  ///              coverage) → semantic .accurate verifies EVERY
+  ///              such frame, Low Power shed included: real
+  ///              coverage wins (instance model missed),
+  ///              semantic-empty is authoritative empty, and a
+  ///              semantic FAILURE returns nil (held + dropout-
+  ///              repaired from neighbours) — never a baked
+  ///              unverified zero matte (recipe v6).
   ///            • throw/no result → semantic .accurate.
   ///   < iOS 17 semantic .accurate (request preconfigured).
   /// Explicit accurate/balanced/fast skip the instance rung
@@ -1760,7 +1844,7 @@ enum PersonMaskEngine {
     ciContext: CIContext,
     width: Int,
     height: Int,
-    shedVerify: Bool = false,
+    shedCrowdVerify: Bool = false,
     lane: MaskVisionLane
   ) -> SegmentedFrame? {
     func semantic() -> [UInt8]? {
@@ -1768,19 +1852,43 @@ enum PersonMaskEngine {
         pixelBuffer: pixelBuffer, request: request,
         ciContext: ciContext, width: width, height: height)
     }
+    /// Semantic verdict on an instance-empty sample. Runs on
+    /// EVERY empty, shed or not (recipe v6): the periodic /
+    /// Low-Power-shed cadence baked unverified zero mattes as
+    /// authoritative-empty, poisoning the cache for every
+    /// frame the instance rung happened to miss. Nil (semantic
+    /// failure) = held sample: the caller holds the previous
+    /// matte and dropout repair replaces it from neighbours —
+    /// a fabricated zero must never enter the bake as data.
+    func verifyEmpty() -> SegmentedFrame? {
+      lane.crowdRun = 0
+      lane.crowdTruncated = false
+      guard let verified = semantic() else { return nil }
+      if maskArea(verified) > 0.0005 {
+        return SegmentedFrame(
+          bytes: verified, source: "semantic-verify-empty")
+      }
+      return SegmentedFrame(
+        bytes: [UInt8](repeating: 0, count: width * height),
+        source: "empty-verified", authoritativeEmpty: true)
+    }
     if quality == "auto", #available(iOS 17.0, *) {
       switch instanceMaskBytes(
         pixelBuffer: pixelBuffer, ciContext: ciContext,
         width: width, height: height, lane: lane)
       {
       case .mask(let bytes, let instanceCount):
+        // Instances reported but the matte itself is ~zero:
+        // an unverified empty wearing a mask's clothes. Same
+        // semantic verdict as a 0-instance frame.
+        if sampledCoverage(bytes) <= 0.0005 {
+          return verifyEmpty()
+        }
         if instanceCount >= 4 {
           lane.crowdRun += 1
-          lane.emptyRun = 0
-          lane.instanceBlind = false
           let verifyDue = lane.crowdTruncated || lane.crowdRun == 1
             || lane.sinceCrowdVerify >= lane.verifyEverySamples
-          if !shedVerify, verifyDue, let verified = semantic() {
+          if !shedCrowdVerify, verifyDue, let verified = semantic() {
             lane.sinceCrowdVerify = 0
             let union = unionMasks(bytes, verified)
             // Proven truncation keeps per-sample verification;
@@ -1796,39 +1904,10 @@ enum PersonMaskEngine {
         lane.resetRuns()
         return SegmentedFrame(bytes: bytes, source: "instance")
       case .empty:
-        lane.emptyRun += 1
-        lane.crowdRun = 0
-        lane.crowdTruncated = false
-        let verifyDue = lane.instanceBlind || lane.emptyRun == 1
-          || lane.sinceEmptyVerify >= lane.verifyEverySamples
-        if !shedVerify, verifyDue {
-          guard let verified = semantic() else {
-            // Transient failure: retry next sample, do not mark
-            // authoritative-empty or reset the cadence.
-            lane.sinceEmptyVerify = lane.verifyEverySamples
-            return SegmentedFrame(
-              bytes: [UInt8](repeating: 0, count: width * height),
-              source: "empty-unverified")
-          }
-          lane.sinceEmptyVerify = 0
-          if maskArea(verified) > 0.0005 {
-            lane.instanceBlind = true
-            return SegmentedFrame(
-              bytes: verified, source: "semantic-verify-empty")
-          }
-          lane.instanceBlind = false
-          return SegmentedFrame(
-            bytes: [UInt8](repeating: 0, count: width * height),
-            source: "empty-verified", authoritativeEmpty: true)
-        }
-        lane.sinceEmptyVerify += 1
-        return SegmentedFrame(
-          bytes: [UInt8](repeating: 0, count: width * height),
-          source: "empty-instance", authoritativeEmpty: true)
+        return verifyEmpty()
       case .failed:
-        // Next empty/crowd frame verifies afresh: a failure
-        // breaks the run evidence the cadence relies on.
-        lane.emptyRun = 0
+        // Next crowd frame verifies afresh: a failure breaks
+        // the run evidence the cadence relies on.
         lane.crowdRun = 0
         break
       }
@@ -2737,6 +2816,34 @@ enum PersonMaskEngine {
     providersLock.unlock()
   }
 
+  /// Drop the live provider(s) for one take+uri after the
+  /// compositor found the cached matte unusable (maskImage
+  /// nil / decode failure / no-person coverage guard): the
+  /// stage falls through to live segmentation instead of
+  /// rendering silently unmasked behind a present-but-broken
+  /// cache forever. A short provider-miss entry (the 1 s TTL
+  /// in provider()) keeps the next frames on the live path
+  /// without re-parsing the index + re-decoding the same
+  /// broken matte every frame; after it expires provider()
+  /// rechecks the disk, so a re-prepared matte is picked up
+  /// (prepare completion also clears misses whole). The
+  /// on-disk cache is untouched — re-prepare/prune own that.
+  static func invalidateProvider(
+    takeUri: String, takeId: String, fps: Double, quality: String,
+    maskShortEdge: Double = Double(PersonMaskEngine.maskShortEdge)
+  ) {
+    let recipe = recipe(fps: fps, quality: quality, maskShortEdge: maskShortEdge)
+    let key = providerKey(takeUri: takeUri, takeId: takeId, recipe: recipe)
+    let prefix = "\(takeId)|\(takeUri)|"
+    providersLock.lock()
+    let keys = providers.keys.filter { $0.hasPrefix(prefix) }
+    for stale in keys { providers.removeValue(forKey: stale) }
+    providerOrder.removeAll { keys.contains($0) }
+    if providerMisses.count > 64 { providerMisses.removeAll() }
+    providerMisses[key] = Date()
+    providersLock.unlock()
+  }
+
   /// The cached-mask provider for a take+recipe, or nil when no
   /// complete cache exists (compositor renders unmasked).
   static func provider(
@@ -2840,7 +2947,19 @@ enum PersonMaskEngine {
 
 // MARK: - Temp blob/flow storage (precompute only, deleted after)
 
-/// Sequential zlib-compressed L8 frames with an offset index.
+/// Sequential LZ4-compressed L8 frames with an offset index.
+/// LZ4 over zlib: these blobs are precompute-internal scratch
+/// (raw/fwd/bwd .blob.tmp inside the cache dir), written and
+/// read only by MaskBlobWriter/Reader within one compute()
+/// call and deleted on every exit (cleanupTemps; leftovers
+/// from a killed bake are wiped at the next compute() start
+/// and again by the writer's init). Nothing persisted reads
+/// them — the durable cache is mask.mov + index.json — so
+/// the format needs no versioning and recipeVersion does not
+/// move for this: old caches keep serving, and no old blob
+/// can ever be read by new code. Decompressed bytes are
+/// identical (lossless); LZ4 just trades a larger temp file
+/// for much cheaper compress/decompress on flat mattes.
 private final class MaskBlobWriter {
   private let handle: FileHandle
   private var offset = 0
@@ -2863,7 +2982,7 @@ private final class MaskBlobWriter {
     // Per-frame pool: NSData compression temporaries drain here
     // instead of accumulating across a long take's passes.
     let compressed = autoreleasepool {
-      try? (Data(bytes) as NSData).compressed(using: .zlib)
+      try? (Data(bytes) as NSData).compressed(using: .lz4)
     }
     guard let compressed else { return nil }
     do {
@@ -2908,7 +3027,7 @@ private final class MaskBlobReader {
     else { return nil }
     let decompressed = autoreleasepool {
       try? (data.subdata(in: offset..<(offset + length)) as NSData)
-        .decompressed(using: .zlib)
+        .decompressed(using: .lz4)
     }
     guard let decompressed,
       // Decompression-bomb bound: one matte frame max.
@@ -3097,16 +3216,71 @@ private final class MaskVideoWriter {
       CVPixelBufferUnlockBaseAddress(buffer, [])
       return false
     }
-    let rows = base.assumingMemoryBound(to: UInt8.self)
-    for y in 0..<height {
-      let row = rows.advanced(by: y * bytesPerRow)
-      for x in 0..<width {
-        let value = bytes[y * width + x]
-        let pixel = row.advanced(by: x * 4)
-        pixel[0] = value
-        pixel[1] = value
-        pixel[2] = value
-        pixel[3] = 255
+    // Expand L8 -> BGRA (B=G=R=value, A=255) as UInt32 words:
+    // little-endian (every iOS target) word 0xFF000000 |
+    // value * 0x010101 lays down exactly [value, value,
+    // value, 255] — bit-identical to the per-byte fill, one
+    // store per pixel instead of four, SIMD4-wide where the
+    // row stride/base alignment allow a 16-byte store.
+    // Rows split into <= 4 disjoint bands run concurrently
+    // (bake is otherwise single-threaded between encoder
+    // waits); bands write disjoint rows and only read the
+    // shared source bytes, so output cannot depend on
+    // scheduling. The base address crosses into the bands as
+    // an Int so no non-Sendable pointer is captured.
+    let baseAddress = Int(bitPattern: base)
+    // Locals for the escaping band closure (no implicit self).
+    let frameWidth = width
+    let frameHeight = height
+    let bandCount = min(4, frameHeight)
+    let simdAligned = bytesPerRow % 16 == 0 && baseAddress % 16 == 0
+    let wordAligned = bytesPerRow % 4 == 0 && baseAddress % 4 == 0
+    DispatchQueue.concurrentPerform(iterations: bandCount) { band in
+      guard let bandBase = UnsafeMutableRawPointer(bitPattern: baseAddress)
+      else { return }
+      let yStart = frameHeight * band / bandCount
+      let yEnd = frameHeight * (band + 1) / bandCount
+      bytes.withUnsafeBufferPointer { source in
+        guard let sourceBase = source.baseAddress else { return }
+        for y in yStart..<yEnd {
+          let rowBytes = bandBase.advanced(by: y * bytesPerRow)
+          let rowSource = sourceBase.advanced(by: y * frameWidth)
+          if simdAligned {
+            let rowWords = rowBytes.assumingMemoryBound(to: UInt32.self)
+            var x = 0
+            while x + 4 <= frameWidth {
+              let values = SIMD4<UInt32>(
+                UInt32(rowSource[x]), UInt32(rowSource[x + 1]),
+                UInt32(rowSource[x + 2]), UInt32(rowSource[x + 3]))
+              let words = (values &* SIMD4<UInt32>(repeating: 0x0001_0101))
+                | SIMD4<UInt32>(repeating: 0xFF00_0000)
+              rowBytes.advanced(by: x * 4)
+                .assumingMemoryBound(to: SIMD4<UInt32>.self).pointee = words
+              x += 4
+            }
+            while x < frameWidth {
+              rowWords[x] = 0xFF00_0000
+                | (UInt32(rowSource[x]) &* 0x0001_0101)
+              x += 1
+            }
+          } else if wordAligned {
+            let rowWords = rowBytes.assumingMemoryBound(to: UInt32.self)
+            for x in 0..<frameWidth {
+              rowWords[x] = 0xFF00_0000
+                | (UInt32(rowSource[x]) &* 0x0001_0101)
+            }
+          } else {
+            let row = rowBytes.assumingMemoryBound(to: UInt8.self)
+            for x in 0..<frameWidth {
+              let value = rowSource[x]
+              let pixel = row.advanced(by: x * 4)
+              pixel[0] = value
+              pixel[1] = value
+              pixel[2] = value
+              pixel[3] = 255
+            }
+          }
+        }
       }
     }
     CVPixelBufferUnlockBaseAddress(buffer, [])

@@ -390,3 +390,83 @@ test('maskEnabled: persistence round-trip keeps overrides, drops junk, absent un
   assert.equal(cleaned.projects[0].edl.segments.length, 3);
   assert.ok(cleaned.projects[0].edl.segments.every((s) => !('maskEnabled' in s)));
 });
+
+test('videoEffects + autoPlacements: persistence round-trip, junk drops, cap 24', () => {
+  const placements = Array.from({ length: 30 }, (_, i) => ({
+    presetId: 'hype',
+    startFrame: i * 10,
+    endFrame: i * 10 + 10,
+  }));
+  const project = {
+    id: 'p1',
+    name: 'Effects',
+    createdAt: 1,
+    updatedAt: 2,
+    track: null,
+    trackRegion: { startSeconds: 0, durationSeconds: null },
+    takes: [take('a')],
+    edl: {
+      version: 1,
+      fps: 30,
+      canvas: { width: 1080, height: 1920 },
+      totalFrames: 180,
+      audio: { uri: 'file:///song.mp3', regionStartFrame: 0, volume: 1 },
+      autoPlacements: [
+        ...placements,
+        { presetId: 'nope', startFrame: 0, endFrame: 60 },
+        { presetId: 'hype', startFrame: 60, endFrame: 60 },
+        { presetId: 'dreamy', startFrame: -5.7, endFrame: 90.2 },
+        'junk',
+      ],
+      segments: [
+        {
+          id: 's1', takeId: 'a', timelineStartFrame: 0, sourceStartFrame: 0, durationFrames: 60,
+          videoEffects: [
+            { id: 'fx1', kind: 'shake', intensity: 2, seed: 7, startOffsetFrames: 10, params: { speed: 0.6, bogus: 1 } },
+            { id: 'fx2', kind: 'not-a-kind', intensity: 0.5, seed: 1 },
+          ],
+        },
+        { id: 's2', takeId: 'a', timelineStartFrame: 60, sourceStartFrame: 60, durationFrames: 60 },
+        {
+          id: 's3', takeId: 'a', timelineStartFrame: 120, sourceStartFrame: 120, durationFrames: 60,
+          videoEffects: 'junk',
+        },
+      ],
+    },
+    lastShuffleSequence: null,
+    shuffleFrequency: 'normal',
+  };
+  const envelope = { version: 1, projects: [project], activeProjectId: 'p1' };
+  const loaded = sanitizePersistedProjects(JSON.parse(JSON.stringify(envelope)));
+  const edl = loaded.projects[0].edl;
+  // Known kind survives clamped + params completed; unknown drops.
+  assert.equal(edl.segments[0].videoEffects.length, 1);
+  assert.equal(edl.segments[0].videoEffects[0].kind, 'shake');
+  assert.equal(edl.segments[0].videoEffects[0].intensity, 1, 'intensity clamps to 1');
+  assert.equal(edl.segments[0].videoEffects[0].startOffsetFrames, 10);
+  assert.deepEqual(edl.segments[0].videoEffects[0].params, { speed: 0.6, roll: 0.3 });
+  // Absent stays absent; junk drops to absent (legacy identical).
+  assert.equal('videoEffects' in edl.segments[1], false);
+  assert.equal('videoEffects' in edl.segments[2], false);
+  // Placements: junk entries drop, frames normalise, cap keeps newest 24.
+  assert.equal(edl.autoPlacements.length, 24);
+  assert.deepEqual(edl.autoPlacements[edl.autoPlacements.length - 1], {
+    presetId: 'dreamy',
+    startFrame: 0,
+    endFrame: 91,
+  });
+  assert.deepEqual(edl.autoPlacements[0], placements[7], 'oldest placements dropped past the cap');
+  // Re-save of the loaded state is byte-identical for the EDL.
+  const reloaded = sanitizePersistedProjects(JSON.parse(JSON.stringify(loaded)));
+  assert.equal(
+    JSON.stringify(reloaded.projects[0].edl),
+    JSON.stringify(edl),
+  );
+  // No placements / junk placements: no key (legacy identical).
+  const legacy = JSON.parse(JSON.stringify(envelope));
+  delete legacy.projects[0].edl.autoPlacements;
+  legacy.projects[0].edl.segments[0].videoEffects = [];
+  const legacyLoaded = sanitizePersistedProjects(legacy);
+  assert.equal('autoPlacements' in legacyLoaded.projects[0].edl, false);
+  assert.equal('videoEffects' in legacyLoaded.projects[0].edl.segments[0], false);
+});

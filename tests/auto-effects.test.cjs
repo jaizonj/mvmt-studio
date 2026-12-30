@@ -34,9 +34,11 @@ Module._load = function (request, parent, isMain) {
 const BUILD = './.build-auto-effects/src/lib';
 const {
   AUTO_EFFECT_PRESETS,
+  appendAutoPlacement,
   applyAutoEffectPreset,
   getAutoEffectPreset,
   isAutoEffectPresetId,
+  placementForScope,
 } = require(`${BUILD}/autoEffects.js`);
 const {
   emptyEdl,
@@ -442,6 +444,115 @@ test('backgroundRequestForTake: outline plate, inherit, explicit none, suppress'
   assert.equal(backgroundRequestForTake(bare, undefined, { maskEffect: null }), undefined);
 });
 
+
+test('decoupling: maskEffect without outlineOnly renders over the resolved plate', () => {
+  // Builder enforcement (unwired resolver returns the take plate
+  // with the take effect): poster identity + opacity survive,
+  // cut effect replaces the take effect. Outline-only twin
+  // still forces the room (pinned above).
+  const req = requestFor(
+    [
+      { id: 'a', takeId: 'a', sourceStartFrame: 0, durationFrames: 60, maskEffect: { mode: 'hearts' }, backgroundOpacity: 0.5 },
+      { id: 'b', takeId: 'a', sourceStartFrame: 60, durationFrames: 60, maskEffect: { mode: 'hearts' }, outlineOnly: true, backgroundOpacity: 0.5 },
+    ],
+    () => plate(),
+  );
+  const [over, room] = req.clips.map((clip) => clip.background);
+  assert.equal(over.kind, 'poster', 'plate not discarded by maskEffect');
+  assert.equal(over.catalogId, 'poster-x');
+  assert.equal(over.uri, 'file:///poster.jpg');
+  assert.equal(over.posterTitle, 'Poster');
+  assert.equal(over.render.mode, 'hearts', 'cut effect over plate');
+  assert.equal('renderLayers' in over, false);
+  assert.equal(over.backgroundOpacity, 0.5, 'opacity applies to the plate');
+  assert.equal(room.kind, 'blurred', 'outlineOnly still forces the room');
+  assert.equal(room.blurAmount, 0);
+  assert.equal(room.render.mode, 'hearts');
+
+  // Resolver (backgrounds.ts): ambient plate + cut effect, and
+  // poster plate + cut effect — neither collapses to the room.
+  const ambient = backgroundRequestForTake(platedTake(), undefined, {
+    maskEffect: { mode: 'doodle' },
+    backgroundOpacity: 0.4,
+  });
+  assert.equal(ambient.kind, 'location', 'ambient plate survives maskEffect');
+  assert.equal(ambient.render.mode, 'doodle');
+  assert.equal(ambient.backgroundOpacity, 0.4);
+  const posterTake = take('a', {
+    background: {
+      kind: 'poster',
+      posterId: 'hq-1',
+      uri: 'file:///poster.jpg',
+      edge: 0.7,
+      lightMatch: 0.4,
+      backgroundOpacity: 0.8,
+      render: { mode: 'silhouette', color: '#FF2E88' },
+    },
+  });
+  const poster = backgroundRequestForTake(posterTake, undefined, {
+    maskEffect: { mode: 'hearts' },
+  });
+  assert.equal(poster.kind, 'poster');
+  assert.equal(poster.uri, 'file:///poster.jpg');
+  assert.equal(poster.render.mode, 'hearts', 'cut effect replaces take effect');
+  assert.equal(poster.backgroundOpacity, 0.8, 'take plate opacity rides');
+
+  // Legacy orphan: cut effect, no plate, no outlineOnly keeps
+  // the room in BOTH resolver and builder (never vanishes,
+  // never invents a poster). Forced-mask orphan gets the
+  // default poster with the effect over it.
+  const orphan = backgroundRequestForTake(take('bare'), undefined, {
+    maskEffect: { mode: 'doodle' },
+  });
+  assert.equal(orphan.kind, 'blurred');
+  assert.equal(orphan.blurAmount, 0);
+  assert.equal(orphan.render.mode, 'doodle');
+  const forced = backgroundRequestForTake(take('bare'), undefined, {
+    maskEnabled: true,
+    maskEffect: { mode: 'doodle' },
+  });
+  assert.equal(forced.kind, 'poster', 'forced mask = default poster');
+  assert.equal(forced.render.mode, 'doodle');
+  const forcedReq = requestFor(
+    [{ id: 'a', takeId: 'a', sourceStartFrame: 0, durationFrames: 60, maskEffect: { mode: 'doodle' }, maskEnabled: true }],
+    () => undefined,
+  );
+  assert.equal(forcedReq.clips[0].background.kind, 'poster');
+  assert.equal(forcedReq.clips[0].background.render.mode, 'doodle');
+});
+
+test('decoupling wiring: plate pick / switch-on latest intent, mask status, queue state', () => {
+  // No RN harness: pin the wiring invariants in source (same
+  // pattern as tests/core-flow.test.cjs).
+  const fs = require('node:fs');
+  const panel = fs.readFileSync('src/components/MaskPanel.tsx', 'utf8');
+  const editor = fs.readFileSync('src/app/project/editor.tsx', 'utf8');
+  const masks = fs.readFileSync('src/lib/personMasks.ts', 'utf8');
+  // Plate pick (apply, non-null) + mask switch-on fire the
+  // callback; mask-off does not.
+  assert.match(panel, /if \(background\) notifyBackgroundPicked\(\);/);
+  assert.match(panel, /Switch-on is a plate pick too[\s\S]{0,120}onBackgroundPicked\?\.\(targets\.map/);
+  assert.match(editor, /onBackgroundPicked=\{handleBackgroundPicked\}/);
+  // Editor commit clears outlineOnly + lifts maskEnabled:false
+  // on affected takes only, keeping maskEffect, via commitEdl.
+  assert.match(editor, /const handleBackgroundPicked[\s\S]{0,900}delete next\.outlineOnly;[\s\S]{0,200}if \(next\.maskEnabled === false\) delete next\.maskEnabled;/);
+  assert.doesNotMatch(
+    editor.slice(editor.indexOf('const handleBackgroundPicked'), editor.indexOf('const handleBackgroundPicked') + 1400),
+    /delete next\.maskEffect/,
+    'maskEffect kept over the picked plate',
+  );
+  // Mask status/retry visible for outline-only too, and prep
+  // auto-starts for it (no plate needed).
+  assert.match(panel, /autoStart=\{!!current \|\| outlineOnly \|\| !!outlineEffect\}/);
+  assert.match(panel, /\{\(outlineOnly \|\| outlineEffect\) && !\(backgroundOpen && current\) \? \(\s*<MaskProgressStatus/);
+  // personMasks: preparing/queued at enqueue; cancelled on
+  // queued-drop (no idle/preparing wedge).
+  assert.match(masks, /atEnqueue[\s\S]{0,300}status: 'preparing', progress: 0, stage: 'queued'[\s\S]{0,80}inflight\.set|inflight\.set\(inflightKey, queued\);[\s\S]{0,700}stage: 'queued'/);
+  assert.match(masks, /function dropQueuedJobs[\s\S]{0,900}status: 'cancelled', progress: 0, stage: 'cancelled'/);
+  // Never call the mask AI in UI copy.
+  assert.doesNotMatch(panel, /\bAI\b/);
+});
+
 test('persistence: maskEffect/outlineOnly round-trip, junk drops, absent untouched', () => {
   const project = {
     id: 'p1',
@@ -704,7 +815,7 @@ test('cloneTakeId: request payload, mask gate, layout/validate/persistence carry
   assert.equal(loaded.projects[0].takes[0].background.backgroundOpacity, 0.4);
 });
 
-test('creative presets: 20 designed kinds assigned in combos, each exactly once', () => {
+test('creative presets: 20 shipped kinds assigned in combos, each exactly once', () => {
   const { CREATIVE_TRANSITION_IDS, DESIGNED_TRANSITION_IDS } =
     require(`${BUILD}/transitions.js`);
   const creativePresets = ['sticker-book', 'ink-doodle', 'clone-echo', 'outline-neon'];
@@ -725,12 +836,13 @@ test('creative presets: 20 designed kinds assigned in combos, each exactly once'
     preset.transitionPattern.map((step) => step.kind),
   ).filter((kind) => CREATIVE_TRANSITION_IDS.includes(kind));
   assert.deepEqual([...new Set(everywhere)].sort(), [...CREATIVE_TRANSITION_IDS].sort(), 'creative kinds covered across catalog');
-  // Honest status: every assigned creative kind is still
-  // 'designed' (PREVIEW, fallback disclosed) until its Swift
-  // kernel is audited — flipping one must update this test.
-  assert.deepEqual([...DESIGNED_TRANSITION_IDS], [...CREATIVE_TRANSITION_IDS]);
+  // Honest status: the creative kinds flipped designed →
+  // shipped 2026-12-29 (Swift kernels + routes audited), so
+  // no catalog kind is 'designed' any more — a kind losing
+  // its kernel must update this test.
+  assert.deepEqual([...DESIGNED_TRANSITION_IDS], []);
   for (const kind of assigned) {
-    assert.equal(getTransition(kind).kernelStatus, 'designed', kind);
+    assert.equal(getTransition(kind).kernelStatus, 'shipped', kind);
     assert.ok(getTransition(kind).fallbackId, `${kind} fallback`);
   }
 });
@@ -808,4 +920,233 @@ test('mask export fallback ladder: deduped rungs + recipe stamp', () => {
   assert.equal(stamped[0].background.maskShortEdge, 360);
   assert.equal(stamped[1].background, null);
   assert.deepEqual(stampMaskRecipe(clips, {}), clips);
+});
+
+// ---- Auto placement core: range-scoped apply + stack --------
+
+test('scoped: local phase restart — entry takes pattern[0], interior cycles from step 1', () => {
+  const input = segments(8); // 60f each: starts 0,60,...,420
+  const preset = getAutoEffectPreset('hype');
+  // Range covers segments 3..6 (starts 180..360), end exclusive.
+  const result = applyAutoEffectPreset(input, 'hype', {
+    range: { startFrame: 180, endFrame: 420 },
+  });
+  const out = result.segments;
+  // Entry boundary gets the preset's MAIN transition even
+  // though whole-timeline phase at cut 3 would be pattern[2].
+  assert.equal(preset.transitionPattern[0].kind, 'beat-drop-zoom');
+  assert.equal(out[3].transitionIn.kind, preset.transitionPattern[0].kind);
+  // Interior cycles from step 1 by local position.
+  for (let local = 0; local < 4; local += 1) {
+    const step = preset.transitionPattern[local % preset.transitionPattern.length];
+    assert.equal(out[3 + local].transitionIn.kind, step.kind, `local ${local}`);
+    assert.equal(out[3 + local].transitionIn.durationFrames, step.durationFrames);
+    const mode = preset.outlinePattern[local % preset.outlinePattern.length];
+    assert.equal(out[3 + local].outlineOnly, true, `local ${local} outline`);
+    if (mode === null) assert.equal(out[3 + local].maskEffect, null);
+    else assert.equal(out[3 + local].maskEffect.mode, mode, `local ${local} mode`);
+  }
+  assert.equal(result.appliedCount, 4);
+  assert.equal(result.skippedLockedCount, 0);
+  assert.deepEqual(result.placement, {
+    presetId: 'hype',
+    startFrame: 180,
+    endFrame: 420,
+  });
+  assert.equal(result.lookId, 'original', 'scoped presets never grade');
+  // Deterministic: same scoped tap, byte-identical result.
+  assert.deepEqual(
+    applyAutoEffectPreset(input, 'hype', { range: { startFrame: 180, endFrame: 420 } }),
+    result,
+  );
+  // Seeds derive from preset + range start + segment start:
+  // same entry cut, range starting mid-previous-segment (same
+  // in-scope set, same kinds) re-seeds; whole apply differs too.
+  const reseeded = applyAutoEffectPreset(input, 'hype', {
+    range: { startFrame: 150, endFrame: 420 },
+  }).segments;
+  assert.equal(reseeded[3].transitionIn.kind, out[3].transitionIn.kind);
+  assert.notEqual(reseeded[3].transitionIn.seed, out[3].transitionIn.seed);
+  const whole = applyAutoEffectPreset(input, 'hype').segments;
+  assert.notEqual(whole[3].transitionIn.seed, out[3].transitionIn.seed);
+  const seeds = out.slice(3, 7).map((s) => s.transitionIn.seed);
+  assert.equal(new Set(seeds).size, seeds.length, 'seeds vary per cut');
+});
+
+test('scoped: outside segments verbatim, membership by segment start frame', () => {
+  const input = segments(6);
+  input[0].transitionIn = { kind: 'dip', durationFrames: 12 };
+  input[1].maskEffect = { ...PERSON_RENDER_DEFAULTS.hearts };
+  input[1].outlineOnly = true;
+  input[5].backgroundOpacity = 'junk'; // junk outside must NOT be normalised
+  const snapshot = JSON.stringify(input);
+  // Start mid-segment-2 (start 120, plays to 180): segment 2 is
+  // OUTSIDE (membership by start frame); segment 3 is the entry.
+  const { segments: out, appliedCount } = applyAutoEffectPreset(input, 'hype', {
+    range: { startFrame: 150, endFrame: 300 },
+  });
+  assert.equal(JSON.stringify(input), snapshot, 'input not mutated');
+  for (const i of [0, 1, 2, 5]) {
+    assert.strictEqual(out[i], input[i], `segment ${i} same object verbatim`);
+  }
+  assert.deepEqual(out[5].backgroundOpacity, 'junk', 'outside junk untouched');
+  assert.notStrictEqual(out[3], input[3], 'entry is a copy');
+  assert.equal(out[3].transitionIn.kind, 'beat-drop-zoom', 'entry = pattern[0]');
+  assert.equal(out[4].transitionIn.kind, 'whip-pan', 'interior = step 1');
+  assert.equal(appliedCount, 2);
+  // Invalid/empty range: nothing applies, never whole fallback.
+  for (const range of [
+    { startFrame: 300, endFrame: 300 },
+    { startFrame: 300, endFrame: 100 },
+    { startFrame: NaN, endFrame: 300 },
+  ]) {
+    const empty = applyAutoEffectPreset(input, 'hype', { range });
+    assert.equal(empty.appliedCount, 0);
+    assert.equal(empty.skippedLockedCount, 0);
+    assert.equal(empty.placement, null);
+    empty.segments.forEach((s, i) => assert.strictEqual(s, input[i]));
+  }
+});
+
+test('scoped: locked transition + maskEnabled:false kept, counted skipped-locked', () => {
+  const input = segments(6);
+  input[2].transitionIn = { kind: 'dip', durationFrames: 12, locked: true };
+  input[3].maskEnabled = false;
+  input[3].maskEffect = { ...PERSON_RENDER_DEFAULTS.doodle };
+  input[3].outlineOnly = true;
+  const result = applyAutoEffectPreset(input, 'hype', {
+    range: { startFrame: 120, endFrame: 360 }, // segments 2,3,4,5
+  });
+  const out = result.segments;
+  // Locked transition verbatim; its outline still assigned
+  // (local 0), so the segment counts as applied AND skipped.
+  assert.deepEqual(out[2].transitionIn, input[2].transitionIn);
+  assert.equal(out[2].maskEffect.mode, 'outline-pulse');
+  // maskEnabled:false is a locked mask override in scoped mode:
+  // mask layer verbatim, suppression NOT lifted; transition
+  // still assigned at local step 1 (phase is positional).
+  assert.equal(out[3].maskEnabled, false);
+  assert.deepEqual(out[3].maskEffect, input[3].maskEffect);
+  assert.equal(out[3].outlineOnly, true);
+  assert.equal(out[3].transitionIn.kind, 'whip-pan');
+  assert.equal(result.skippedLockedCount, 2);
+  assert.equal(result.appliedCount, 4);
+  // Contrast: WHOLE mode keeps its historical behaviour — the
+  // outline pattern lifts maskEnabled:false so the vibe shows.
+  const whole = applyAutoEffectPreset(input, 'hype');
+  assert.equal('maskEnabled' in whole.segments[3], false, 'whole lifts suppression');
+  assert.equal(whole.segments[2].transitionIn.kind, 'dip', 'whole keeps locked');
+  assert.equal(whole.skippedLockedCount, 1, 'whole counts locked transitions only');
+  assert.equal(whole.appliedCount, 6);
+  assert.deepEqual(whole.placement, {
+    presetId: 'hype',
+    startFrame: 0,
+    endFrame: 360,
+  });
+  // preserveOverrides keeps are not locks: not counted skipped.
+  const preservedInput = segments(4);
+  preservedInput[1].transitionIn = { kind: 'wipe', durationFrames: 15 };
+  const preserved = applyAutoEffectPreset(preservedInput, 'hype', {
+    range: { startFrame: 60, endFrame: 240 },
+    preserveOverrides: true,
+  });
+  assert.equal(preserved.segments[1].transitionIn.kind, 'wipe');
+  assert.equal(preserved.skippedLockedCount, 0);
+});
+
+test('scoped stack: field merge — no-outline preset leaves outline layer, idempotent', () => {
+  const input = segments(8);
+  // Layer 1: hype (outline pattern) over segments 2..5.
+  const layer1 = applyAutoEffectPreset(input, 'hype', {
+    range: { startFrame: 120, endFrame: 360 },
+  });
+  // Layer 2: smooth (NO outline pattern) over segments 3..6.
+  const layer2 = applyAutoEffectPreset(layer1.segments, 'smooth', {
+    range: { startFrame: 180, endFrame: 420 },
+  });
+  const out = layer2.segments;
+  const smooth = getAutoEffectPreset('smooth');
+  // Overlap (3..5): transitions re-phased locally from smooth,
+  // outline layer from hype survives verbatim (field merge).
+  for (let local = 0; local < 3; local += 1) {
+    const seg = out[3 + local];
+    assert.equal(
+      seg.transitionIn.kind,
+      smooth.transitionPattern[local].kind,
+      `overlap local ${local} transition`,
+    );
+    assert.deepEqual(seg.maskEffect, layer1.segments[3 + local].maskEffect);
+    assert.equal(seg.outlineOnly, true);
+  }
+  // Segment 2 keeps layer 1 untouched (outside layer 2, verbatim).
+  assert.strictEqual(out[2], layer1.segments[2]);
+  assert.equal(out[2].transitionIn.kind, 'beat-drop-zoom');
+  // Segment 6: smooth transition, no outline invented.
+  assert.equal(out[6].transitionIn.kind, smooth.transitionPattern[3].kind);
+  assert.equal('maskEffect' in out[6], false);
+  assert.equal('outlineOnly' in out[6], false);
+  // Idempotent: re-applying either layer over its own result
+  // (same range) returns identical segments.
+  assert.deepEqual(
+    applyAutoEffectPreset(out, 'smooth', { range: { startFrame: 180, endFrame: 420 } })
+      .segments,
+    out,
+  );
+  assert.deepEqual(
+    applyAutoEffectPreset(layer1.segments, 'hype', {
+      range: { startFrame: 120, endFrame: 360 },
+    }).segments,
+    layer1.segments,
+  );
+});
+
+test('placementForScope + appendAutoPlacement: frames from segments, dedupe identical top', () => {
+  const input = segments(6); // starts 0..300, 60f each
+  assert.deepEqual(placementForScope('hype', input), {
+    presetId: 'hype',
+    startFrame: 0,
+    endFrame: 360,
+  });
+  // Named segments: min start to max timeline end (speed-aware:
+  // 0.5x segment occupies twice the timeline frames).
+  const slowed = segments(4);
+  slowed[2].speed = 0.5;
+  assert.deepEqual(
+    placementForScope('hype', slowed, { segmentIds: ['s1', 's2'] }),
+    { presetId: 'hype', startFrame: 60, endFrame: 240 },
+  );
+  // Range scope snaps outward to whole overlapping cuts.
+  assert.deepEqual(
+    placementForScope('hype', input, { range: { startFrame: 150, endFrame: 300 } }),
+    { presetId: 'hype', startFrame: 120, endFrame: 300 },
+  );
+  // No match / unknown preset / empty cut = null, never whole.
+  assert.equal(placementForScope('hype', input, { segmentIds: ['gone'] }), null);
+  assert.equal(placementForScope('nope', input), null);
+  assert.equal(placementForScope('hype', []), null);
+  assert.equal(
+    placementForScope('hype', input, { range: { startFrame: 999, endFrame: 1200 } }),
+    null,
+  );
+
+  const a = { presetId: 'hype', startFrame: 120, endFrame: 360 };
+  const b = { presetId: 'smooth', startFrame: 180, endFrame: 420 };
+  let stack = appendAutoPlacement([], a);
+  assert.deepEqual(stack, [a]);
+  // Identical top deduped: same reference back (idempotent tap).
+  assert.strictEqual(appendAutoPlacement(stack, { ...a }), stack);
+  stack = appendAutoPlacement(stack, b);
+  assert.deepEqual(stack, [a, b]);
+  // Same placement deeper in the stack is a new layer: appends.
+  stack = appendAutoPlacement(stack, a);
+  assert.deepEqual(stack, [a, b, a]);
+  // Invalid placements leave the stack unchanged.
+  assert.strictEqual(
+    appendAutoPlacement(stack, { presetId: 'hype', startFrame: 10, endFrame: 10 }),
+    stack,
+  );
+  assert.strictEqual(
+    appendAutoPlacement(stack, { presetId: 'nope', startFrame: 0, endFrame: 60 }),
+    stack,
+  );
 });

@@ -37,7 +37,16 @@ import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AspectPanel, FramingGuides } from '../../components/AspectPanel';
-import { AutoEffectsPanel } from '../../components/AutoEffectsPanel';
+import {
+  AutoEffectsPanel,
+  type AutoEffectsScope,
+  type AutoPlacementChip,
+} from '../../components/AutoEffectsPanel';
+import {
+  VideoEffectsPanel,
+  type VideoEffectsAdjustPatch,
+  type VideoEffectsScope,
+} from '../../components/VideoEffectsPanel';
 import { MaskPanel } from '../../components/MaskPanel';
 import { computeEditorLayout } from '../../lib/editorLayout';
 import { KeyframePanel } from '../../components/KeyframePanel';
@@ -62,7 +71,28 @@ import {
   usePressFeedback,
 } from '../../components/ui/motion';
 import { effectiveRegion, estimateTakeEnergies } from '../../lib/analysis';
-import { applyAutoEffectPreset } from '../../lib/autoEffects';
+import {
+  appendAutoPlacement,
+  applyAutoEffectPreset,
+  getAutoEffectPreset,
+  placementForScope,
+  type AutoEffectPresetId,
+  type AutoEffectRange,
+} from '../../lib/autoEffects';
+import {
+  MAX_VIDEO_EFFECTS_PER_CUT,
+  applyVideoEffectToSegment,
+  clearVideoEffectsFromSegment,
+  getVideoEffectDef,
+  removeVideoEffectKindFromSegment,
+  sanitizeVideoEffects,
+  segmentHasVideoEffect,
+  updateVideoEffectOnSegment,
+  videoEffectSeedForCut,
+  type VideoEffectInstance,
+  type VideoEffectKind,
+} from '../../lib/videoEffects';
+import { stableStringify } from '../../lib/stageCache';
 import type { PersonRenderConfig } from '../../lib/posterStencil';
 import {
   backgroundRequestForTake,
@@ -156,8 +186,8 @@ import { colors, formatTime, radius, spacing, type as typeScale } from '../../th
  * Layout (Edit mode, dark redesign 2026-12-24): a compact FIXED
  * header, then ONE vertical ScrollView holding the media-dominant
  * preview, slim transport, timeline, selected-cut panel and a
- * #1C1C1E bottom panel whose scrollable tab row (Shuffle / Modes /
- * Look / Lyrics / Frame / Mask at spec 17pt, gray → white
+ * #1C1C1E bottom panel whose tab row (Shuffle / Effects / Look /
+ * Lyrics / Frame / Mask / Auto, gray → white
  * underline, all closed by default) holds the tools. The watermark
  * toggle lives in the Look tab; project rename lives in the header
  * overflow menu — nothing sits in an accordion below the panel.
@@ -204,7 +234,10 @@ const SPEED_DROPDOWN_OPTIONS = [0.25, 0.5, 1, 1.5, 2].map((speed) => ({
 }));
 const EDITOR_TABS = [
   { id: 'shuffle', label: 'Shuffle' },
-  { id: 'modes', label: 'Modes' },
+  // Internal id stays 'modes' (panel-state identity); the tab the
+  // user sees is Effects, with rhythm patterns behind its Rhythm
+  // chip (VideoEffectsPanel header swap).
+  { id: 'modes', label: 'Effects' },
   { id: 'look', label: 'Look' },
   { id: 'lyrics', label: 'Lyrics' },
   { id: 'frame', label: 'Frame' },
@@ -321,6 +354,7 @@ function partialOf(s: EdlSegment): {
   outlineOnly?: boolean;
   backgroundOpacity?: number;
   cloneTakeId?: string;
+  videoEffects?: VideoEffectInstance[];
 } {
   return {
     id: s.id,
@@ -342,6 +376,12 @@ function partialOf(s: EdlSegment): {
       ? { backgroundOpacity: s.backgroundOpacity }
       : {}),
     ...(s.cloneTakeId !== undefined ? { cloneTakeId: s.cloneTakeId } : {}),
+    // Per-cut video-effect stack rides re-layouts too — dropping
+    // it here would erase Effects-tab picks on the next commit
+    // (layoutSegments sanitises + drops an empty stack to absent).
+    ...(s.videoEffects && s.videoEffects.length > 0
+      ? { videoEffects: s.videoEffects }
+      : {}),
   };
 }
 
@@ -751,6 +791,15 @@ function EditorWorkspace() {
   >('shuffle');
   /** Last Auto preset applied this session (card highlight). */
   const [appliedAutoPresetId, setAppliedAutoPresetId] = useState<string | null>(null);
+  /** Auto placement scope for the next preset tap. Range anchor/end
+   *  are segment ids picked by timeline taps while Auto is open. */
+  const [autoScope, setAutoScope] = useState<AutoEffectsScope>('whole');
+  const [autoRangeAnchorId, setAutoRangeAnchorId] = useState<string | null>(null);
+  const [autoRangeEndId, setAutoRangeEndId] = useState<string | null>(null);
+  /** Last preset applied at WHOLE scope — the rhythm re-cut guard.
+   *  Scoped placements set the card highlight but must not block a
+   *  later whole tap's rhythm, so the guard is its own ref. */
+  const wholeAutoPresetRef = useRef<string | null>(null);
   const toggleSection = useCallback(
     (section: 'modes' | 'shuffle' | 'look' | 'lyrics' | 'frame' | 'mask' | 'auto') => {
       hapticSelection();
@@ -1128,6 +1177,9 @@ function EditorWorkspace() {
     }
     hapticShuffle();
     setAppliedAutoPresetId(null);
+    wholeAutoPresetRef.current = null;
+    setAutoRangeAnchorId(null);
+    setAutoRangeEndId(null);
     commitEdl(built);
     // Dealing from Takes lands on the cut; reshuffling from the
     // Edit Shuffle tab stays in Edit so the timeline/panel the
@@ -1199,12 +1251,25 @@ function EditorWorkspace() {
         setPositionSeconds(start);
         previewRef.current?.seek(start);
       }
-      // The selected-cut panel sits below the timeline in the page
-      // scroll — bring it into view on an explicit tap (Edit only,
-      // no tab panel open) instead of leaving it below the fold.
-      if (mode === 'edit') setOpenSection('cut');
+      // While Effects or Auto is open a timeline tap RETARGETS that
+      // panel (Effects: this-cut target; Auto range scope: anchor,
+      // then end, then restart) — it must not eject the user into
+      // the selected-cut panel mid-placement.
+      if (mode === 'edit' && openSection === 'auto' && autoScope === 'range') {
+        if (!autoRangeAnchorId || autoRangeEndId) {
+          setAutoRangeAnchorId(id);
+          setAutoRangeEndId(null);
+        } else if (id !== autoRangeAnchorId) {
+          setAutoRangeEndId(id);
+        }
+      } else if (mode === 'edit' && openSection !== 'modes' && openSection !== 'auto') {
+        // The selected-cut panel sits below the timeline in the page
+        // scroll — bring it into view on an explicit tap (Edit only,
+        // no tab panel open) instead of leaving it below the fold.
+        setOpenSection('cut');
+      }
     },
-    [edl, setPositionSeconds, mode],
+    [edl, setPositionSeconds, mode, openSection, autoScope, autoRangeAnchorId, autoRangeEndId],
   );
 
   const handleSwitchTake = (segment: EdlSegment, take: Take) => {
@@ -1435,6 +1500,39 @@ function EditorWorkspace() {
       announce('Outline override cleared — cuts inherit their take.');
     },
     [edl, selected, commitEdl],
+  );
+
+  /** Latest intent wins (2026-12-30 mask decoupling): a plate
+   *  pick / mask switch-on in the Mask panel fires this with the
+   *  affected take ids. Those takes' cuts drop outlineOnly (the
+   *  picked plate shows instead of the original room) and lift
+   *  maskEnabled:false back to inherit, keeping maskEffect —
+   *  it now renders over the plate. No-op (no undo step) when
+   *  nothing on those cuts was hiding the plate. */
+  const handleBackgroundPicked = useCallback(
+    (takeIds: readonly string[]) => {
+      if (!edl || takeIds.length === 0) return;
+      const affected = new Set(takeIds);
+      const hides = (seg: EdlSegment) =>
+        affected.has(seg.takeId) &&
+        (seg.outlineOnly === true || seg.maskEnabled === false);
+      if (!edl.segments.some(hides)) return;
+      commitEdl(
+        {
+          ...edl,
+          segments: edl.segments.map((seg) => {
+            if (!hides(seg)) return seg;
+            const next = { ...seg };
+            delete next.outlineOnly;
+            if (next.maskEnabled === false) delete next.maskEnabled;
+            return next;
+          }),
+        },
+        { skipReanchor: true },
+      );
+      setPreviewNonce((n) => n + 1);
+    },
+    [edl, commitEdl],
   );
 
   /** Per-cut background-opacity override (Mask tab slider):
@@ -1699,6 +1797,194 @@ function EditorWorkspace() {
     [edl, hasCut, takes, regionFrames, getModeTarget, commitEdl, setPositionSeconds],
   );
 
+  // ---- Auto placement scope (Auto tab, 2026-12-30) ------------------
+  // Whole = the original one-tap restyle (pace + rhythm included).
+  // Cut / range / section place the preset on timeline frames only:
+  // the selected cut, the anchor–end cuts tapped on the timeline,
+  // or the musical section containing the selected cut (sections are
+  // absolute song seconds; timeline frame 0 sits at the region
+  // start). Ranges snap outward to whole cuts so the scoped apply
+  // (membership by segment start) covers exactly the named cuts.
+  const autoScopeTarget = selected ?? edl?.segments[0] ?? null;
+  const autoScopeTargetIndex =
+    autoScopeTarget && edl
+      ? edl.segments.findIndex((s) => s.id === autoScopeTarget.id)
+      : -1;
+  const autoScopeInfo = useMemo<{
+    range: AutoEffectRange | null;
+    readout: string;
+  }>(() => {
+    if (!edl || edl.segments.length === 0) {
+      return { range: null, readout: 'Shuffle a cut first — then place a preset here.' };
+    }
+    const segments = edl.segments;
+    const segEnd = (seg: EdlSegment) =>
+      seg.timelineStartFrame + segmentTimelineDurationFrames(seg);
+    const snap = (raw: AutoEffectRange): AutoEffectRange | null => {
+      const overlapping = segments.filter(
+        (seg) => seg.timelineStartFrame < raw.endFrame && segEnd(seg) > raw.startFrame,
+      );
+      if (overlapping.length === 0) return null;
+      return {
+        startFrame: Math.min(...overlapping.map((s) => s.timelineStartFrame)),
+        endFrame: Math.max(...overlapping.map(segEnd)),
+      };
+    };
+    const cutsIn = (range: AutoEffectRange) =>
+      segments.filter(
+        (seg) =>
+          seg.timelineStartFrame >= range.startFrame &&
+          seg.timelineStartFrame < range.endFrame,
+      ).length;
+    const cutWord = (n: number) => `${n} cut${n === 1 ? '' : 's'}`;
+    switch (autoScope) {
+      case 'cut': {
+        if (!autoScopeTarget) return { range: null, readout: 'Tap a cut on the timeline.' };
+        const range = {
+          startFrame: autoScopeTarget.timelineStartFrame,
+          endFrame: segEnd(autoScopeTarget),
+        };
+        return {
+          range,
+          readout: `Cut ${autoScopeTargetIndex + 1} · ${formatTime(framesToSeconds(range.startFrame, edl.fps))} — pace stays as is.`,
+        };
+      }
+      case 'range': {
+        const anchorIndex = segments.findIndex((s) => s.id === autoRangeAnchorId);
+        const endIndex = segments.findIndex((s) => s.id === autoRangeEndId);
+        if (anchorIndex < 0) {
+          return { range: null, readout: 'Tap the first cut, then the end cut.' };
+        }
+        if (endIndex < 0) {
+          return {
+            range: null,
+            readout: `From cut ${anchorIndex + 1} — tap the end cut.`,
+          };
+        }
+        const lo = Math.min(anchorIndex, endIndex);
+        const hi = Math.max(anchorIndex, endIndex);
+        const range = {
+          startFrame: segments[lo].timelineStartFrame,
+          endFrame: segEnd(segments[hi]),
+        };
+        return {
+          range,
+          readout: `Cuts ${lo + 1}–${hi + 1} · ${cutWord(cutsIn(range))} — tap a cut to restart the range.`,
+        };
+      }
+      case 'section': {
+        if (!autoScopeTarget) return { range: null, readout: 'Tap a cut on the timeline.' };
+        const regionStartFrame = edl.audio.regionStartFrame;
+        const songSeconds =
+          (regionStartFrame + autoScopeTarget.timelineStartFrame) / edl.fps;
+        const section = trackSections.find(
+          (s) => songSeconds >= s.startSeconds && songSeconds < s.endSeconds,
+        );
+        if (!section) {
+          return {
+            range: null,
+            readout: 'No section over this cut — tap a cut inside a phrase.',
+          };
+        }
+        const range = snap({
+          startFrame: Math.round(section.startSeconds * edl.fps) - regionStartFrame,
+          endFrame: Math.round(section.endSeconds * edl.fps) - regionStartFrame,
+        });
+        if (!range) {
+          return { range: null, readout: 'That section has no cuts in it.' };
+        }
+        return {
+          range,
+          readout: `Section ${section.index + 1} · ${cutWord(cutsIn(range))} — pace stays as is.`,
+        };
+      }
+      default:
+        return {
+          range: null,
+          readout: `Whole cut · ${cutWord(segments.length)} — pace included, raw look.`,
+        };
+    }
+  }, [
+    edl,
+    autoScope,
+    autoScopeTarget,
+    autoScopeTargetIndex,
+    autoRangeAnchorId,
+    autoRangeEndId,
+    trackSections,
+  ]);
+
+  /** Placed-stack chips for the Auto panel, labelled by the cuts
+   *  each placement covers now ("Hype · Cuts 3–5"). */
+  const autoPlacementChips = useMemo<AutoPlacementChip[]>(() => {
+    if (!edl) return [];
+    const segments = edl.segments;
+    return (edl.autoPlacements ?? []).map((placement) => {
+      const label =
+        getAutoEffectPreset(placement.presetId)?.label ?? placement.presetId;
+      const indices = segments
+        .map((seg, i) => ({ seg, i }))
+        .filter(
+          ({ seg }) =>
+            seg.timelineStartFrame < placement.endFrame &&
+            seg.timelineStartFrame + segmentTimelineDurationFrames(seg) >
+              placement.startFrame,
+        )
+        .map(({ i }) => i);
+      const where =
+        indices.length === 0
+          ? `${formatTime(framesToSeconds(placement.startFrame, edl.fps))}–${formatTime(framesToSeconds(placement.endFrame, edl.fps))}`
+          : indices.length === segments.length
+            ? 'Whole'
+            : indices.length === 1
+              ? `Cut ${indices[0] + 1}`
+              : `Cuts ${indices[0] + 1}–${indices[indices.length - 1] + 1}`;
+      return { ...placement, label: `${label} · ${where}` };
+    });
+  }, [edl]);
+
+  const handleAutoScopeChange = useCallback((scope: AutoEffectsScope) => {
+    setAutoScope(scope);
+    setShuffleNote(null);
+  }, []);
+
+  /** Chip tap re-selects that placement: its cuts become the range
+   *  (or Whole), the playhead lands on its first cut, and its preset
+   *  highlights — re-tapping the preset re-places the same vibe. */
+  const handlePlacementTap = useCallback(
+    (index: number) => {
+      const placement = edl?.autoPlacements?.[index];
+      if (!edl || !placement) return;
+      const overlapping = edl.segments.filter(
+        (seg) =>
+          seg.timelineStartFrame < placement.endFrame &&
+          seg.timelineStartFrame + segmentTimelineDurationFrames(seg) >
+            placement.startFrame,
+      );
+      if (overlapping.length === 0) return;
+      const first = overlapping[0];
+      const last = overlapping[overlapping.length - 1];
+      setSelectedSegmentId(first.id);
+      setSelectedTransitionId(null);
+      const start = framesToSeconds(first.timelineStartFrame, edl.fps);
+      setPositionSeconds(start);
+      previewRef.current?.seek(start);
+      if (overlapping.length === edl.segments.length) {
+        setAutoScope('whole');
+      } else {
+        setAutoScope('range');
+        setAutoRangeAnchorId(first.id);
+        setAutoRangeEndId(last.id);
+      }
+      setAppliedAutoPresetId(placement.presetId);
+      setShuffleNote(null);
+      announce(
+        `${getAutoEffectPreset(placement.presetId)?.label ?? placement.presetId} placement selected.`,
+      );
+    },
+    [edl, setPositionSeconds],
+  );
+
   // ---- Auto presets (Auto tab) -------------------------------------
   // One tap: the core preset builder restyles the segments
   // (transition combo on every cut, per-cut outline pattern where
@@ -1714,16 +2000,77 @@ function EditorWorkspace() {
   const handleApplyAutoPreset = useCallback(
     (presetId: string) => {
       if (!edl || !hasCut) return;
-      let result: {
-        segments: EdlSegment[];
-        shuffleFrequency?: ShuffleFrequency;
-        lookId?: string;
-        rhythmModeId?: RhythmModeId;
+      const presetLabel =
+        getAutoEffectPreset(presetId as AutoEffectPresetId)?.label ?? presetId;
+      const sideBefore = {
+        shuffleFrequency: studio.shuffleFrequency,
+        look: studio.look,
+        appliedAutoPresetId,
       };
+      const countsNote = (applied: number, locked: number) =>
+        `${applied} cut${applied === 1 ? '' : 's'}` +
+        (locked > 0 ? `, ${locked} locked kept` : '');
+
+      // Scoped placement (cut / range / section): restyle only the
+      // scope's frames and record the placement on the EDL stack.
+      // Pace, rhythm and look are whole-cut choices — a scoped tap
+      // leaves them (and every cut outside) untouched, so placements
+      // stack field-by-field in apply order.
+      if (autoScope !== 'whole') {
+        const range = autoScopeInfo.range;
+        if (!range) {
+          hapticWarning();
+          setShuffleNote(autoScopeInfo.readout);
+          return;
+        }
+        let scoped: ReturnType<typeof applyAutoEffectPreset>;
+        try {
+          scoped = applyAutoEffectPreset(edl.segments, presetId, {
+            preserveOverrides: false,
+            range,
+          });
+        } catch {
+          hapticWarning();
+          setShuffleNote("That preset didn't apply — try another.");
+          return;
+        }
+        if (scoped.appliedCount === 0) {
+          hapticWarning();
+          const note =
+            scoped.skippedLockedCount > 0
+              ? `Nothing changed — ${scoped.skippedLockedCount} locked cut${scoped.skippedLockedCount === 1 ? '' : 's'} kept as is.`
+              : 'Nothing changed in that scope.';
+          setShuffleNote(note);
+          announce(note);
+          return;
+        }
+        const autoPlacements = scoped.placement
+          ? appendAutoPlacement(edl.autoPlacements ?? [], scoped.placement)
+          : edl.autoPlacements;
+        hapticImpact('medium');
+        const dropped = commitEdl(
+          {
+            ...edl,
+            segments: scoped.segments,
+            ...(autoPlacements ? { autoPlacements } : {}),
+          },
+          { skipReanchor: true, sideBefore },
+        );
+        setAppliedAutoPresetId(presetId);
+        setPreviewNonce((n) => n + 1);
+        const note = `${presetLabel} placed on ${countsNote(scoped.appliedCount, scoped.skippedLockedCount)}.`;
+        if (dropped === 0) setShuffleNote(note);
+        announce(`${note} Undo takes it back.`);
+        return;
+      }
+
+      // Whole scope: the original one-tap restyle, plus a placement
+      // record covering the whole timeline.
+      let result: ReturnType<typeof applyAutoEffectPreset>;
       try {
         result = applyAutoEffectPreset(edl.segments, presetId, {
           preserveOverrides: false,
-        }) as typeof result;
+        });
       } catch {
         hapticWarning();
         setShuffleNote("That preset didn't apply — try another.");
@@ -1735,12 +2082,16 @@ function EditorWorkspace() {
         return;
       }
       let segments = result.segments;
+      let appliedCount = result.appliedCount;
+      let skippedLockedCount = result.skippedLockedCount;
       let rhythmNote: string | null = null;
-      // Re-tapping the SAME preset restyles transitions/outline
-      // but must not re-run its rhythm re-cut: Fast Cuts would
-      // subdivide again and Repeat/Stutter would loop the loop,
-      // compounding every tap. A different preset still rhythms.
-      if (result.rhythmModeId && appliedAutoPresetId !== presetId) {
+      // Re-tapping the SAME preset at whole scope restyles
+      // transitions/outline but must not re-run its rhythm re-cut:
+      // Fast Cuts would subdivide again and Repeat/Stutter would
+      // loop the loop, compounding every tap. A different preset
+      // still rhythms. (Guard is whole-scope only — a scoped
+      // placement of the same preset does not consume it.)
+      if (result.rhythmModeId && wholeAutoPresetRef.current !== presetId) {
         const base: Edl = { ...edl, segments };
         const takeIds = takes.map((t) => t.id);
         let next: Edl | null = null;
@@ -1762,23 +2113,27 @@ function EditorWorkspace() {
           // Rhythm re-cuts strip transitions: re-apply the preset
           // onto the NEW cuts so every boundary gets its combo
           // transition and outline pattern (one history step).
-          segments = applyAutoEffectPreset(next.segments, presetId, {
+          const reapplied = applyAutoEffectPreset(next.segments, presetId, {
             preserveOverrides: false,
-          }).segments;
+          });
+          segments = reapplied.segments;
+          appliedCount = reapplied.appliedCount;
+          skippedLockedCount = reapplied.skippedLockedCount;
         }
         else rhythmNote = 'Preset applied — its rhythm pattern needs more takes.';
       }
+      const placement = placementForScope(presetId, segments);
+      const autoPlacements = placement
+        ? appendAutoPlacement(edl.autoPlacements ?? [], placement)
+        : edl.autoPlacements;
       hapticImpact('medium');
       const dropped = commitEdl(
-        { ...edl, segments },
         {
-          skipReanchor: true,
-          sideBefore: {
-            shuffleFrequency: studio.shuffleFrequency,
-            look: studio.look,
-            appliedAutoPresetId,
-          },
+          ...edl,
+          segments,
+          ...(autoPlacements ? { autoPlacements } : {}),
         },
+        { skipReanchor: true, sideBefore },
       );
       if (
         result.shuffleFrequency &&
@@ -1792,14 +2147,165 @@ function EditorWorkspace() {
           intensity: studio.look.intensity ?? 1,
         });
       }
+      wholeAutoPresetRef.current = presetId;
       setAppliedAutoPresetId(presetId);
       setPreviewNonce((n) => n + 1);
       if (dropped === 0) setShuffleNote(rhythmNote);
-      announce('Preset applied. Undo takes it back.');
+      announce(
+        `${presetLabel} applied to ${countsNote(appliedCount, skippedLockedCount)}. Undo takes it back.`,
+      );
     },
-    [edl, hasCut, takes, regionFrames, selected, commitEdl, studio, appliedAutoPresetId],
+    [
+      edl,
+      hasCut,
+      takes,
+      regionFrames,
+      selected,
+      commitEdl,
+      studio,
+      appliedAutoPresetId,
+      autoScope,
+      autoScopeInfo,
+    ],
   );
 
+  // ---- Video effects (Effects tab, 2026-12-30) ----------------------
+  // Per-cut effect stacks on EdlSegment.videoEffects, written only
+  // through the pure helpers in src/lib/videoEffects.ts and the
+  // normal commit path (skipReanchor: timing/sync never move, one
+  // undo step per tap). The target cut is the selected cut, or the
+  // first cut when nothing is selected — the panel labels it, and a
+  // pick seeks (and plays) from inside the effect's window so the
+  // real effect shows in the preview above the panel.
+  const effectsTarget = selected ?? edl?.segments[0] ?? null;
+  const effectsTargetIndex =
+    effectsTarget && edl
+      ? edl.segments.findIndex((s) => s.id === effectsTarget.id)
+      : -1;
+  const effectsByCut = useMemo(
+    () => (edl?.segments ?? []).map((seg) => sanitizeVideoEffects(seg.videoEffects)),
+    [edl],
+  );
+
+  const seekToEffectWindow = useCallback(
+    (segment: EdlSegment, kind: VideoEffectKind, applied: boolean) => {
+      if (!edl) return;
+      const start = segment.timelineStartFrame;
+      const end = start + segmentTimelineDurationFrames(segment);
+      const def = getVideoEffectDef(kind);
+      const windowFrames =
+        def.defaultDurationFrames ?? segmentTimelineDurationFrames(segment);
+      // Out-animations hug the cut end; everything else reads from
+      // just inside the cut start (past the envelope ramp).
+      const frame = !applied
+        ? start
+        : def.anchor === 'end'
+          ? Math.max(start, end - windowFrames)
+          : Math.min(start + 3, Math.max(start, end - 1));
+      const seconds = framesToSeconds(frame, edl.fps);
+      setPositionSeconds(seconds);
+      previewRef.current?.seek(seconds);
+      if (applied) setPaused(false); // watch the effect play
+    },
+    [edl, setPositionSeconds],
+  );
+
+  const handleToggleVideoEffect = useCallback(
+    (kind: VideoEffectKind, scope: VideoEffectsScope) => {
+      if (!edl || !effectsTarget) return;
+      const def = getVideoEffectDef(kind);
+      // All-cuts toggle removes only when EVERY cut has it; a kind
+      // on some cuts completes the set (existing instances keep
+      // their intensity/duration).
+      const removing =
+        scope === 'cut'
+          ? segmentHasVideoEffect(effectsTarget, kind)
+          : edl.segments.every((seg) => segmentHasVideoEffect(seg, kind));
+      let skippedFull = 0;
+      const segments = edl.segments.map((seg) => {
+        if (scope === 'cut' && seg.id !== effectsTarget.id) return seg;
+        if (removing) return removeVideoEffectKindFromSegment(seg, kind);
+        if (segmentHasVideoEffect(seg, kind)) return seg;
+        if (sanitizeVideoEffects(seg.videoEffects).length >= MAX_VIDEO_EFFECTS_PER_CUT) {
+          skippedFull += 1;
+          return seg;
+        }
+        return applyVideoEffectToSegment(seg, kind, {
+          id: `${kind}-${seg.id}`,
+          seed: videoEffectSeedForCut(seg.id, kind),
+        });
+      });
+      if (segments.every((seg, i) => seg === edl.segments[i])) {
+        hapticWarning();
+        setShuffleNote(
+          `That cut already has ${MAX_VIDEO_EFFECTS_PER_CUT} effects — remove one first.`,
+        );
+        return;
+      }
+      commitEdl({ ...edl, segments }, { skipReanchor: true });
+      seekToEffectWindow(effectsTarget, kind, !removing);
+      const where =
+        scope === 'all' ? 'all cuts' : `cut ${effectsTargetIndex + 1}`;
+      announce(
+        removing
+          ? `${def.name} removed from ${where}.`
+          : `${def.name} on ${where}.`,
+      );
+      setShuffleNote(
+        skippedFull > 0
+          ? `${def.name} skipped ${skippedFull} full cut${skippedFull === 1 ? '' : 's'} (${MAX_VIDEO_EFFECTS_PER_CUT} effects max).`
+          : null,
+      );
+    },
+    [edl, effectsTarget, effectsTargetIndex, commitEdl, seekToEffectWindow],
+  );
+
+  const handleClearVideoEffects = useCallback(
+    (scope: VideoEffectsScope) => {
+      if (!edl || !effectsTarget) return;
+      const segments = edl.segments.map((seg) =>
+        scope === 'cut' && seg.id !== effectsTarget.id
+          ? seg
+          : clearVideoEffectsFromSegment(seg),
+      );
+      if (segments.every((seg, i) => seg === edl.segments[i])) return;
+      commitEdl({ ...edl, segments }, { skipReanchor: true });
+      announce(
+        scope === 'all'
+          ? 'Effects cleared from all cuts.'
+          : `Effects cleared from cut ${effectsTargetIndex + 1}.`,
+      );
+      setShuffleNote(null);
+    },
+    [edl, effectsTarget, effectsTargetIndex, commitEdl],
+  );
+
+  /** Adjust-bar commit (slider release): patch the kind's instance
+   *  on the target cut, or on every cut carrying it. A release at
+   *  the stored value is not an edit — no undo step. */
+  const handleAdjustVideoEffect = useCallback(
+    (kind: VideoEffectKind, scope: VideoEffectsScope, patch: VideoEffectsAdjustPatch) => {
+      if (!edl || !effectsTarget) return;
+      const segments = edl.segments.map((seg) => {
+        if (scope === 'cut' && seg.id !== effectsTarget.id) return seg;
+        const instance = sanitizeVideoEffects(seg.videoEffects).find(
+          (e) => e.kind === kind,
+        );
+        if (!instance) return seg;
+        if (
+          (patch.intensity === undefined || patch.intensity === instance.intensity) &&
+          (patch.durationFrames === undefined ||
+            patch.durationFrames === instance.durationFrames)
+        ) {
+          return seg;
+        }
+        return updateVideoEffectOnSegment(seg, instance.id, patch);
+      });
+      if (segments.every((seg, i) => seg === edl.segments[i])) return;
+      commitEdl({ ...edl, segments }, { skipReanchor: true });
+    },
+    [edl, effectsTarget, commitEdl],
+  );
 
   /** Would switching `segment` to `take` start past the take's end? */
   const switchWouldEmpty = (segment: EdlSegment, take: Take): boolean => {
@@ -2129,7 +2635,7 @@ function EditorWorkspace() {
   // deleted/evicted take yields a null request + the missing ids,
   // surfaced in the placeholder below — never a render throw, and
   // never a pruned cut that would desync from the master song.
-  const previewBuild = useMemo(() => {
+  const previewBuildRaw = useMemo(() => {
     // Intentional invalidation dep (see above): rebuild when the
     // bundled background artwork finishes resolving.
     void bundledBackgroundAssetsVersion;
@@ -2201,6 +2707,46 @@ function EditorWorkspace() {
     bundledBackgroundAssetsVersion,
     studio.keyframes,
   ]);
+  // Content-equal request reuse (2026-12-30 perf): the build above
+  // re-runs whenever a dep identity moves (takes array, look object,
+  // artwork version…), even when the request it produces is byte-
+  // identical — and a fresh request identity is what rebuilds the
+  // native preview. Compare the new request's stable stringify
+  // against the previous build's and reuse the previous OBJECT when
+  // equal, so identity (previewKeyFor) only moves on a real change.
+  // The retry nonce still forces a rebuild: it rides the preview
+  // key beside the request id, not inside the request. Render-phase
+  // adjustment, same pattern as displayedPreview below; the
+  // stringify runs once per rebuild, never per tick.
+  type PreviewBuild = {
+    request: NonNullable<(typeof previewBuildRaw)['request']> | null;
+    missingTakeIds: string[];
+  };
+  const [stablePreviewBuild, setStablePreviewBuild] = useState<{
+    raw: typeof previewBuildRaw;
+    key: string;
+    build: PreviewBuild;
+  } | null>(null);
+  let previewBuild: PreviewBuild = previewBuildRaw;
+  if (!stablePreviewBuild || stablePreviewBuild.raw !== previewBuildRaw) {
+    const key = previewBuildRaw.request
+      ? stableStringify(previewBuildRaw.request)
+      : '';
+    const build =
+      stablePreviewBuild &&
+      key !== '' &&
+      stablePreviewBuild.key === key &&
+      stablePreviewBuild.build.request
+        ? {
+            request: stablePreviewBuild.build.request,
+            missingTakeIds: previewBuildRaw.missingTakeIds,
+          }
+        : previewBuildRaw;
+    setStablePreviewBuild({ raw: previewBuildRaw, key, build });
+    previewBuild = build;
+  } else {
+    previewBuild = stablePreviewBuild.build;
+  }
   // Animate-switch morph (preview ONLY) is subscribed in the
   // PosterMorphPreview leaf below — never here: its amount ticks
   // at rAF rate and must not re-render the whole editor. Morph
@@ -3331,7 +3877,76 @@ function EditorWorkspace() {
               and the panel is always fully on-screen. One tab open
               at a time, all closed by default (openSection). */}
           <View style={[styles.bottomPanel, { paddingBottom: Math.max(insets.bottom, spacing.md) }]}>
-            {(
+            {openSection === 'modes' ? (
+              <View
+                key="modes"
+                style={[styles.tabPanelBody, { height: tabPanelHeight }]}>
+                <View style={styles.panelNote}>
+                  {shuffleNote ? <Text style={styles.caption}>{shuffleNote}</Text> : null}
+                </View>
+                <VideoEffectsPanel
+                  hasCut={hasCut}
+                  effectsByCut={effectsByCut}
+                  targetIndex={effectsTargetIndex}
+                  cutLabel={
+                    effectsTargetIndex >= 0
+                      ? `Cut ${effectsTargetIndex + 1}`
+                      : undefined
+                  }
+                  targetDurationFrames={
+                    effectsTarget
+                      ? segmentTimelineDurationFrames(effectsTarget)
+                      : 0
+                  }
+                  fps={edl?.fps ?? DEFAULT_FPS}
+                  onToggleEffect={handleToggleVideoEffect}
+                  onClearEffects={handleClearVideoEffects}
+                  onAdjustEffect={handleAdjustVideoEffect}
+                  rhythmContent={
+                    hasCut ? (
+                      <>
+                        <Text style={styles.caption}>
+                          One tap re-cuts the timeline — undo takes it straight back.
+                        </Text>
+                        <RhythmModePicker
+                          positionStore={positionStore}
+                          edl={edl}
+                          selected={selected}
+                          takesLength={takes.length}
+                          onApply={handleApplyMode}
+                        />
+                      </>
+                    ) : (
+                      <Text style={styles.caption}>
+                        Shuffle a cut first — patterns re-cut the timeline.
+                      </Text>
+                    )
+                  }
+                />
+              </View>
+            ) : openSection === 'auto' ? (
+              <View
+                key="auto"
+                style={[styles.tabPanelBody, { height: tabPanelHeight }]}>
+                <View style={styles.fixedPanelContent}>
+                  <AutoEffectsPanel
+                    hasCut={hasCut}
+                    appliedPresetId={appliedAutoPresetId}
+                    canUndo={canUndo}
+                    onApplyPreset={handleApplyAutoPreset}
+                    onUndo={handleUndo}
+                    scope={autoScope}
+                    onScopeChange={handleAutoScopeChange}
+                    readout={autoScopeInfo.readout}
+                    placements={autoPlacementChips}
+                    onPlacementTap={handlePlacementTap}
+                  />
+                  {shuffleNote ? (
+                    <Text style={styles.caption}>{shuffleNote}</Text>
+                  ) : null}
+                </View>
+              </View>
+            ) : (
               <ScrollView
                 key={openSection}
                 style={[styles.tabPanelBody, { height: tabPanelHeight }]}
@@ -3465,28 +4080,6 @@ function EditorWorkspace() {
               <Text style={styles.caption}>{frequencyCaption} Applies to the next shuffle.</Text>
               </View>
             ) : null}
-            {openSection === 'modes' ? (
-              <View style={styles.tabContent}>
-                {hasCut ? (
-                  <>
-                <Text style={styles.caption}>
-                  One tap re-cuts the timeline — undo takes it straight back.
-                </Text>
-                {shuffleNote ? <Text style={styles.caption}>{shuffleNote}</Text> : null}
-                <RhythmModePicker
-                  positionStore={positionStore}
-                  edl={edl}
-                  selected={selected}
-                  takesLength={takes.length}
-                  onApply={handleApplyMode}
-                />
-  
-                  </>
-                ) : (
-                  <Text style={styles.caption}>Shuffle a cut first — patterns re-cut the timeline.</Text>
-                )}
-              </View>
-            ) : null}
             {openSection === 'look' ? (
               <View style={styles.tabContent}>
                 <Text style={styles.caption}>
@@ -3590,6 +4183,7 @@ function EditorWorkspace() {
                   cutLabel={selected ? `Cut ${selectedIndex + 1}` : undefined}
                   onApplyOutlineEffect={handleApplyOutlineEffect}
                   onClearOutlineEffect={handleClearOutlineEffect}
+                  onBackgroundPicked={handleBackgroundPicked}
                   cutBackgroundOpacity={selected?.backgroundOpacity}
                   onCutBackgroundOpacityChange={handleCutBackgroundOpacity}
                   cutControls={cutMaskControls}
@@ -3653,20 +4247,6 @@ function EditorWorkspace() {
                     }
                   }}
                 />
-                ) : null}
-              </View>
-            ) : null}
-            {openSection === 'auto' ? (
-              <View style={styles.tabContent}>
-                <AutoEffectsPanel
-                  hasCut={hasCut}
-                  appliedPresetId={appliedAutoPresetId}
-                  canUndo={canUndo}
-                  onApplyPreset={handleApplyAutoPreset}
-                  onUndo={handleUndo}
-                />
-                {shuffleNote ? (
-                  <Text style={styles.caption}>{shuffleNote}</Text>
                 ) : null}
               </View>
             ) : null}
@@ -3920,7 +4500,7 @@ const styles = StyleSheet.create({
   bottomActionDisabled: { opacity: 0.45 },
   bottomActionText: { color: WHITE, fontSize: 13, fontWeight: '500' },
   bottomActionTextDisabled: { color: GRAY },
-  // Modes tab: the four patterns as direct rows (no dropdown).
+  // Rhythm patterns (Effects tab swap): direct rows, no dropdown.
   // Compact enough that all four + the caption fit the 34% panel
   // at 874pt without scrolling.
   modeRows: { gap: spacing.sm },
@@ -3952,6 +4532,18 @@ const styles = StyleSheet.create({
   // is visible the frame it mounts; content scrolls inside it.
   tabPanelBody: { flexGrow: 0, flexShrink: 0 },
   tabPanelContent: { paddingBottom: spacing.lg },
+  // Fixed-height panel bodies (Effects / Auto): the panel fills the
+  // band and its grid is the only scroller; the note row above the
+  // Effects grid only mounts when there is a note to show.
+  panelNote: { paddingHorizontal: spacing.xl },
+  fixedPanelContent: {
+    flex: 1,
+    minHeight: 0,
+    paddingHorizontal: spacing.xl,
+    paddingTop: spacing.lg,
+    paddingBottom: spacing.sm,
+    gap: spacing.sm,
+  },
   tabRow: { flexDirection: 'row', paddingHorizontal: spacing.xs },
   tab: { flex: 1, alignItems: 'center', paddingHorizontal: 2, paddingTop: spacing.md, paddingBottom: 12 },
   tabText: { fontSize: 14, fontWeight: '400', color: GRAY },

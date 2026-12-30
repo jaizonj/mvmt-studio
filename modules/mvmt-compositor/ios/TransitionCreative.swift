@@ -14,7 +14,14 @@ import Foundation
 // inset-zoom, silhouette, photo-polaroid, photo-stamp,
 // photo-stack, torn-paper, sticker-peel, chalk-sketch,
 // ink-splash, halftone-dissolve, neon-trace, mirror-shard,
-// film-strip, spray-stencil, echo-step-print. The new set reads
+// film-strip, spray-stencil, echo-step-print — plus the
+// 2026-12-29 whole-frame set: clock-wipe, blinds,
+// checkerboard, heart-wipe, star-wipe, diagonal-slide,
+// stretch-squeeze, roll, bounce-drop, swing, door-split,
+// zoom-rotate, tv-off, confetti-burst, bokeh-dissolve,
+// smoke-dissolve, ripple, fisheye-warp, cube-fold,
+// gradient-blur-wipe (generic count / spread / softness /
+// direction params). The mask/photo set reads
 // the staged person masks when the stage produced them
 // (Transitions.swift requests both sides for these kinds) and
 // degrades to a whole-frame version of the same effect when a
@@ -98,6 +105,28 @@ enum CreativeTransitionKind: String, CaseIterable {
   case filmStrip = "film-strip"
   case sprayStencil = "spray-stencil"
   case echoStepPrint = "echo-step-print"
+  // 2026-12-29 set (whole-frame; generic count / spread /
+  // softness / direction params).
+  case clockWipe = "clock-wipe"
+  case blinds
+  case checkerboard
+  case heartWipe = "heart-wipe"
+  case starWipe = "star-wipe"
+  case diagonalSlide = "diagonal-slide"
+  case stretchSqueeze = "stretch-squeeze"
+  case roll
+  case bounceDrop = "bounce-drop"
+  case swing
+  case doorSplit = "door-split"
+  case zoomRotate = "zoom-rotate"
+  case tvOff = "tv-off"
+  case confettiBurst = "confetti-burst"
+  case bokehDissolve = "bokeh-dissolve"
+  case smokeDissolve = "smoke-dissolve"
+  case ripple
+  case fisheyeWarp = "fisheye-warp"
+  case cubeFold = "cube-fold"
+  case gradientBlurWipe = "gradient-blur-wipe"
 }
 
 /// The GPU effect engine. One instance per compositor (CIFilter is
@@ -451,6 +480,46 @@ final class CreativeTransitionEngine {
         result = sprayStencil(out, inc, progress, extent)
       case .echoStepPrint:
         result = echoStepPrint(out, inc, progress, extent)
+      case .clockWipe:
+        result = clockWipe(out, inc, progress, extent)
+      case .blinds:
+        result = blinds(out, inc, progress, extent)
+      case .checkerboard:
+        result = checkerboard(out, inc, progress, extent)
+      case .heartWipe:
+        result = heartWipe(out, inc, progress, extent)
+      case .starWipe:
+        result = starWipe(out, inc, progress, extent)
+      case .diagonalSlide:
+        result = diagonalSlide(out, inc, progress, extent)
+      case .stretchSqueeze:
+        result = stretchSqueeze(out, inc, progress, extent)
+      case .roll:
+        result = roll(out, inc, progress, extent)
+      case .bounceDrop:
+        result = bounceDrop(out, inc, progress, extent)
+      case .swing:
+        result = swing(out, inc, progress, extent)
+      case .doorSplit:
+        result = doorSplit(out, inc, progress, extent)
+      case .zoomRotate:
+        result = zoomRotate(out, inc, progress, extent)
+      case .tvOff:
+        result = tvOff(out, inc, progress, extent)
+      case .confettiBurst:
+        result = confettiBurst(out, inc, progress, extent)
+      case .bokehDissolve:
+        result = bokehDissolve(out, inc, progress, extent)
+      case .smokeDissolve:
+        result = smokeDissolve(out, inc, progress, extent)
+      case .ripple:
+        result = ripple(out, inc, progress, extent)
+      case .fisheyeWarp:
+        result = fisheyeWarp(out, inc, progress, extent)
+      case .cubeFold:
+        result = cubeFold(out, inc, progress, extent)
+      case .gradientBlurWipe:
+        result = gradientBlurWipe(out, inc, progress, extent)
       }
       return result
     }
@@ -2397,6 +2466,1805 @@ final class CreativeTransitionEngine {
       }
       if let marks {
         result = screenS(marks, over: result, alpha: 0.8 * b, "ep|markScr")
+      }
+    }
+    return result.cropped(to: e)
+  }
+
+
+  // MARK: 2026-12-29 creative set 2 — shared helpers
+  //
+  // Twenty more catalog kernels: clock-wipe, blinds,
+  // checkerboard, heart-wipe, star-wipe, diagonal-slide,
+  // stretch-squeeze, roll, bounce-drop, swing, door-split,
+  // zoom-rotate, tv-off, confetti-burst, bokeh-dissolve,
+  // smoke-dissolve, ripple, fisheye-warp, cube-fold,
+  // gradient-blur-wipe. Same discipline as the sets above:
+  // pure function of (staged frames, progress, params, seed),
+  // slot-keyed filters only (P0-4: one filter instance per
+  // frame graph), bounded loops, capped shape bitmaps,
+  // nil-safe degradation to the input frame, deterministic
+  // splitmix hashing for every particle. Identity endpoints:
+  // each kernel short-circuits p <= 0.001 to the outgoing
+  // frame and p >= 0.999 to the incoming frame, and every
+  // envelope / mask converges to the clean frame at the
+  // window edges. Generic catalog params: intensity rides
+  // bell(), direction is the params direction falling back
+  // to the universal direction, and count / spread /
+  // softness are read per kernel where they mean something
+  // (slats, burst radius, mask feather, ...).
+
+  private func travelDirection() -> String {
+    params["direction"] ?? direction
+  }
+
+  /// Slot-keyed linear gradient (the apply() version above
+  /// shares one cached instance, so it may appear at most
+  /// once per graph; this one is safe to repeat).
+  private func linearS(
+    _ p0: CGPoint, _ p1: CGPoint, _ c0: CIColor, _ c1: CIColor,
+    _ slot: String, _ e: CGRect
+  ) -> CIImage {
+    let img = applyS("CILinearGradient", slot, nil, [
+      ("inputPoint0", CIVector(x: p0.x, y: p0.y)),
+      ("inputPoint1", CIVector(x: p1.x, y: p1.y)),
+      ("inputColor0", c0),
+      ("inputColor1", c1),
+    ])
+    return (img ?? solid(c0, e)).cropped(to: e)
+  }
+
+  /// Slot-keyed radial gradient, same reasoning as linearS.
+  private func radialS(
+    _ centre: CGPoint, _ radius0: CGFloat, _ radius1: CGFloat,
+    _ color0: CIColor, _ color1: CIColor, _ slot: String, _ e: CGRect
+  ) -> CIImage {
+    let img = applyS("CIRadialGradient", slot, nil, [
+      ("inputCenter", CIVector(x: centre.x, y: centre.y)),
+      ("inputRadius0", NSNumber(value: Double(radius0))),
+      ("inputRadius1", NSNumber(value: Double(radius1))),
+      ("inputColor0", color0),
+      ("inputColor1", color1),
+    ])
+    return (img ?? solid(color0, e)).cropped(to: e)
+  }
+
+  /// Anisotropic place about the focal pivot. clampEdges
+  /// false keeps transparent corners (dropping / swinging /
+  /// rotating cards); true edge-clamps like place() so
+  /// full-frame stretches never reveal transparency.
+  private func placeXY(
+    _ image: CIImage, extent e: CGRect,
+    scaleX: Double = 1, scaleY: Double = 1,
+    dx: CGFloat = 0, dy: CGFloat = 0, rotate: Double = 0,
+    clampEdges: Bool = true
+  ) -> CIImage {
+    let pivot = focalPoint(e)
+    var t = CGAffineTransform(translationX: -pivot.x, y: -pivot.y)
+    if rotate != 0 {
+      t = t.concatenating(CGAffineTransform(rotationAngle: CGFloat(rotate)))
+    }
+    t = t.concatenating(CGAffineTransform(
+      scaleX: CGFloat(max(0.001, scaleX)),
+      y: CGFloat(max(0.001, scaleY))))
+    t = t.concatenating(CGAffineTransform(
+      translationX: pivot.x + dx, y: pivot.y + dy))
+    let source = clampEdges ? image.clampedToExtent() : image
+    return source.transformed(by: t).cropped(to: e)
+  }
+
+  /// Standard ease-out-bounce (three contacts), pure in t.
+  private func bounceOut(_ t: Double) -> Double {
+    let x = clamp01(t)
+    let n1 = 7.5625
+    let d1 = 2.75
+    if x < 1 / d1 { return n1 * x * x }
+    if x < 2 / d1 {
+      let u = x - 1.5 / d1
+      return n1 * u * u + 0.75
+    }
+    if x < 2.5 / d1 {
+      let u = x - 2.25 / d1
+      return n1 * u * u + 0.9375
+    }
+    let u = x - 2.625 / d1
+    return n1 * u * u + 0.984375
+  }
+
+  /// Star polygon path (alternating outer/inner radii).
+  private func starPath(
+    centre c: CGPoint, outer: CGFloat, inner: CGFloat,
+    points: Int, rotation: Double
+  ) -> CGPath {
+    let path = CGMutablePath()
+    let total = max(4, points) * 2
+    for i in 0...total {
+      let angle = rotation + Double(i) / Double(total) * 2 * Double.pi
+      let radius = i % 2 == 0 ? outer : inner
+      let point = CGPoint(
+        x: c.x + CGFloat(cos(angle)) * radius,
+        y: c.y + CGFloat(sin(angle)) * radius)
+      if i == 0 { path.move(to: point) } else { path.addLine(to: point) }
+    }
+    path.closeSubpath()
+    return path
+  }
+
+  // MARK: The 20 effects (2026-12-29)
+
+  /// Clock wipe: a wedge sweeps around the focal point like
+  /// a clock hand (direction left/counter reverses it),
+  /// revealing the incoming shot; accent hand + dial ticks
+  /// ride the sweep at the peak. count = dial ticks,
+  /// spread = hand weight, softness = mask feather.
+  private func clockWipe(
+    _ out: CIImage, _ inc: CIImage, _ p: Double, _ e: CGRect
+  ) -> CIImage {
+    if p <= 0.001 { return out.cropped(to: e) }
+    if p >= 0.999 { return inc.cropped(to: e) }
+    let s = smooth(p)
+    let travel = travelDirection()
+    let sign: Double = (travel == "left" || travel == "counter") ? -1 : 1
+    let centre = focalPoint(e)
+    let sweep = s * 2 * Double.pi
+    let diag = sqrt(
+      Double(e.width) * Double(e.width)
+        + Double(e.height) * Double(e.height))
+    let radius = CGFloat(diag * 0.56)
+    let ticks = Int(max(0, min(24, param("count", default: 12))))
+    let spread = clamp01(param("spread", default: 0.5))
+    let mask = shapeImage(e) { context in
+      context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+      let path = CGMutablePath()
+      path.move(to: centre)
+      let segments = 64
+      for i in 0...segments {
+        // From 12 o'clock; decreasing angle runs clockwise
+        // in y-up canvas coordinates.
+        let angle = Double.pi / 2
+          - sign * sweep * Double(i) / Double(segments)
+        path.addLine(to: CGPoint(
+          x: centre.x + CGFloat(cos(angle)) * radius,
+          y: centre.y + CGFloat(sin(angle)) * radius))
+      }
+      path.closeSubpath()
+      context.addPath(path)
+      context.fillPath()
+    }
+    guard var reveal = mask else {
+      return dissolveS(out, inc, s, "cw|fb")
+    }
+    let softness = clamp01(param("softness", default: 0.15))
+    if softness > 0.01 {
+      reveal = blurS(
+        reveal,
+        radius: Double(min(e.width, e.height)) * 0.03 * softness,
+        "cw|soft", e)
+    }
+    reveal = maskWithFloor(
+      reveal, floor: smoothstep(0.94, 1, p), "cw|floor", e)
+    var result = blendMaskS(inc, over: out, mask: reveal, "cw|blend", e)
+    let b = bell(p)
+    if b > 0.01 {
+      let handAngle = Double.pi / 2 - sign * sweep
+      let unit = min(e.width, e.height)
+      let dial = shapeImage(e) { context in
+        context.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.9)
+        context.setLineCap(.round)
+        context.setLineWidth(unit * CGFloat(0.004 + 0.01 * spread))
+        context.move(to: centre)
+        context.addLine(to: CGPoint(
+          x: centre.x + CGFloat(cos(handAngle)) * radius,
+          y: centre.y + CGFloat(sin(handAngle)) * radius))
+        context.strokePath()
+        if ticks > 0 {
+          context.setLineWidth(unit * 0.004)
+          for i in 0..<ticks {
+            let angle = Double(i) / Double(ticks) * 2 * Double.pi
+            let inner = unit * 0.42
+            let outer = unit * 0.47
+            context.move(to: CGPoint(
+              x: centre.x + CGFloat(cos(angle)) * inner,
+              y: centre.y + CGFloat(sin(angle)) * inner))
+            context.addLine(to: CGPoint(
+              x: centre.x + CGFloat(cos(angle)) * outer,
+              y: centre.y + CGFloat(sin(angle)) * outer))
+            context.strokePath()
+          }
+        }
+      }
+      if let dial {
+        let tinted = subject(solid(accent(), e), mask: dial, "cw|hand", e)
+        result = fadedS(tinted, (0.35 + 0.65 * spread) * b, "cw|handA")
+          .composited(over: result)
+      }
+    }
+    return result.cropped(to: e)
+  }
+
+  /// Blinds: slats open one after another along the travel
+  /// direction, each with a shaded leading edge and a thin
+  /// highlight, like venetian blinds flipping. count =
+  /// slats, spread = stagger between slats, softness =
+  /// mask feather.
+  private func blinds(
+    _ out: CIImage, _ inc: CIImage, _ p: Double, _ e: CGRect
+  ) -> CIImage {
+    if p <= 0.001 { return out.cropped(to: e) }
+    if p >= 0.999 { return inc.cropped(to: e) }
+    let travel = travelDirection()
+    let vertical = travel == "vertical" || travel == "left"
+      || travel == "right"
+    let reverse = travel == "left" || travel == "down"
+    let count = Int(max(3, min(24, param("count", default: 9))))
+    let spread = clamp01(param("spread", default: 0.45))
+    let softness = clamp01(param("softness", default: 0.2))
+    func slatLocal(_ i: Int) -> Double {
+      let order = reverse ? count - 1 - i : i
+      let stagger = count > 1
+        ? Double(order) / Double(count - 1) : 0
+      return smooth(clamp01(
+        (p * (1 + spread * 0.7) - stagger * spread * 0.7) / 0.55))
+    }
+    let mask = shapeImage(e) { context in
+      context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+      for i in 0..<count {
+        let local = slatLocal(i)
+        if local <= 0.001 { continue }
+        if vertical {
+          let w = e.width / CGFloat(count)
+          let x = e.minX + w * CGFloat(i)
+          let openW = w * CGFloat(local)
+          let rectX = reverse ? x + w - openW : x
+          context.fill(CGRect(
+            x: rectX, y: e.minY, width: openW, height: e.height))
+        } else {
+          let h = e.height / CGFloat(count)
+          let y = e.minY + h * CGFloat(i)
+          let openH = h * CGFloat(local)
+          let rectY = reverse ? y + h - openH : y
+          context.fill(CGRect(
+            x: e.minX, y: rectY, width: e.width, height: openH))
+        }
+      }
+    }
+    guard var reveal = mask else {
+      return dissolveS(out, inc, smooth(p), "bl|fb")
+    }
+    if softness > 0.01 {
+      reveal = blurS(
+        reveal,
+        radius: Double(min(e.width, e.height)) * 0.012 * softness,
+        "bl|soft", e)
+    }
+    reveal = maskWithFloor(
+      reveal, floor: smoothstep(0.95, 1, p), "bl|floor", e)
+    var result = blendMaskS(inc, over: out, mask: reveal, "bl|blend", e)
+    let b = bell(p)
+    if b > 0.01 {
+      let shade = shapeImage(e) { context in
+        for i in 0..<count {
+          let local = slatLocal(i)
+          if local <= 0.001 || local >= 0.999 { continue }
+          let edgeAlpha = CGFloat(0.38 * sin(Double.pi * local))
+          if vertical {
+            let w = e.width / CGFloat(count)
+            let x = e.minX + w * CGFloat(i)
+            let edgeX = reverse
+              ? x + w * CGFloat(1 - local)
+              : x + w * CGFloat(local)
+            context.setFillColor(red: 0, green: 0, blue: 0, alpha: edgeAlpha)
+            context.fill(CGRect(
+              x: edgeX - w * 0.10, y: e.minY,
+              width: w * 0.10, height: e.height))
+            context.setFillColor(
+              red: 1, green: 1, blue: 1, alpha: edgeAlpha * 0.7)
+            context.fill(CGRect(
+              x: edgeX, y: e.minY,
+              width: max(1, w * 0.03), height: e.height))
+          } else {
+            let h = e.height / CGFloat(count)
+            let y = e.minY + h * CGFloat(i)
+            let edgeY = reverse
+              ? y + h * CGFloat(1 - local)
+              : y + h * CGFloat(local)
+            context.setFillColor(red: 0, green: 0, blue: 0, alpha: edgeAlpha)
+            context.fill(CGRect(
+              x: e.minX, y: edgeY - h * 0.10,
+              width: e.width, height: h * 0.10))
+            context.setFillColor(
+              red: 1, green: 1, blue: 1, alpha: edgeAlpha * 0.7)
+            context.fill(CGRect(
+              x: e.minX, y: edgeY,
+              width: e.width, height: max(1, h * 0.03)))
+          }
+        }
+      }
+      if let shade {
+        result = fadedS(shade, b, "bl|shadeA").composited(over: result)
+      }
+    }
+    return result.cropped(to: e)
+  }
+
+  /// Checkerboard: grid cells scale in checker-parity order
+  /// with a diagonal wave along the travel direction and a
+  /// hashed jitter; accent grid lines flash at the peak.
+  /// count = columns, spread = wave/jitter strength,
+  /// softness = mask feather.
+  private func checkerboard(
+    _ out: CIImage, _ inc: CIImage, _ p: Double, _ e: CGRect
+  ) -> CIImage {
+    if p <= 0.001 { return out.cropped(to: e) }
+    if p >= 0.999 { return inc.cropped(to: e) }
+    let travel = travelDirection()
+    let cols = Int(max(4, min(16, param("count", default: 8))))
+    let rows = Int(max(4, min(24,
+      (Double(cols) * Double(e.height)
+        / Double(max(1, e.width))).rounded())))
+    let spread = clamp01(param("spread", default: 0.5))
+    let softness = clamp01(param("softness", default: 0.15))
+    func cellLocal(_ col: Int, _ row: Int) -> Double {
+      let parity = (col + row) % 2 == 0 ? 0.0 : 0.42
+      let cx = travel == "left" ? cols - 1 - col : col
+      let cy = travel == "down" ? rows - 1 - row : row
+      let wave = (Double(cx) / Double(max(1, cols - 1))
+        + Double(cy) / Double(max(1, rows - 1))) / 2
+      let jitter = hash01(row * 64 + col, 1301) * 0.12 * spread
+      let threshold = (parity + wave * 0.45 * spread + jitter) * 0.62
+      return smooth(clamp01((p - threshold) / 0.38))
+    }
+    let mask = shapeImage(e) { context in
+      context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+      let cellW = e.width / CGFloat(cols)
+      let cellH = e.height / CGFloat(rows)
+      for row in 0..<rows {
+        for col in 0..<cols {
+          let local = cellLocal(col, row)
+          if local <= 0.001 { continue }
+          let insetX = cellW * CGFloat(1 - local) / 2
+          let insetY = cellH * CGFloat(1 - local) / 2
+          context.fill(CGRect(
+            x: e.minX + cellW * CGFloat(col) + insetX,
+            y: e.minY + cellH * CGFloat(row) + insetY,
+            width: cellW - insetX * 2,
+            height: cellH - insetY * 2))
+        }
+      }
+    }
+    guard var reveal = mask else {
+      return dissolveS(out, inc, smooth(p), "cb|fb")
+    }
+    if softness > 0.01 {
+      reveal = blurS(
+        reveal,
+        radius: Double(min(e.width, e.height)) * 0.012 * softness,
+        "cb|soft", e)
+    }
+    reveal = maskWithFloor(
+      reveal, floor: smoothstep(0.95, 1, p), "cb|floor", e)
+    var result = blendMaskS(inc, over: out, mask: reveal, "cb|blend", e)
+    let b = bell(p)
+    if b > 0.01 {
+      let unit = min(e.width, e.height)
+      let grid = shapeImage(e) { context in
+        context.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.85)
+        context.setLineWidth(unit * 0.003)
+        for col in 1..<cols {
+          let x = e.minX + e.width * CGFloat(col) / CGFloat(cols)
+          context.move(to: CGPoint(x: x, y: e.minY))
+          context.addLine(to: CGPoint(x: x, y: e.maxY))
+          context.strokePath()
+        }
+        for row in 1..<rows {
+          let y = e.minY + e.height * CGFloat(row) / CGFloat(rows)
+          context.move(to: CGPoint(x: e.minX, y: y))
+          context.addLine(to: CGPoint(x: e.maxX, y: y))
+          context.strokePath()
+        }
+      }
+      if let grid {
+        let tinted = subject(solid(accent(), e), mask: grid, "cb|grid", e)
+        result = fadedS(tinted, 0.30 * b, "cb|gridA")
+          .composited(over: result)
+      }
+    }
+    return result.cropped(to: e)
+  }
+
+  /// Heart wipe: a heart grows from the focal point and the
+  /// incoming shot shows through it, satellite hearts
+  /// popping around it, pink rim on the growing edge; the
+  /// mask floors to full so the corners land by p = 1.
+  /// count = satellites, spread = satellite reach,
+  /// softness = mask feather.
+  private func heartWipe(
+    _ out: CIImage, _ inc: CIImage, _ p: Double, _ e: CGRect
+  ) -> CIImage {
+    if p <= 0.001 { return out.cropped(to: e) }
+    if p >= 0.999 { return inc.cropped(to: e) }
+    let s = smooth(p)
+    let centre = focalPoint(e)
+    let count = Int(max(0, min(12, param("count", default: 6))))
+    let spread = clamp01(param("spread", default: 0.6))
+    let softness = clamp01(param("softness", default: 0.25))
+    let grow = pow(s, 1.35)
+    func heartMask(scale: CGFloat) -> CIImage? {
+      shapeImage(e) { context in
+        context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        let size = CGFloat(
+          Double(max(e.width, e.height)) * 2.0 * grow) * scale
+        if size > 1 {
+          context.addPath(heartPath(centre: centre, size: size))
+          context.fillPath()
+        }
+        for i in 0..<count {
+          let angle = hash01(i, 1401) * 2 * Double.pi
+          let dist = (0.18 + 0.34 * hash01(i, 1409)) * spread
+          let pop = easeOut(clamp01(p * 1.3 - hash01(i, 1413) * 0.35))
+          let satSize = min(e.width, e.height)
+            * CGFloat(0.16 + 0.2 * hash01(i, 1421))
+            * CGFloat(pop) * scale
+          if satSize <= 1 { continue }
+          let cx = centre.x + CGFloat(cos(angle) * dist) * e.width
+          let cy = centre.y + CGFloat(sin(angle) * dist) * e.height
+          context.addPath(heartPath(
+            centre: CGPoint(x: cx, y: cy), size: satSize))
+          context.fillPath()
+        }
+      }
+    }
+    guard var reveal = heartMask(scale: 1) else {
+      return dissolveS(out, inc, s, "hw|fb")
+    }
+    if softness > 0.01 {
+      reveal = blurS(
+        reveal,
+        radius: Double(min(e.width, e.height)) * 0.02 * softness,
+        "hw|soft", e)
+    }
+    reveal = maskWithFloor(
+      reveal, floor: smoothstep(0.86, 1, p), "hw|floor", e)
+    var result = blendMaskS(inc, over: out, mask: reveal, "hw|blend", e)
+    let b = bell(p)
+    if b > 0.01, let rimMask = heartMask(scale: 1.045) {
+      let rim = subject(
+        solid(namedColor(
+          default: CIColor(red: 1, green: 0.35, blue: 0.55)), e),
+        mask: rimMask, "hw|rim", e)
+      result = fadedS(rim, 0.75 * b, "hw|rimA").composited(over: result)
+      result = blendMaskS(inc, over: result, mask: reveal, "hw|relay", e)
+    }
+    return result.cropped(to: e)
+  }
+
+  /// Star wipe: a rotating star grows from the focal point
+  /// revealing the incoming shot, gold rim on the points.
+  /// count = star points, spread = inner/outer radius
+  /// ratio, softness = mask feather.
+  private func starWipe(
+    _ out: CIImage, _ inc: CIImage, _ p: Double, _ e: CGRect
+  ) -> CIImage {
+    if p <= 0.001 { return out.cropped(to: e) }
+    if p >= 0.999 { return inc.cropped(to: e) }
+    let s = smooth(p)
+    let travel = travelDirection()
+    let sign: Double = travel == "left" ? -1 : 1
+    let centre = focalPoint(e)
+    let points = Int(max(4, min(12, param("count", default: 5))))
+    let spread = clamp01(param("spread", default: 0.5))
+    let softness = clamp01(param("softness", default: 0.2))
+    let diag = sqrt(
+      Double(e.width) * Double(e.width)
+        + Double(e.height) * Double(e.height))
+    let outer = CGFloat(diag * 0.74 * pow(s, 1.2))
+    let inner = outer * CGFloat(0.38 + 0.34 * spread)
+    let rotation = Double.pi / 2
+      + sign * p * 0.7 * (0.4 + 0.6 * clamp01(intensity))
+    func starMask(scale: CGFloat) -> CIImage? {
+      shapeImage(e) { context in
+        context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        if outer * scale > 1 {
+          context.addPath(starPath(
+            centre: centre, outer: outer * scale,
+            inner: inner * scale, points: points,
+            rotation: rotation))
+          context.fillPath()
+        }
+      }
+    }
+    guard var reveal = starMask(scale: 1) else {
+      return dissolveS(out, inc, s, "sr|fb")
+    }
+    if softness > 0.01 {
+      reveal = blurS(
+        reveal,
+        radius: Double(min(e.width, e.height)) * 0.02 * softness,
+        "sr|soft", e)
+    }
+    reveal = maskWithFloor(
+      reveal, floor: smoothstep(0.88, 1, p), "sr|floor", e)
+    var result = blendMaskS(inc, over: out, mask: reveal, "sr|blend", e)
+    let b = bell(p)
+    if b > 0.01, let rimMask = starMask(scale: 1.05) {
+      let rim = subject(
+        solid(namedColor(
+          default: CIColor(red: 1, green: 0.75, blue: 0.2)), e),
+        mask: rimMask, "sr|rim", e)
+      result = fadedS(rim, 0.7 * b, "sr|rimA").composited(over: result)
+      result = blendMaskS(inc, over: result, mask: reveal, "sr|relay", e)
+    }
+    return result.cropped(to: e)
+  }
+
+  /// Diagonal slide: the incoming shot slides in from a
+  /// corner along the diagonal (direction names the travel
+  /// direction), motion-blurred, accent lines on its
+  /// leading corner edges; the outgoing shot parallaxes
+  /// away and dims. spread = parallax, softness = blur.
+  private func diagonalSlide(
+    _ out: CIImage, _ inc: CIImage, _ p: Double, _ e: CGRect
+  ) -> CIImage {
+    if p <= 0.001 { return out.cropped(to: e) }
+    if p >= 0.999 { return inc.cropped(to: e) }
+    let travel = travelDirection()
+    let s = easeOut(p)
+    let spread = clamp01(param("spread", default: 0.5))
+    let softness = clamp01(param("softness", default: 0.4))
+    // Entry offset in frame fractions (y-up): the panel
+    // starts a full frame out along both axes so only its
+    // corner enters first.
+    let entry: (Double, Double) = {
+      switch travel {
+      case "right": return (-1, 0.62)
+      case "up": return (0.62, -1)
+      case "down": return (-0.62, 1)
+      default: return (1, 0.62)  // left: from the top-right
+      }
+    }()
+    let outPlaced = place(
+      controlsS(out, brightness: -0.18 * s, "ds|dim"),
+      extent: e, scale: 1 + 0.05 * s,
+      dx: CGFloat(-entry.0 * Double(e.width) * 0.22 * spread * s),
+      dy: CGFloat(-entry.1 * Double(e.height) * 0.22 * spread * s))
+    // Blur before translating so the smear stays inside the
+    // panel instead of bleeding over the outgoing frame.
+    var incSource = inc.cropped(to: e)
+    if softness > 0.01 {
+      incSource = applyS("CIMotionBlur", "ds|blur",
+        incSource.clampedToExtent(), [
+          ("inputRadius", NSNumber(
+            value: Double(min(e.width, e.height))
+              * 0.05 * softness * bell(p))),
+          ("inputAngle", NSNumber(value: atan2(-entry.1, -entry.0))),
+        ])?.cropped(to: e) ?? incSource
+    }
+    let offsetX = CGFloat(entry.0 * Double(e.width) * (1 - s))
+    let offsetY = CGFloat(entry.1 * Double(e.height) * (1 - s))
+    let incPlaced = incSource
+      .transformed(by: CGAffineTransform(
+        translationX: offsetX, y: offsetY))
+      .cropped(to: e)
+    var result = incPlaced.composited(over: outPlaced)
+    let b = bell(p)
+    if b > 0.01 {
+      let rect = CGRect(
+        x: e.minX + offsetX, y: e.minY + offsetY,
+        width: e.width, height: e.height)
+      let edgeX = entry.0 > 0 ? rect.minX : rect.maxX
+      let edgeY = entry.1 > 0 ? rect.minY : rect.maxY
+      let y0 = max(e.minY, rect.minY)
+      let y1 = min(e.maxY, rect.maxY)
+      let x0 = max(e.minX, rect.minX)
+      let x1 = min(e.maxX, rect.maxX)
+      let unit = min(e.width, e.height)
+      let lines = shapeImage(e) { context in
+        context.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.95)
+        context.setLineWidth(unit * 0.008)
+        context.move(to: CGPoint(x: edgeX, y: y0))
+        context.addLine(to: CGPoint(x: edgeX, y: y1))
+        context.strokePath()
+        context.move(to: CGPoint(x: x0, y: edgeY))
+        context.addLine(to: CGPoint(x: x1, y: edgeY))
+        context.strokePath()
+      }
+      if let lines {
+        let tinted = subject(solid(accent(), e), mask: lines, "ds|edge", e)
+        result = fadedS(tinted, 0.8 * b, "ds|edgeA")
+          .composited(over: result)
+      }
+    }
+    return result.cropped(to: e)
+  }
+
+  /// Stretch squeeze: the outgoing shot stretches along the
+  /// travel axis while squashing across it, the incoming
+  /// shot squeezes in from the opposite deformation with a
+  /// wobbling settle, motion blur through the middle.
+  /// count = settle wobbles, spread = deformation amount,
+  /// softness = motion blur.
+  private func stretchSqueeze(
+    _ out: CIImage, _ inc: CIImage, _ p: Double, _ e: CGRect
+  ) -> CIImage {
+    if p <= 0.001 { return out.cropped(to: e) }
+    if p >= 0.999 { return inc.cropped(to: e) }
+    let travel = travelDirection()
+    let vertical = travel == "up" || travel == "down"
+    let spread = clamp01(param("spread", default: 0.6))
+    let softness = clamp01(param("softness", default: 0.45))
+    let wobbles = max(1, min(6, param("count", default: 2)))
+    let b = bell(p)
+    let outT = smoothstep(0, 0.55, p)
+    let inT = easeOut(smoothstep(0.35, 1, p))
+    let stretch = 1 + (0.55 + 0.9 * spread) * outT
+    let squash = 1 / (1 + 0.45 * spread * outT)
+    let wobble = sin(p * Double.pi * 2 * wobbles) * 0.05 * b
+    let inStretch = max(
+      0.08, 1 - (1 - inT) * (0.55 + 0.4 * spread) + wobble * inT)
+    let inSquash = 1 + (1 - inT) * 0.35 * spread - wobble * inT
+    let outPlaced = placeXY(
+      out, extent: e,
+      scaleX: vertical ? squash : stretch,
+      scaleY: vertical ? stretch : squash)
+    let incPlaced = placeXY(
+      inc, extent: e,
+      scaleX: vertical ? inSquash : inStretch,
+      scaleY: vertical ? inStretch : inSquash)
+    var result = dissolveS(
+      outPlaced, incPlaced, smoothstep(0.38, 0.68, p), "sq|mix")
+    if softness > 0.01 {
+      result = applyS("CIMotionBlur", "sq|blur",
+        result.clampedToExtent(), [
+          ("inputRadius", NSNumber(
+            value: Double(min(e.width, e.height))
+              * 0.045 * softness * b)),
+          ("inputAngle", NSNumber(
+            value: vertical ? Double.pi / 2 : 0)),
+        ])?.cropped(to: e) ?? result
+    }
+    return result.cropped(to: e)
+  }
+
+  /// Roll: the outgoing shot rolls away toward the travel
+  /// direction, compressing into the far strip with a
+  /// shaded cylinder crest at the frontier and a soft
+  /// shadow cast onto the revealed incoming shot.
+  /// spread = cylinder width, softness = shadow reach.
+  private func roll(
+    _ out: CIImage, _ inc: CIImage, _ p: Double, _ e: CGRect
+  ) -> CIImage {
+    if p <= 0.001 { return out.cropped(to: e) }
+    if p >= 0.999 { return inc.cropped(to: e) }
+    let travel = travelDirection()
+    let vertical = travel == "up" || travel == "down"
+    let forward = travel == "right" || travel == "up"
+    let s = smooth(p)
+    let spread = clamp01(param("spread", default: 0.5))
+    let softness = clamp01(param("softness", default: 0.5))
+    let axisLength = vertical ? e.height : e.width
+    let axisOrigin = vertical ? e.minY : e.minX
+    func axisRect(_ from: Double, _ to: Double) -> CGRect {
+      let a = axisOrigin + axisLength * CGFloat(min(from, to))
+      let length = axisLength * CGFloat(abs(to - from))
+      return vertical
+        ? CGRect(x: e.minX, y: a, width: e.width, height: length)
+        : CGRect(x: a, y: e.minY, width: length, height: e.height)
+    }
+    let frontier = forward ? s : 1 - s
+    var result = place(inc, extent: e, scale: 1.05 - 0.05 * s)
+    result = controlsS(
+      result, brightness: -0.10 * (1 - s), "rl|inDim")
+    let stripFrom = forward ? frontier : 0
+    let stripTo = forward ? 1 : frontier
+    if abs(stripTo - stripFrom) > 0.004 {
+      let rolled = mapped(
+        controlsS(out, brightness: -0.12 * s, "rl|outDim"),
+        into: axisRect(stripFrom, stripTo), e)
+      result = rolled.composited(over: result)
+    }
+    let b = bell(p)
+    if b > 0.01 {
+      let band = 0.05 + 0.16 * spread
+      let steps = 18
+      let shading = shapeImage(e) { context in
+        // Cylinder profile inside the outgoing strip: bright
+        // crest at the frontier rolling into a dark trough.
+        for i in 0..<steps {
+          let t = Double(i) / Double(steps)
+          let step = 1 / Double(steps)
+          let u0 = forward
+            ? frontier + band * t
+            : frontier - band * (t + step)
+          let u1 = forward
+            ? frontier + band * (t + step)
+            : frontier - band * t
+          let dark = 0.42 * sin(t * Double.pi) * (1 - t * 0.4)
+          context.setFillColor(
+            red: 0, green: 0, blue: 0, alpha: CGFloat(dark))
+          context.fill(axisRect(u0, u1))
+          let crest = max(0, 1 - t * 3) * 0.35
+          if crest > 0.01 {
+            context.setFillColor(
+              red: 1, green: 1, blue: 1, alpha: CGFloat(crest))
+            context.fill(axisRect(u0, u1))
+          }
+        }
+        // Shadow cast onto the revealed side.
+        let shadowBand = band * (0.6 + softness)
+        for i in 0..<steps {
+          let t = Double(i) / Double(steps)
+          let step = 1 / Double(steps)
+          let u0 = forward
+            ? frontier - shadowBand * (t + step)
+            : frontier + shadowBand * t
+          let u1 = forward
+            ? frontier - shadowBand * t
+            : frontier + shadowBand * (t + step)
+          context.setFillColor(
+            red: 0, green: 0, blue: 0,
+            alpha: CGFloat(0.30 * (1 - t) * (1 - t)))
+          context.fill(axisRect(u0, u1))
+        }
+      }
+      if let shading {
+        result = fadedS(shading, b, "rl|shadeA")
+          .composited(over: result)
+      }
+    }
+    return result.cropped(to: e)
+  }
+
+  /// Bounce drop: the incoming shot drops in (direction up
+  /// rises from below instead) with a true bounce-out
+  /// curve, squash pulses on each contact, a landing
+  /// shadow and dust puffs on first impact. count = dust
+  /// puffs, spread = drift/dust reach, softness = shadow
+  /// blur.
+  private func bounceDrop(
+    _ out: CIImage, _ inc: CIImage, _ p: Double, _ e: CGRect
+  ) -> CIImage {
+    if p <= 0.001 { return out.cropped(to: e) }
+    if p >= 0.999 { return inc.cropped(to: e) }
+    let travel = travelDirection()
+    let fromBelow = travel == "up"
+    let driftSign: Double = travel == "right" ? 1
+      : travel == "left" ? -1 : 0.35
+    let count = Int(max(0, min(24, param("count", default: 10))))
+    let spread = clamp01(param("spread", default: 0.55))
+    let softness = clamp01(param("softness", default: 0.5))
+    let drop = bounceOut(p)
+    let lift = (1 - drop) * Double(e.height) * 1.04
+    // Squash pulses at the bounce-out contact times.
+    var squash = 0.0
+    for (centre, amp) in [(0.364, 1.0), (0.727, 0.55), (0.909, 0.3)] {
+      let d = (p - centre) / 0.035
+      squash += amp * exp(-d * d)
+    }
+    squash *= 0.16 * (0.4 + 0.6 * clamp01(intensity))
+    var result = place(
+      controlsS(out, brightness: -0.20 * smooth(p), "bd|dim"),
+      extent: e, scale: 1 - 0.04 * smooth(p),
+      dy: CGFloat(-Double(e.height) * 0.012 * squash * 4))
+    let unit = min(e.width, e.height)
+    if let shadow = shapeImage(e, draw: { context in
+      let w = e.width * CGFloat(0.34 + 0.4 * drop)
+      let h = unit * CGFloat(0.03 + 0.05 * drop)
+      context.setFillColor(
+        red: 0, green: 0, blue: 0,
+        alpha: CGFloat(0.16 + 0.3 * drop))
+      context.fillEllipse(in: CGRect(
+        x: e.midX - w / 2, y: e.minY + unit * 0.05,
+        width: w, height: h))
+    }) {
+      let soft = blurS(
+        shadow,
+        radius: Double(unit) * (0.01 + 0.05 * softness),
+        "bd|shadowBlur", e)
+      result = fadedS(
+        soft,
+        smoothstep(0.05, 0.4, p)
+          * (1 - smoothstep(0.9, 1, p) * 0.6),
+        "bd|shadowA").composited(over: result)
+    }
+    let dy = CGFloat(
+      (fromBelow ? -lift : lift) - Double(e.height) * squash * 0.5)
+    let dx = CGFloat(
+      driftSign * Double(e.width) * 0.05 * (1 - drop) * spread)
+    let landed = placeXY(
+      inc, extent: e,
+      scaleX: 1 + squash * 0.75, scaleY: 1 - squash,
+      dx: dx, dy: dy, clampEdges: false)
+    result = landed.composited(over: result)
+    let dustT = smoothstep(0.34, 0.62, p)
+    if count > 0, dustT > 0.001, dustT < 0.999 {
+      let dust = shapeImage(e) { context in
+        for i in 0..<count {
+          let side: Double = i % 2 == 0 ? -1 : 1
+          let reach = (0.1 + 0.42 * hash01(i, 1501) * spread) * dustT
+          let cx = e.midX + CGFloat(side * reach) * e.width
+          let cy = e.minY
+            + unit * CGFloat(0.05 + 0.10 * hash01(i, 1509) * dustT)
+          let r = unit * CGFloat(0.02 + 0.05 * hash01(i, 1513))
+            * CGFloat(0.4 + dustT)
+          context.setFillColor(
+            red: 0.92, green: 0.90, blue: 0.86,
+            alpha: CGFloat(0.35 * (1 - dustT) * bell(p)))
+          context.fillEllipse(in: CGRect(
+            x: cx - r, y: cy - r * 0.6,
+            width: r * 2, height: r * 1.2))
+        }
+      }
+      if let dust {
+        result = dust.composited(over: result)
+      }
+    }
+    return result.cropped(to: e)
+  }
+
+  /// Swing: the incoming shot swings in on strings from a
+  /// pivot above the frame, damped pendulum settling to
+  /// rest over the dimming outgoing shot, motion blur on
+  /// the swing. count = half-swings, spread = amplitude,
+  /// softness = motion blur.
+  private func swing(
+    _ out: CIImage, _ inc: CIImage, _ p: Double, _ e: CGRect
+  ) -> CIImage {
+    if p <= 0.001 { return out.cropped(to: e) }
+    if p >= 0.999 { return inc.cropped(to: e) }
+    let travel = travelDirection()
+    let sign: Double = travel == "right" ? 1 : -1
+    let swings = max(1, min(6, param("count", default: 3)))
+    let spread = clamp01(param("spread", default: 0.6))
+    let softness = clamp01(param("softness", default: 0.35))
+    let s = smooth(p)
+    let amplitude = (0.35 + 0.75 * spread)
+      * (0.45 + 0.55 * clamp01(intensity))
+    let angle = sign * amplitude * (1 - s)
+      * cos(s * Double.pi * swings)
+    let pivot = CGPoint(x: e.midX, y: e.maxY + e.height * 0.12)
+    var result = place(
+      controlsS(out, brightness: -0.22 * s, "swg|dim"),
+      extent: e, scale: 1 + 0.04 * s)
+    var incSource = inc.cropped(to: e)
+    if softness > 0.01 {
+      incSource = applyS("CIMotionBlur", "swg|blur",
+        incSource.clampedToExtent(), [
+          ("inputRadius", NSNumber(
+            value: Double(min(e.width, e.height))
+              * 0.03 * softness * bell(p))),
+          ("inputAngle", NSNumber(value: angle + Double.pi / 2)),
+        ])?.cropped(to: e) ?? incSource
+    }
+    let swung = rotated(incSource, about: pivot, angle: angle, e)
+    result = swung.composited(over: result)
+    let b = bell(p)
+    if b > 0.01 {
+      func swungPoint(_ point: CGPoint) -> CGPoint {
+        let dx = Double(point.x - pivot.x)
+        let dy = Double(point.y - pivot.y)
+        let c = cos(angle)
+        let sn = sin(angle)
+        return CGPoint(
+          x: pivot.x + CGFloat(dx * c - dy * sn),
+          y: pivot.y + CGFloat(dx * sn + dy * c))
+      }
+      let leftTop = swungPoint(
+        CGPoint(x: e.minX + e.width * 0.06, y: e.maxY))
+      let rightTop = swungPoint(
+        CGPoint(x: e.maxX - e.width * 0.06, y: e.maxY))
+      let unit = min(e.width, e.height)
+      let strings = shapeImage(e) { context in
+        context.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.85)
+        context.setLineWidth(unit * 0.004)
+        for top in [leftTop, rightTop] {
+          context.move(to: CGPoint(x: top.x, y: e.maxY))
+          context.addLine(to: top)
+          context.strokePath()
+        }
+      }
+      if let strings {
+        let tinted = subject(
+          solid(accent(), e), mask: strings, "swg|string", e)
+        result = fadedS(tinted, 0.7 * b, "swg|stringA")
+          .composited(over: result)
+      }
+    }
+    return result.cropped(to: e)
+  }
+
+  /// Door split: the outgoing shot splits into two doors
+  /// hinged at the frame edges (top/bottom when direction
+  /// is up/down) and swings open, shading toward the
+  /// centre seam, warm light spilling from behind onto the
+  /// incoming shot. spread = light spill, softness =
+  /// seam shading feather.
+  private func doorSplit(
+    _ out: CIImage, _ inc: CIImage, _ p: Double, _ e: CGRect
+  ) -> CIImage {
+    if p <= 0.001 { return out.cropped(to: e) }
+    if p >= 0.999 { return inc.cropped(to: e) }
+    let travel = travelDirection()
+    let horizontal = travel == "up" || travel == "down"
+    let spread = clamp01(param("spread", default: 0.55))
+    let softness = clamp01(param("softness", default: 0.4))
+    let s = smooth(p)
+    let open = cos(s * Double.pi / 2)
+    var result = place(inc, extent: e, scale: 1.14 - 0.14 * easeOut(p))
+    result = controlsS(
+      result, brightness: -0.16 * (1 - s), "dr|inDim")
+    let b = bell(p)
+    if b > 0.01 {
+      let spill = radialS(
+        focalPoint(e), 0,
+        max(e.width, e.height) * CGFloat(0.35 + 0.5 * spread),
+        CIColor(red: 1, green: 0.92, blue: 0.75, alpha: 1),
+        CIColor(red: 1, green: 0.92, blue: 0.75, alpha: 0),
+        "dr|spill", e)
+      result = screenS(
+        spill, over: result, alpha: 0.55 * spread * b, "dr|spillScr")
+    }
+    let doorAlpha = 1 - smoothstep(0.86, 1, p)
+    if open > 0.004, doorAlpha > 0.003 {
+      let grow = 1 + 0.10 * sin(s * Double.pi) * (0.4 + spread)
+      let halves: [(CGRect, CGRect)]
+      if horizontal {
+        let halfH = e.height / 2
+        let doorH = halfH * CGFloat(open)
+        let doorW = e.width * CGFloat(grow)
+        let x = e.midX - doorW / 2
+        halves = [
+          (CGRect(x: e.minX, y: e.minY, width: e.width, height: halfH),
+           CGRect(x: x, y: e.minY, width: doorW, height: doorH)),
+          (CGRect(x: e.minX, y: e.midY, width: e.width, height: halfH),
+           CGRect(x: x, y: e.maxY - doorH, width: doorW, height: doorH)),
+        ]
+      } else {
+        let halfW = e.width / 2
+        let doorW = halfW * CGFloat(open)
+        let doorH = e.height * CGFloat(grow)
+        let y = e.midY - doorH / 2
+        halves = [
+          (CGRect(x: e.minX, y: e.minY, width: halfW, height: e.height),
+           CGRect(x: e.minX, y: y, width: doorW, height: doorH)),
+          (CGRect(x: e.midX, y: e.minY, width: halfW, height: e.height),
+           CGRect(x: e.maxX - doorW, y: y, width: doorW, height: doorH)),
+        ]
+      }
+      for (index, half) in halves.enumerated() {
+        // Affine the cropped half into its door rect: the
+        // cos() width reads as the door swinging on its
+        // outer hinge.
+        let src = half.0
+        let dst = half.1
+        let a = dst.width / src.width
+        let d = dst.height / src.height
+        let door = out.cropped(to: src)
+          .transformed(by: CGAffineTransform(
+            a: a, b: 0, c: 0, d: d,
+            tx: dst.minX - src.minX * a,
+            ty: dst.minY - src.minY * d))
+          .cropped(to: e)
+        let shaded = controlsS(
+          door, brightness: -0.28 * s, contrast: 1.05,
+          "dr|doorCtl\(index)")
+        result = fadedS(shaded, doorAlpha, "dr|doorA\(index)")
+          .composited(over: result)
+      }
+      // Shading ramp darkening toward the centre seam.
+      let shade = shapeImage(e) { context in
+        let steps = 14
+        for i in 0..<steps {
+          let t = Double(i) / Double(steps)
+          let alpha = CGFloat(0.34 * (1 - t) * (1 - t) * s)
+          context.setFillColor(red: 0, green: 0, blue: 0, alpha: alpha)
+          if horizontal {
+            let doorH = e.height / 2 * CGFloat(open)
+            let bandH = doorH / CGFloat(steps)
+            context.fill(CGRect(
+              x: e.minX,
+              y: e.minY + doorH - bandH * CGFloat(i + 1),
+              width: e.width, height: bandH))
+            context.fill(CGRect(
+              x: e.minX,
+              y: e.maxY - doorH + bandH * CGFloat(i),
+              width: e.width, height: bandH))
+          } else {
+            let doorW = e.width / 2 * CGFloat(open)
+            let bandW = doorW / CGFloat(steps)
+            context.fill(CGRect(
+              x: e.minX + doorW - bandW * CGFloat(i + 1),
+              y: e.minY, width: bandW, height: e.height))
+            context.fill(CGRect(
+              x: e.maxX - doorW + bandW * CGFloat(i),
+              y: e.minY, width: bandW, height: e.height))
+          }
+        }
+      }
+      if let shade {
+        let softShade = softness > 0.01
+          ? blurS(
+            shade,
+            radius: Double(min(e.width, e.height))
+              * 0.01 * softness,
+            "dr|shadeBlur", e)
+          : shade
+        result = fadedS(softShade, doorAlpha, "dr|shadeA")
+          .composited(over: result)
+      }
+    }
+    return result.cropped(to: e)
+  }
+
+  /// Zoom rotate: the outgoing shot zooms in spinning one
+  /// way and fades, the incoming shot counter-rotates in
+  /// from small with trailing echoes and zoom blur.
+  /// count = echoes, spread = rotation amount,
+  /// softness = zoom blur.
+  private func zoomRotate(
+    _ out: CIImage, _ inc: CIImage, _ p: Double, _ e: CGRect
+  ) -> CIImage {
+    if p <= 0.001 { return out.cropped(to: e) }
+    if p >= 0.999 { return inc.cropped(to: e) }
+    let travel = travelDirection()
+    let sign: Double = travel == "right" ? 1 : -1
+    let echoes = Int(max(0, min(4, param("count", default: 2))))
+    let spread = clamp01(param("spread", default: 0.6))
+    let softness = clamp01(param("softness", default: 0.45))
+    let s = smooth(p)
+    let inT = easeOut(p)
+    let rotation = (0.35 + 1.15 * spread)
+      * (0.45 + 0.55 * clamp01(intensity))
+    var result = solid(CIColor(red: 0.02, green: 0.02, blue: 0.03), e)
+    let outPlaced = place(
+      out, extent: e, scale: 1 + 1.15 * s,
+      rotate: sign * rotation * s)
+    result = fadedS(outPlaced, 1 - s * 0.85, "zr|outA")
+      .composited(over: result)
+    if echoes > 0 {
+      for k in 1...echoes {
+        let echoT = easeOut(clamp01(p - Double(k) * 0.09))
+        if echoT <= 0.001 { continue }
+        let echo = placeXY(
+          inc, extent: e,
+          scaleX: 0.32 + 0.68 * echoT,
+          scaleY: 0.32 + 0.68 * echoT,
+          rotate: -sign * rotation * (1 - echoT),
+          clampEdges: false)
+        result = fadedS(echo, 0.20 * bell(p) / Double(k), "zr|echo\(k)")
+          .composited(over: result)
+      }
+    }
+    var incSource = inc.cropped(to: e)
+    if softness > 0.01 {
+      let fp = focalPoint(e)
+      incSource = applyS("CIZoomBlur", "zr|blur",
+        incSource.clampedToExtent(), [
+          ("inputCenter", CIVector(x: fp.x, y: fp.y)),
+          ("inputAmount", NSNumber(
+            value: Double(min(e.width, e.height))
+              * 0.05 * softness * bell(p))),
+        ])?.cropped(to: e) ?? incSource
+    }
+    let incPlaced = placeXY(
+      incSource, extent: e,
+      scaleX: 0.32 + 0.68 * inT, scaleY: 0.32 + 0.68 * inT,
+      rotate: -sign * rotation * (1 - inT), clampEdges: false)
+    result = fadedS(incPlaced, smoothstep(0.08, 0.75, p), "zr|inA")
+      .composited(over: result)
+    return result.cropped(to: e)
+  }
+
+  /// TV off: the outgoing shot collapses to a bright CRT
+  /// line (then a dot), pinches out, and the incoming shot
+  /// expands back from the line with scanlines and a
+  /// vignette. Catalog direction "vertical" collapses to a
+  /// vertical line instead. count = scanlines, spread =
+  /// line glow width, softness = glow blur.
+  private func tvOff(
+    _ out: CIImage, _ inc: CIImage, _ p: Double, _ e: CGRect
+  ) -> CIImage {
+    if p <= 0.001 { return out.cropped(to: e) }
+    if p >= 0.999 { return inc.cropped(to: e) }
+    let verticalLine = params["direction"] == "vertical"
+    let count = Int(max(8, min(80, param("count", default: 40))))
+    let spread = clamp01(param("spread", default: 0.55))
+    let softness = clamp01(param("softness", default: 0.5))
+    let collapse = smoothstep(0, 0.42, p)
+    let expand = easeOut(smoothstep(0.52, 1, p))
+    var result = solid(CIColor(red: 0, green: 0, blue: 0), e)
+    let unit = min(e.width, e.height)
+    func tvRect(_ t: Double, _ shrink: Double) -> CGRect {
+      // t: 0 = collapsed to the line, 1 = full frame;
+      // shrink pulls the long axis in toward a dot.
+      let along = max(0.004, t)
+      let across = 1 - 0.88 * shrink
+      if verticalLine {
+        let w = e.width * CGFloat(along)
+        let h = e.height * CGFloat(across)
+        return CGRect(
+          x: e.midX - w / 2, y: e.midY - h / 2, width: w, height: h)
+      }
+      let w = e.width * CGFloat(across)
+      let h = e.height * CGFloat(along)
+      return CGRect(
+        x: e.midX - w / 2, y: e.midY - h / 2, width: w, height: h)
+    }
+    if p < 0.52 {
+      let shrink = smoothstep(0.72, 1, collapse)
+      let frame = controlsS(
+        out, saturation: 1 - 0.7 * collapse,
+        brightness: 0.38 * collapse,
+        contrast: 1 + 0.5 * collapse, "tv|outCtl")
+      result = mapped(frame, into: tvRect(1 - collapse, shrink), e)
+        .composited(over: result)
+    } else {
+      let shrink = 1 - smoothstep(0, 0.3, expand)
+      let frame = controlsS(
+        inc, saturation: 0.3 + 0.7 * expand,
+        brightness: 0.38 * (1 - expand),
+        contrast: 1 + 0.5 * (1 - expand), "tv|inCtl")
+      result = mapped(frame, into: tvRect(expand, shrink), e)
+        .composited(over: result)
+    }
+    let pinch = p < 0.52 ? collapse : 1 - expand
+    if pinch > 0.02 {
+      let shrink = p < 0.52
+        ? smoothstep(0.72, 1, collapse)
+        : 1 - smoothstep(0, 0.3, expand)
+      let lineRect = tvRect(0.004, shrink)
+      let glowInset = unit * CGFloat(0.01 + 0.05 * spread)
+      let glowRect = lineRect.insetBy(dx: -glowInset, dy: -glowInset)
+      // Full-extent carrier so blurS does not edge-clamp a
+      // small rect into a full-frame wash.
+      if let glowShape = shapeImage(e, draw: { context in
+        context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        context.fill(glowRect)
+      }) {
+        let glow = blurS(
+          glowShape,
+          radius: Double(unit) * (0.008 + 0.05 * softness),
+          "tv|glowBlur", e)
+        result = screenS(glow, over: result, alpha: 0.85 * pinch, "tv|glowScr")
+      }
+      result = fadedS(
+        solid(CIColor(red: 1, green: 1, blue: 1), lineRect),
+        pinch, "tv|lineA").composited(over: result)
+    }
+    let b = bell(p)
+    if b > 0.01 {
+      let lines = shapeImage(e) { context in
+        context.setFillColor(red: 0, green: 0, blue: 0, alpha: 0.55)
+        let span = verticalLine ? e.width : e.height
+        let step = span / CGFloat(count)
+        var pos = CGFloat(0)
+        while pos < span {
+          if verticalLine {
+            context.fill(CGRect(
+              x: e.minX + pos, y: e.minY,
+              width: max(1, step * 0.32), height: e.height))
+          } else {
+            context.fill(CGRect(
+              x: e.minX, y: e.minY + pos,
+              width: e.width, height: max(1, step * 0.32)))
+          }
+          pos += step
+        }
+      }
+      if let lines {
+        result = fadedS(lines, 0.30 * b, "tv|scanA")
+          .composited(over: result)
+      }
+      let vignette = radialS(
+        focalPoint(e), unit * 0.32,
+        max(e.width, e.height) * 0.72,
+        CIColor(red: 0, green: 0, blue: 0, alpha: 0),
+        CIColor(red: 0, green: 0, blue: 0, alpha: 1),
+        "tv|vig", e)
+      result = fadedS(vignette, 0.55 * b, "tv|vigA")
+        .composited(over: result)
+    }
+    return result.cropped(to: e)
+  }
+
+  /// Confetti burst: hashed confetti pieces (rects, dots,
+  /// triangles) burst from the focal point — or a frame
+  /// edge when the catalog sets a direction — flutter,
+  /// spin and fall under gravity over the dissolve.
+  /// count = pieces, spread = burst radius, softness =
+  /// flutter amount.
+  private func confettiBurst(
+    _ out: CIImage, _ inc: CIImage, _ p: Double, _ e: CGRect
+  ) -> CIImage {
+    if p <= 0.001 { return out.cropped(to: e) }
+    if p >= 0.999 { return inc.cropped(to: e) }
+    let count = Int(max(20, min(220, param("count", default: 90))))
+    let spread = clamp01(param("spread", default: 0.65))
+    let softness = clamp01(param("softness", default: 0.4))
+    var result = dissolveS(
+      out, inc, smoothstep(0.18, 0.82, p), "cf|mix")
+    let b = bell(p)
+    if b <= 0.002 { return result.cropped(to: e) }
+    let launch = params["direction"]
+    let origin: CGPoint = {
+      switch launch {
+      case "up":
+        return CGPoint(x: e.midX, y: e.minY + e.height * 0.08)
+      case "down":
+        return CGPoint(x: e.midX, y: e.maxY - e.height * 0.05)
+      case "right":
+        return CGPoint(x: e.minX + e.width * 0.06, y: e.midY)
+      case "left":
+        return CGPoint(x: e.maxX - e.width * 0.06, y: e.midY)
+      default:
+        return focalPoint(e)
+      }
+    }()
+    let bias: (Double, Double) = {
+      switch launch {
+      case "up": return (0, 1)
+      case "down": return (0, -0.25)
+      case "right": return (1, 0.35)
+      case "left": return (-1, 0.35)
+      default: return (0, 0.45)
+      }
+    }()
+    let palette: [(CGFloat, CGFloat, CGFloat)] = [
+      (0.05, 0.78, 0.85), (1, 0.35, 0.55), (1, 0.75, 0.2),
+      (0.45, 0.9, 0.4), (0.62, 0.4, 1), (1, 0.5, 0.25), (1, 1, 1),
+    ]
+    let unit = min(e.width, e.height)
+    let t = easeOut(min(1, p * 1.25))
+    let pieces = shapeImage(e) { context in
+      for i in 0..<count {
+        let angle = hash01(i, 1601) * 2 * Double.pi
+        let speed = (0.25 + 0.85 * hash01(i, 1609)) * (0.35 + spread)
+        let vx = (cos(angle) * speed + bias.0 * 0.55)
+          * Double(e.width) * 0.62
+        let vy = (sin(angle) * speed + bias.1 * 0.8)
+          * Double(e.height) * 0.62
+        let flutter = sin(
+          p * Double.pi * (4 + 6 * hash01(i, 1613))
+            + hash01(i, 1619) * 6.28)
+          * Double(unit) * 0.03 * softness
+        let cx = Double(origin.x) + vx * t + flutter
+        let cy = Double(origin.y) + vy * t
+          - Double(e.height) * 0.55 * hash01(i, 1621) * p * p
+        let size = Double(unit) * (0.012 + 0.03 * hash01(i, 1627))
+        let spin = hash01(i, 1637) * Double.pi
+          + p * (2 + 7 * hash01(i, 1643)) * (i % 2 == 0 ? 1 : -1)
+        let color = palette[i % palette.count]
+        let alpha = CGFloat(0.95 * b * (0.55 + 0.45 * hash01(i, 1657)))
+        context.saveGState()
+        context.translateBy(x: CGFloat(cx), y: CGFloat(cy))
+        context.rotate(by: CGFloat(spin))
+        context.setFillColor(
+          red: color.0, green: color.1, blue: color.2, alpha: alpha)
+        switch i % 3 {
+        case 0:
+          context.fill(CGRect(
+            x: CGFloat(-size / 2), y: CGFloat(-size * 0.28),
+            width: CGFloat(size), height: CGFloat(size * 0.56)))
+        case 1:
+          context.fillEllipse(in: CGRect(
+            x: CGFloat(-size / 2), y: CGFloat(-size / 2),
+            width: CGFloat(size), height: CGFloat(size)))
+        default:
+          let path = CGMutablePath()
+          path.move(to: CGPoint(
+            x: CGFloat(-size / 2), y: CGFloat(-size * 0.4)))
+          path.addLine(to: CGPoint(
+            x: CGFloat(size / 2), y: CGFloat(-size * 0.4)))
+          path.addLine(to: CGPoint(x: 0, y: CGFloat(size * 0.55)))
+          path.closeSubpath()
+          context.addPath(path)
+          context.fillPath()
+        }
+        context.restoreGState()
+      }
+    }
+    if let pieces {
+      result = pieces.composited(over: result)
+    }
+    return result.cropped(to: e)
+  }
+
+  /// Bokeh dissolve: the mix passes through a true bokeh
+  /// blur at the peak while soft hashed bokeh discs drift
+  /// along the travel direction over it. count = discs,
+  /// spread = blur radius / disc size, softness = disc
+  /// edge falloff (also the bokeh filter softness).
+  private func bokehDissolve(
+    _ out: CIImage, _ inc: CIImage, _ p: Double, _ e: CGRect
+  ) -> CIImage {
+    if p <= 0.001 { return out.cropped(to: e) }
+    if p >= 0.999 { return inc.cropped(to: e) }
+    let count = Int(max(6, min(60, param("count", default: 26))))
+    let spread = clamp01(param("spread", default: 0.6))
+    let softness = clamp01(param("softness", default: 0.65))
+    let travel = travelDirection()
+    let drift: (Double, Double) = {
+      switch travel {
+      case "right": return (1, 0.25)
+      case "up": return (0.2, 1)
+      case "down": return (0.2, -1)
+      default: return (-1, 0.25)
+      }
+    }()
+    let base = dissolveS(out, inc, smooth(p), "bk|mix")
+    let b = bell(p)
+    if b <= 0.002 { return base.cropped(to: e) }
+    let unit = min(e.width, e.height)
+    var result = base
+    let blurred = applyS("CIBokehBlur", "bk|blur",
+      base.clampedToExtent(), [
+        ("inputRadius", NSNumber(
+          value: Double(unit) * (0.012 + 0.07 * spread) * b)),
+        ("inputRingAmount", NSNumber(value: 0.55)),
+        ("inputRingSize", NSNumber(value: 0.12)),
+        ("inputSoftness", NSNumber(value: softness)),
+      ])?.cropped(to: e)
+      ?? blurS(
+        base, radius: Double(unit) * 0.05 * spread * b,
+        "bk|blurFb", e)
+    result = fadedS(blurred, 0.85 * b, "bk|blurA")
+      .composited(over: result)
+    let discs = shapeImage(e) { context in
+      for i in 0..<count {
+        let depth = hash01(i, 1701)
+        let cx = e.minX
+          + CGFloat(hash01(i, 1709)
+            + drift.0 * 0.16 * p * (0.4 + depth)) * e.width
+        let cy = e.minY
+          + CGFloat(hash01(i, 1717)
+            + drift.1 * 0.16 * p * (0.4 + depth)) * e.height
+        let r = unit * CGFloat(0.03 + 0.13 * depth * depth)
+          * CGFloat(0.5 + spread)
+        let warm = hash01(i, 1723) > 0.45
+        let red: CGFloat = warm ? 1 : 0.55
+        let green: CGFloat = warm ? 0.78 : 0.85
+        let blue: CGFloat = warm ? 0.5 : 1
+        let peak = 0.16 + 0.30 * hash01(i, 1733)
+        // Concentric falloff reads as a soft disc without a
+        // gradient filter per disc.
+        let rings = 5
+        for ring in stride(from: rings, through: 1, by: -1) {
+          let frac = CGFloat(ring) / CGFloat(rings)
+          let alpha = CGFloat(peak)
+            * (1 - frac * frac * CGFloat(softness))
+            / CGFloat(rings) * 2.2
+          context.setFillColor(
+            red: red, green: green, blue: blue, alpha: alpha)
+          context.fillEllipse(in: CGRect(
+            x: cx - r * frac, y: cy - r * frac,
+            width: r * frac * 2, height: r * frac * 2))
+        }
+      }
+    }
+    if let discs {
+      result = screenS(discs, over: result, alpha: b, "bk|discScr")
+    }
+    return result.cropped(to: e)
+  }
+
+  /// Smoke dissolve: the incoming shot reveals through a
+  /// two-scale blurred-noise field ramped by progress, so
+  /// the boundary billows like smoke; a grey smoke body
+  /// and rising puffs drift along the travel direction.
+  /// count = puffs, spread = noise scale, softness =
+  /// reveal edge softness (inverse ramp contrast).
+  private func smokeDissolve(
+    _ out: CIImage, _ inc: CIImage, _ p: Double, _ e: CGRect
+  ) -> CIImage {
+    if p <= 0.001 { return out.cropped(to: e) }
+    if p >= 0.999 { return inc.cropped(to: e) }
+    let count = Int(max(0, min(28, param("count", default: 14))))
+    let spread = clamp01(param("spread", default: 0.6))
+    let softness = clamp01(param("softness", default: 0.55))
+    let travel = travelDirection()
+    let drift: (Double, Double) = {
+      switch travel {
+      case "right": return (1, 0.3)
+      case "up": return (0.15, 1)
+      case "down": return (0.15, -1)
+      default: return (-1, 0.3)
+      }
+    }()
+    let s = smooth(p)
+    let unit = Double(min(e.width, e.height))
+    func noiseLayer(
+      _ slot: String, _ salt: UInt64, _ blurRadius: Double
+    ) -> CIImage? {
+      guard let noise = applyS("CIRandomGenerator", slot, nil)
+      else { return nil }
+      let offset = CGFloat(hash01(3, salt) * 512)
+      let shifted = noise
+        .transformed(by: CGAffineTransform(
+          translationX: -offset
+            + CGFloat(drift.0 * Double(e.width) * 0.12 * p),
+          y: -offset
+            + CGFloat(drift.1 * Double(e.height) * 0.12 * p)))
+        .cropped(to: e)
+      let grey = controlsS(shifted, saturation: 0, slot + "|grey")
+      return blurS(grey, radius: blurRadius, slot + "|blur", e)
+    }
+    guard let coarse = noiseLayer(
+      "sm|coarse", 1801, unit * (0.035 + 0.075 * spread))
+    else {
+      return dissolveS(out, inc, s, "sm|fb")
+    }
+    var field = coarse
+    if let fine = noiseLayer(
+      "sm|fine", 1811, unit * (0.012 + 0.03 * spread)) {
+      field = applyS("CIMaximumCompositing", "sm|max", fine, [
+        ("inputBackgroundImage", coarse)
+      ])?.cropped(to: e) ?? coarse
+    }
+    // Ramp the field: brightness sweeps the blotchy field
+    // through the mask threshold as progress runs.
+    var reveal = controlsS(
+      field, saturation: 0, brightness: (s * 2 - 1) * 1.0,
+      contrast: 2.5 - 1.6 * softness, "sm|ramp")
+    reveal = reveal.cropped(to: e)
+    reveal = maskWithFloor(
+      reveal, floor: smoothstep(0.88, 1, p), "sm|floor", e)
+    var result = blendMaskS(inc, over: out, mask: reveal, "sm|blend", e)
+    let b = bell(p)
+    if b > 0.01 {
+      let smoke = controlsS(
+        field, saturation: 0.08, brightness: 0.10,
+        contrast: 0.85, "sm|body")
+      result = fadedS(smoke.cropped(to: e), 0.34 * b, "sm|bodyA")
+        .composited(over: result)
+      if count > 0 {
+        let puffs = shapeImage(e) { context in
+          for i in 0..<count {
+            let rise = (hash01(i, 1823)
+              + p * (0.35 + 0.5 * hash01(i, 1831)))
+              .truncatingRemainder(dividingBy: 1)
+            let cx = e.minX
+              + CGFloat(hash01(i, 1837) + drift.0 * 0.08 * p)
+              * e.width
+            let cy = e.minY + CGFloat(rise) * e.height
+            let r = CGFloat(unit)
+              * CGFloat(0.06 + 0.14 * hash01(i, 1841))
+              * CGFloat(0.6 + spread)
+            for ring in stride(from: 4, through: 1, by: -1) {
+              let frac = CGFloat(ring) / 4
+              context.setFillColor(
+                red: 0.82, green: 0.84, blue: 0.88,
+                alpha: CGFloat(0.10 * b) * (1 - frac * 0.6))
+              context.fillEllipse(in: CGRect(
+                x: cx - r * frac, y: cy - r * frac * 0.72,
+                width: r * frac * 2, height: r * frac * 1.44))
+            }
+          }
+        }
+        if let puffs {
+          result = puffs.composited(over: result)
+        }
+      }
+    }
+    return result.cropped(to: e)
+  }
+
+  /// Ripple: concentric waves displace the dissolving mix
+  /// radially from a centre offset against the travel
+  /// direction. The displacement map is drawn cell by cell
+  /// (R = x offset, G = y offset, radial falloff) and
+  /// smoothed; highlight rings expand over the top.
+  /// count = ring frequency, spread = displacement
+  /// amplitude, softness = map smoothing.
+  private func ripple(
+    _ out: CIImage, _ inc: CIImage, _ p: Double, _ e: CGRect
+  ) -> CIImage {
+    if p <= 0.001 { return out.cropped(to: e) }
+    if p >= 0.999 { return inc.cropped(to: e) }
+    let rings = max(2, min(14, param("count", default: 6)))
+    let spread = clamp01(param("spread", default: 0.6))
+    let softness = clamp01(param("softness", default: 0.5))
+    let travel = travelDirection()
+    let base = dissolveS(out, inc, smooth(p), "rp|mix")
+    let b = bell(p)
+    if b <= 0.002 { return base.cropped(to: e) }
+    var centre = focalPoint(e)
+    switch travel {
+    case "left": centre.x += e.width * 0.18
+    case "right": centre.x -= e.width * 0.18
+    case "up": centre.y -= e.height * 0.18
+    case "down": centre.y += e.height * 0.18
+    default: break
+    }
+    let unit = Double(min(e.width, e.height))
+    let cols = 36
+    let rows = Int(max(24, min(72,
+      (36 * Double(e.height) / Double(max(1, e.width))).rounded())))
+    let wavelength = unit / rings
+    let phase = p * Double.pi * 4
+    let map = shapeImage(e) { context in
+      let cellW = e.width / CGFloat(cols)
+      let cellH = e.height / CGFloat(rows)
+      for row in 0..<rows {
+        for col in 0..<cols {
+          let cx = e.minX + (CGFloat(col) + 0.5) * cellW
+          let cy = e.minY + (CGFloat(row) + 0.5) * cellH
+          let dx = Double(cx - centre.x)
+          let dy = Double(cy - centre.y)
+          let dist = sqrt(dx * dx + dy * dy)
+          let falloff = exp(-dist / (unit * 0.85))
+          let wave = sin(
+            dist / wavelength * 2 * Double.pi - phase) * falloff
+          let nx = dist > 0.5 ? dx / dist : 0
+          let ny = dist > 0.5 ? dy / dist : 0
+          context.setFillColor(
+            red: CGFloat(clamp01(0.5 + 0.5 * wave * nx)),
+            green: CGFloat(clamp01(0.5 + 0.5 * wave * ny)),
+            blue: 0.5, alpha: 1)
+          context.fill(CGRect(
+            x: e.minX + CGFloat(col) * cellW,
+            y: e.minY + CGFloat(row) * cellH,
+            width: cellW + 1, height: cellH + 1))
+        }
+      }
+    }
+    var result = base
+    if let map {
+      let smoothMap = blurS(
+        map, radius: unit * (0.004 + 0.02 * softness),
+        "rp|mapBlur", e)
+      result = applyS("CIDisplacementDistortion", "rp|disp",
+        base.clampedToExtent(), [
+          ("inputDisplacementImage", smoothMap),
+          ("inputScale", NSNumber(
+            value: unit * (0.02 + 0.11 * spread) * b)),
+        ])?.cropped(to: e) ?? base
+    }
+    let ringImage = shapeImage(e) { context in
+      context.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.8)
+      let ringCount = Int(rings)
+      for i in 0..<ringCount {
+        let frac = (Double(i) / Double(ringCount) + p * 0.85)
+          .truncatingRemainder(dividingBy: 1)
+        let radius = CGFloat(frac * unit * 0.95)
+        if radius < 2 { continue }
+        context.setLineWidth(
+          CGFloat(unit) * CGFloat(0.004 + 0.006 * (1 - frac)))
+        context.strokeEllipse(in: CGRect(
+          x: centre.x - radius, y: centre.y - radius,
+          width: radius * 2, height: radius * 2))
+      }
+    }
+    if let ringImage {
+      result = screenS(ringImage, over: result, alpha: 0.28 * b, "rp|ringScr")
+    }
+    return result.cropped(to: e)
+  }
+
+  /// Fisheye warp: the dissolve bulges through a fisheye
+  /// lens at the peak — bump distortion about a centre
+  /// drifting with the travel direction, edge vignette and
+  /// a centre highlight selling the glass. spread = bulge
+  /// strength, softness = lens radius.
+  private func fisheyeWarp(
+    _ out: CIImage, _ inc: CIImage, _ p: Double, _ e: CGRect
+  ) -> CIImage {
+    if p <= 0.001 { return out.cropped(to: e) }
+    if p >= 0.999 { return inc.cropped(to: e) }
+    let spread = clamp01(param("spread", default: 0.65))
+    let softness = clamp01(param("softness", default: 0.5))
+    let travel = travelDirection()
+    let base = dissolveS(out, inc, smooth(p), "fe|mix")
+    let b = bell(p)
+    if b <= 0.002 { return base.cropped(to: e) }
+    var centre = focalPoint(e)
+    let shift = CGFloat(sin(Double.pi * clamp01(p)))
+    switch travel {
+    case "left": centre.x -= e.width * 0.14 * shift
+    case "right": centre.x += e.width * 0.14 * shift
+    case "up": centre.y += e.height * 0.14 * shift
+    case "down": centre.y -= e.height * 0.14 * shift
+    default: break
+    }
+    let diag = sqrt(
+      Double(e.width) * Double(e.width)
+        + Double(e.height) * Double(e.height))
+    let placed = place(base, extent: e, scale: 1 + 0.16 * b)
+    var result = applyS("CIBumpDistortion", "fe|bump",
+      placed.clampedToExtent(), [
+        ("inputCenter", CIVector(x: centre.x, y: centre.y)),
+        ("inputRadius", NSNumber(
+          value: diag * (0.34 + 0.38 * softness))),
+        ("inputScale", NSNumber(
+          value: min(0.95, (0.25 + 0.85 * spread) * b))),
+      ])?.cropped(to: e) ?? placed
+    let vignette = radialS(
+      centre, min(e.width, e.height) * 0.30,
+      max(e.width, e.height) * 0.75,
+      CIColor(red: 0, green: 0, blue: 0, alpha: 0),
+      CIColor(red: 0, green: 0, blue: 0, alpha: 1),
+      "fe|vig", e)
+    result = fadedS(vignette, 0.5 * b, "fe|vigA")
+      .composited(over: result)
+    let highlight = radialS(
+      centre, 0, min(e.width, e.height) * 0.42,
+      CIColor(red: 1, green: 1, blue: 1, alpha: 0.55),
+      CIColor(red: 1, green: 1, blue: 1, alpha: 0),
+      "fe|hi", e)
+    result = screenS(highlight, over: result, alpha: 0.35 * b, "fe|hiScr")
+    return result.cropped(to: e)
+  }
+
+  /// Cube fold: the two shots are faces of a turning cube
+  /// (cos/sin projected widths, normalised to fit, slight
+  /// perspective growth across the axis), the outgoing
+  /// face darkening as it turns away, the incoming face
+  /// brightening as it lands, lit fold edge between them.
+  /// Direction sets the turn axis and sense. spread =
+  /// perspective growth, softness = fold edge feather.
+  private func cubeFold(
+    _ out: CIImage, _ inc: CIImage, _ p: Double, _ e: CGRect
+  ) -> CIImage {
+    if p <= 0.001 { return out.cropped(to: e) }
+    if p >= 0.999 { return inc.cropped(to: e) }
+    let travel = travelDirection()
+    let vertical = travel == "up" || travel == "down"
+    let forward = travel == "right" || travel == "up"
+    let spread = clamp01(param("spread", default: 0.55))
+    let softness = clamp01(param("softness", default: 0.4))
+    let s = smooth(p)
+    let theta = s * Double.pi / 2
+    let outFace = cos(theta)
+    let inFace = sin(theta)
+    let fit = 1 / max(0.001, outFace + inFace)
+    let outW = outFace * fit
+    let inW = inFace * fit
+    func axisRect(_ from: Double, _ to: Double, _ grow: Double) -> CGRect {
+      let origin = vertical ? e.minY : e.minX
+      let length = vertical ? e.height : e.width
+      let a = origin + length * CGFloat(from)
+      let span = length * CGFloat(to - from)
+      if vertical {
+        let w = e.width * CGFloat(grow)
+        return CGRect(x: e.midX - w / 2, y: a, width: w, height: span)
+      }
+      let h = e.height * CGFloat(grow)
+      return CGRect(x: a, y: e.midY - h / 2, width: span, height: h)
+    }
+    let persp = 1 + 0.07 * sin(2 * theta) * (0.4 + spread)
+    var result = solid(CIColor(red: 0.02, green: 0.02, blue: 0.03), e)
+    let b = bell(p)
+    if b > 0.01 {
+      let glow = radialS(
+        focalPoint(e), 0, max(e.width, e.height) * 0.7,
+        CIColor(red: 0.10, green: 0.16, blue: 0.20, alpha: 1),
+        CIColor(red: 0.02, green: 0.02, blue: 0.03, alpha: 0),
+        "cu|glow", e)
+      result = fadedS(glow, b, "cu|glowA").composited(over: result)
+    }
+    let outRect = forward
+      ? axisRect(0, outW, persp) : axisRect(inW, 1, persp)
+    let inRect = forward
+      ? axisRect(outW, 1, persp) : axisRect(0, inW, persp)
+    if outW > 0.004 {
+      let face = mapped(
+        controlsS(out, brightness: -0.30 * s, "cu|outCtl"),
+        into: outRect, e)
+      result = face.composited(over: result)
+    }
+    if inW > 0.004 {
+      let face = mapped(
+        controlsS(inc, brightness: -0.30 * (1 - s), "cu|inCtl"),
+        into: inRect, e)
+      result = face.composited(over: result)
+    }
+    if b > 0.01 {
+      let fold = forward ? outW : inW
+      let unit = min(e.width, e.height)
+      let edge = shapeImage(e) { context in
+        context.setFillColor(red: 1, green: 1, blue: 1, alpha: 0.9)
+        let w = unit * CGFloat(0.004 + 0.012 * softness)
+        if vertical {
+          context.fill(CGRect(
+            x: e.minX, y: e.minY + e.height * CGFloat(fold) - w / 2,
+            width: e.width, height: w))
+        } else {
+          context.fill(CGRect(
+            x: e.minX + e.width * CGFloat(fold) - w / 2,
+            y: e.minY, width: w, height: e.height))
+        }
+      }
+      if let edge {
+        let softEdge = blurS(
+          edge, radius: Double(unit) * 0.012 * softness,
+          "cu|edgeBlur", e)
+        result = screenS(
+          softEdge, over: result, alpha: 0.65 * b, "cu|edgeScr")
+      }
+    }
+    return result.cropped(to: e)
+  }
+
+  /// Gradient blur wipe: the frontier travels along the
+  /// direction carrying a blurred band of the incoming
+  /// shot (wide gradient mask) ahead of the sharp reveal
+  /// (narrow gradient mask trailing it), with a soft
+  /// frontier glow. spread = blur radius, softness =
+  /// band width.
+  private func gradientBlurWipe(
+    _ out: CIImage, _ inc: CIImage, _ p: Double, _ e: CGRect
+  ) -> CIImage {
+    if p <= 0.001 { return out.cropped(to: e) }
+    if p >= 0.999 { return inc.cropped(to: e) }
+    let travel = travelDirection()
+    let spread = clamp01(param("spread", default: 0.6))
+    let softness = clamp01(param("softness", default: 0.55))
+    let s = smooth(p)
+    let vertical = travel == "up" || travel == "down"
+    let forward = travel == "right" || travel == "up"
+    let axisLength = vertical ? e.height : e.width
+    let axisOrigin = vertical ? e.minY : e.minX
+    let band = axisLength * CGFloat(0.08 + 0.42 * softness)
+    // Frontier starts clear of the entry edge (masks fully
+    // black) and ends clear of the exit edge (fully white).
+    let span = axisLength + band * 2.6
+    let frontier = forward
+      ? axisOrigin - band * 1.3 + span * CGFloat(s)
+      : axisOrigin + axisLength + band * 1.3 - span * CGFloat(s)
+    func gradientMask(
+      _ centre: CGFloat, _ width: CGFloat, _ slot: String
+    ) -> CIImage {
+      // White on the revealed side, black ahead.
+      let white = CIColor(red: 1, green: 1, blue: 1)
+      let black = CIColor(red: 0, green: 0, blue: 0)
+      let revealedPoint: CGPoint
+      let aheadPoint: CGPoint
+      if vertical {
+        revealedPoint = CGPoint(
+          x: e.midX, y: forward ? centre - width : centre + width)
+        aheadPoint = CGPoint(
+          x: e.midX, y: forward ? centre + width : centre - width)
+      } else {
+        revealedPoint = CGPoint(
+          x: forward ? centre - width : centre + width, y: e.midY)
+        aheadPoint = CGPoint(
+          x: forward ? centre + width : centre - width, y: e.midY)
+      }
+      return linearS(revealedPoint, aheadPoint, white, black, slot, e)
+    }
+    let unit = Double(min(e.width, e.height))
+    let blurredInc = blurS(
+      inc, radius: unit * (0.015 + 0.09 * spread), "gb|blur", e)
+    var result = out.cropped(to: e)
+    result = blendMaskS(
+      blurredInc, over: result,
+      mask: gradientMask(frontier, band * 1.15, "gb|blurMask"),
+      "gb|blurBlend", e)
+    let sharpCentre = forward
+      ? frontier - band * 0.38 : frontier + band * 0.38
+    result = blendMaskS(
+      inc, over: result,
+      mask: gradientMask(sharpCentre, band * 0.45, "gb|sharpMask"),
+      "gb|sharpBlend", e)
+    let b = bell(p)
+    if b > 0.01 {
+      let unitCG = min(e.width, e.height)
+      let glow = shapeImage(e) { context in
+        context.setFillColor(red: 1, green: 1, blue: 1, alpha: 0.8)
+        let w = unitCG * 0.01
+        if vertical {
+          context.fill(CGRect(
+            x: e.minX, y: frontier - w / 2,
+            width: e.width, height: w))
+        } else {
+          context.fill(CGRect(
+            x: frontier - w / 2, y: e.minY,
+            width: w, height: e.height))
+        }
+      }
+      if let glow {
+        let softGlow = blurS(
+          glow, radius: unit * 0.02, "gb|glowBlur", e)
+        result = screenS(
+          softGlow, over: result, alpha: 0.30 * b, "gb|glowScr")
       }
     }
     return result.cropped(to: e)

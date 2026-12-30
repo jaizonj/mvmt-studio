@@ -1,7 +1,7 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import Slider from '@react-native-community/slider';
 import { LinearGradient } from 'expo-linear-gradient';
-import { memo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 
 import {
@@ -121,6 +121,27 @@ const KIND_ICONS: Record<TransitionId, IconName> = {
   'film-strip': 'film-outline',
   'spray-stencil': 'color-wand-outline',
   'echo-step-print': 'footsteps-outline',
+  // Catalog expansion batch (transitions.ts): icons for the new ids.
+  'clock-wipe': 'time-outline',
+  blinds: 'list-outline',
+  checkerboard: 'grid-outline',
+  'heart-wipe': 'heart-outline',
+  'star-wipe': 'star-outline',
+  'diagonal-slide': 'trending-up-outline',
+  'stretch-squeeze': 'resize-outline',
+  roll: 'refresh-circle-outline',
+  'bounce-drop': 'arrow-down-circle-outline',
+  swing: 'git-compare-outline',
+  'door-split': 'enter-outline',
+  'zoom-rotate': 'scan-circle-outline',
+  'tv-off': 'tv-outline',
+  'confetti-burst': 'sparkles-outline',
+  'bokeh-dissolve': 'aperture-outline',
+  'smoke-dissolve': 'cloud-outline',
+  ripple: 'radio-outline',
+  'fisheye-warp': 'eye-outline',
+  'cube-fold': 'cube-outline',
+  'gradient-blur-wipe': 'contrast-outline',
 };
 
 const FAMILY_LABELS: { family: TransitionFamily; label: string }[] = [
@@ -128,6 +149,16 @@ const FAMILY_LABELS: { family: TransitionFamily; label: string }[] = [
   { family: 'music', label: 'Music' },
   { family: 'masked', label: 'Masked · background' },
 ];
+
+/** Catalog pre-grouped by family at module load: the catalog is
+ *  static, so re-filtering all entries per family on every sheet
+ *  render (slider commits, toggles) was pure waste. Order inside
+ *  each family is catalog order, exactly as the filter produced. */
+const CATALOG_BY_FAMILY = FAMILY_LABELS.map(({ family, label }) => ({
+  family,
+  label,
+  entries: TRANSITION_CATALOG.filter((e) => e.family === family),
+}));
 
 const DIRECTION_OPTIONS: { value: TransitionDirection; label: string }[] = [
   { value: 'left', label: '← Left' },
@@ -324,6 +355,21 @@ export const TransitionInspector = memo(function TransitionInspector({
     );
   };
 
+  // Stable tile dispatcher: pickKind closes over this render's
+  // base/selectedId/auto, so handing tiles `() => pickKind(id)`
+  // minted a new onPress per tile per render and defeated
+  // CatalogTile's memo for the whole grid. Tiles now get this
+  // one stable callback plus their primitive kind id; the ref
+  // (refreshed every render, house pattern) always runs the
+  // latest pickKind, so behaviour is identical.
+  const pickKindRef = useRef(pickKind);
+  useEffect(() => {
+    pickKindRef.current = pickKind;
+  });
+  const onPickKind = useCallback((id: TransitionId | 'none') => {
+    pickKindRef.current(id);
+  }, []);
+
   // Auto is scored in the editor (it owns the EDL + song features):
   // on = commit the feature-scored pick, off = keep that pick as
   // the manual kind. Never a bare flag flip from the sheet.
@@ -386,24 +432,26 @@ export const TransitionInspector = memo(function TransitionInspector({
         {/* Catalog grid */}
         <View style={styles.grid}>
           <CatalogTile
+            kindId="none"
             name="Cut"
             icon="cut-outline"
             selected={selectedId === 'none' && !auto}
-            onPress={() => pickKind('none')}
+            onPickKind={onPickKind}
           />
-          {FAMILY_LABELS.map(({ family, label }) => (
+          {CATALOG_BY_FAMILY.map(({ family, label, entries }) => (
             <View key={family} style={styles.familyBlock}>
               <Text style={styles.familyLabel}>{label}</Text>
               <View style={styles.grid}>
-                {TRANSITION_CATALOG.filter((e) => e.family === family).map((e) => (
+                {entries.map((e) => (
                   <CatalogTile
                     key={e.id}
+                    kindId={e.id}
                     name={e.name}
                     icon={KIND_ICONS[e.id]}
                     selected={selectedId === e.id}
                     autoPick={auto && selectedId === e.id}
                     preview={e.kernelStatus === 'designed'}
-                    onPress={() => pickKind(e.id)}
+                    onPickKind={onPickKind}
                   />
                 ))}
               </View>
@@ -704,24 +752,29 @@ export const TransitionInspector = memo(function TransitionInspector({
 });
 
 const CatalogTile = memo(function CatalogTile({
+  kindId,
   name,
   icon,
   selected,
   autoPick = false,
   preview = false,
-  onPress,
+  onPickKind,
 }: {
+  kindId: TransitionId | 'none';
   name: string;
   icon: IconName;
   selected: boolean;
   autoPick?: boolean;
   /** Designed (kernel not shipped): badged, fallback disclosed. */
   preview?: boolean;
-  onPress: () => void;
+  /** Stable dispatcher (latest-ref in the sheet) — with the
+   *  primitive kindId, an unchanged tile's props are identical
+   *  across renders, so the memo actually bails out. */
+  onPickKind: (id: TransitionId | 'none') => void;
 }) {
   return (
     <Pressable
-      onPress={onPress}
+      onPress={() => onPickKind(kindId)}
       accessibilityRole="button"
       accessibilityState={{ selected }}
       accessibilityLabel={`${name} transition${autoPick ? ', picked by Auto Mode' : ''}${preview ? ', preview, kernel not shipped yet' : ''}`}

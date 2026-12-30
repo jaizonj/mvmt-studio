@@ -1781,3 +1781,154 @@ test('maskEffect: rhythm modes carry per-cut outline (fast cuts + repeat)', () =
     assert.equal(s.outlineOnly, true);
   }
 });
+
+// ---- Per-cut video effects (EdlSegment.videoEffects) + Auto placements ----
+
+const fxShake = (overrides = {}) => ({
+  id: 'fx1',
+  kind: 'shake',
+  intensity: 0.6,
+  seed: 7,
+  params: { speed: 0.6, roll: 0.3 },
+  ...overrides,
+});
+
+test('videoEffects: layout copies + clamps offset, absent/junk/empty stay absent', () => {
+  const input = [fxShake({ startOffsetFrames: 500 })];
+  const edl = maskEdl([
+    { id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 60, videoEffects: input },
+    { id: 'b', takeId: 'wild', sourceStartFrame: 60, durationFrames: 60 },
+    { id: 'c', takeId: 'wild', sourceStartFrame: 120, durationFrames: 60, videoEffects: [] },
+    { id: 'd', takeId: 'wild', sourceStartFrame: 180, durationFrames: 60, videoEffects: [{ kind: 'nope' }] },
+  ]);
+  // Explicit offset clamps into the 60f cut (last frame), stack copied.
+  assert.equal(edl.segments[0].videoEffects.length, 1);
+  assert.equal(edl.segments[0].videoEffects[0].startOffsetFrames, 59);
+  assert.notEqual(edl.segments[0].videoEffects, input);
+  assert.notEqual(edl.segments[0].videoEffects[0], input[0]);
+  assert.notEqual(edl.segments[0].videoEffects[0].params, input[0].params);
+  input[0].intensity = 0.01;
+  assert.equal(edl.segments[0].videoEffects[0].intensity, 0.6, 'layout copy is not aliased');
+  // Absent / empty / unknown-kind: no key stored (legacy identical).
+  for (const s of edl.segments.slice(1)) {
+    assert.equal('videoEffects' in s, false, `${s.id} stores no videoEffects`);
+  }
+  // Validation carries the stack (and re-clamps after source clamping).
+  const validated = validateEdl(edl, [
+    { takeId: 'calm', durationFrames: 450 },
+    { takeId: 'wild', durationFrames: 450 },
+  ]);
+  assert.deepEqual(validated.edl.segments[0].videoEffects, edl.segments[0].videoEffects);
+  assert.equal('videoEffects' in validated.edl.segments[1], false);
+});
+
+test('videoEffects: request resolves windows to seconds + encodes enum params', () => {
+  const edl = maskEdl([
+    {
+      id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 60,
+      videoEffects: [
+        fxShake(),
+        { id: 'fx2', kind: 'slide-in', intensity: 0.85, seed: 3, params: { direction: 'up', distance: 0.7 } },
+        { id: 'fx3', kind: 'slide-out', intensity: 0.85, seed: 4, params: { direction: 'left', distance: 0.7 } },
+        { id: 'fx4', kind: 'ken-burns', intensity: 0.5, seed: 5, params: { zoom: 0.5, mode: 'out' } },
+        { id: 'fx5', kind: 'stretch', intensity: 0.55, seed: 6, params: { amount: 0.5, axis: 'horizontal' } },
+        { id: 'fx6', kind: 'spin-loop', intensity: 0.6, seed: 8, params: { speed: 0.5, direction: 'counter' } },
+        { id: 'fx7', kind: 'fade-out', intensity: 1, seed: 9, params: { curve: 'linear' } },
+      ],
+    },
+    // Slowed cut: 60 source frames occupy 120 timeline frames —
+    // whole-cut windows resolve against the TIMELINE length.
+    {
+      id: 'b', takeId: 'wild', sourceStartFrame: 60, durationFrames: 60, speed: 0.5,
+      videoEffects: [fxShake({ id: 'fx8', startOffsetFrames: 90, durationFrames: 15 })],
+    },
+    { id: 'c', takeId: 'wild', sourceStartFrame: 120, durationFrames: 60 },
+  ]);
+  const req = edlToCompositeRequest(edl, uriOf);
+  const [shake, slideIn, slideOut, kenBurns, stretch, spin, fadeOut] = req.clips[0].videoEffects;
+  // Whole-cut sustained: full timeline length in seconds.
+  assert.deepEqual(
+    [shake.kind, shake.intensity, shake.startOffsetSeconds, shake.durationSeconds, shake.seed],
+    ['shake', 0.6, 0, 2, 7],
+  );
+  assert.deepEqual(JSON.parse(shake.paramsJson), { speed: 0.6, roll: 0.3 });
+  // Animation window: catalog 15f at the cut start; compass
+  // direction encodes sign (+1 = default side) + vertical axis.
+  assert.equal(slideIn.startOffsetSeconds, 0);
+  assert.equal(slideIn.durationSeconds, 0.5);
+  assert.deepEqual(JSON.parse(slideIn.paramsJson), { direction: 1, vertical: 1, distance: 0.7 });
+  // Slide-out defaults to the right: left is the reverse (-1),
+  // end-anchored window (60f cut, 15f window -> starts at 45f).
+  assert.equal(slideOut.startOffsetSeconds, 1.5);
+  assert.deepEqual(JSON.parse(slideOut.paramsJson), { direction: -1, vertical: 0, distance: 0.7 });
+  // Ken-burns mode out = direction -1; axis horizontal = vertical 0;
+  // counter-clockwise = direction -1; curve enum = option index.
+  assert.deepEqual(JSON.parse(kenBurns.paramsJson), { zoom: 0.5, direction: -1 });
+  assert.deepEqual(JSON.parse(stretch.paramsJson), { amount: 0.5, vertical: 0 });
+  assert.deepEqual(JSON.parse(spin.paramsJson), { speed: 0.5, direction: -1 });
+  assert.deepEqual(JSON.parse(fadeOut.paramsJson), { curve: 1 });
+  assert.equal(fadeOut.startOffsetSeconds, 1.5, 'fade-out anchors to the cut end');
+  // Slowed segment: explicit window frames convert at project fps,
+  // resolved against the 120f timeline (offset 90 survives).
+  assert.equal(req.clips[1].videoEffects[0].startOffsetSeconds, 3);
+  assert.equal(req.clips[1].videoEffects[0].durationSeconds, 0.5);
+  // Untouched clip: no key (legacy request byte-identical), and
+  // whole-frame effects need NO person mask.
+  assert.equal('videoEffects' in req.clips[2], false);
+  assert.deepEqual(maskRequiredTakeIds(req.clips), []);
+});
+
+test('videoEffects: rhythm splits copy the stack, offsets shift + clamp per piece', () => {
+  const edl = maskEdl([
+    {
+      id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 120,
+      videoEffects: [fxShake({ startOffsetFrames: 100, durationFrames: 10 })],
+    },
+    { id: 'b', takeId: 'mid', sourceStartFrame: 120, durationFrames: 120 },
+  ]);
+  const fast = applyFastCuts(edl, ['calm', 'mid']);
+  const pieces = fast.segments.filter((s) => s.id.startsWith('a'));
+  assert.ok(pieces.length > 1, 'fast cuts subdivided the effected cut');
+  for (const s of pieces) {
+    assert.equal(s.videoEffects?.length, 1, `${s.id} keeps the effect copy`);
+    const offset = s.videoEffects[0].startOffsetFrames;
+    assert.ok(offset >= 0 && offset < segmentTimelineDurationFrames(s), `${s.id} offset clamped into piece`);
+  }
+  // Copies are independent objects per piece.
+  assert.notEqual(pieces[0].videoEffects[0], pieces[1].videoEffects[0]);
+  // Repeat: loop copies + remainder keep the stack.
+  const repeated = applyRepeat(edl, 'a', 0, REPEAT_MODE);
+  for (const s of repeated.segments.filter((x) => x.id.startsWith('a'))) {
+    assert.equal(s.videoEffects?.length, 1, `${s.id} keeps the effect copy`);
+    assert.ok(s.videoEffects[0].startOffsetFrames < segmentTimelineDurationFrames(s));
+  }
+  // Clip-to-region truncates the effected cut: offset clamps in.
+  const clipped = clipEdlToFrames(edl, 45);
+  assert.equal(clipped.segments.length, 1);
+  assert.equal(clipped.segments[0].videoEffects[0].startOffsetFrames, 44);
+});
+
+test('autoPlacements: layout + validation carry the stack, absent stays absent', () => {
+  const placements = [
+    { presetId: 'hype', startFrame: 0, endFrame: 120 },
+    { presetId: 'dreamy', startFrame: 120, endFrame: 240 },
+  ];
+  const base = { ...maskEdl([]), autoPlacements: placements };
+  const edl = layoutSegments(
+    [{ id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 240 }],
+    base,
+  );
+  assert.deepEqual(edl.autoPlacements, placements);
+  assert.notEqual(edl.autoPlacements, placements, 'layout copies the stack');
+  assert.notEqual(edl.autoPlacements[0], placements[0]);
+  const validated = validateEdl(edl, [{ takeId: 'calm', durationFrames: 450 }]);
+  assert.deepEqual(validated.edl.autoPlacements, placements);
+  // No placements recorded: no key after layout (legacy identical).
+  const plain = maskEdl([{ id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 60 }]);
+  assert.equal('autoPlacements' in plain, false);
+  const emptied = layoutSegments(
+    [{ id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 60 }],
+    { ...plain, autoPlacements: [] },
+  );
+  assert.equal('autoPlacements' in emptied, false, 'empty stack never stored');
+});

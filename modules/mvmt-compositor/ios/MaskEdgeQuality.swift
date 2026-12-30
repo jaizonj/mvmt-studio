@@ -31,8 +31,12 @@ import Foundation
 //
 // FAILURE DISCIPLINE (same as LookVideoCompositor): every stage is
 // optional. A stage that fails keeps the previous alpha/foreground;
-// total failure returns the unmasked foreground. Never black, never
-// a crash, never a throw across the compositor queue.
+// total refinement failure returns the PLAIN alpha-masked subject
+// over the plate (raw matte, no refinement) — never the raw
+// unmasked foreground, which would silently drop the background
+// replacement the user asked for. Only a matte/extent so broken
+// that even the plain cut cannot be built returns the foreground.
+// Never black, never a crash, never a throw across the queue.
 //
 // ALPHA REPRESENTATION: inside the pipeline alpha is a grayscale
 // image (rgb = alpha, a = 1), cropped to the canvas extent. Keeping
@@ -143,7 +147,7 @@ struct MaskEdgeResolved {
 final class MaskEdgeRefiner {
   /// Hard canvas bounds (jetsam hardening): 2160×3840 / 3840×2160
   /// exports pass; anything larger is a corrupt extent and the
-  /// caller falls back to the unmasked foreground.
+  /// composite degrades to the plain alpha-masked subject.
   static let maxCanvasEdge: CGFloat = 4096
   static let maxCanvasPixels: CGFloat = 16_777_216
   /// Alpha-pipeline working-resolution cap (~1080×1920 + slack).
@@ -258,8 +262,9 @@ final class MaskEdgeRefiner {
   /// person `mask`. All three images are cropped to `extent`
   /// (the render canvas); the mask may be smaller (it is upscaled
   /// guided by the foreground) but must share the canvas aspect and
-  /// origin. Returns an opaque image at `extent`, or the plain
-  /// foreground if anything essential is unavailable.
+  /// origin. Returns an opaque image at `extent`; refinement
+  /// failure degrades to the plain alpha-masked subject over
+  /// the background, not the raw foreground.
   func composite(
     foreground: CIImage,
     mask: CIImage,
@@ -276,8 +281,9 @@ final class MaskEdgeRefiner {
   /// that also needs the split foreground (continuity) reuses
   /// THIS alpha instead of running the ~25-pass refinedAlpha
   /// pipeline a second time on identical inputs (masking critic
-  /// P1-7). Alpha is nil exactly when composite fell back to the
-  /// plain foreground (no usable matte refinement).
+  /// P1-7). On refinement failure alpha is the raw matte the
+  /// plain fallback cut with; nil only when even that cut
+  /// could not be built (foreground returned untouched).
   func compositeWithAlpha(
     foreground: CIImage,
     mask: CIImage,
@@ -288,8 +294,9 @@ final class MaskEdgeRefiner {
     // Per-frame autoreleasepool + exception guard: graph-build
     // temporaries drain every frame instead of accumulating in
     // the compositor queue's pool, and any validate-and-raise
-    // from a filter/kernel apply degrades to the ORIGINAL
-    // unmasked foreground — never black, never an abort.
+    // from a filter/kernel apply degrades to the plain
+    // alpha-masked subject over the plate — never the raw
+    // unmasked foreground, never black, never an abort.
     var result: (composited: CIImage, alpha: CIImage?)?
     let exception = MvmtExceptionGuard.catching {
       result = autoreleasepool {
@@ -299,7 +306,98 @@ final class MaskEdgeRefiner {
       }
     }
     if exception == nil, let result { return result }
+    // The impl raised: retry only the plain cut, under its
+    // own guard (the raise may have come from a stage the
+    // plain path never touches).
+    var plain: (composited: CIImage, alpha: CIImage?)?
+    let plainException = MvmtExceptionGuard.catching {
+      plain = autoreleasepool {
+        self.plainAlphaMasked(
+          foreground: foreground, mask: mask,
+          background: background, extent: extent)
+      }
+    }
+    if plainException == nil, let plain { return plain }
     return (foreground.cropped(to: extent), nil)
+  }
+
+  /// Plain alpha-masked subject over the plate: the raw matte
+  /// normalised + scaled to the canvas, one blend pass, no
+  /// refinement. The failure floor for every refiner stage —
+  /// a rougher edge over the chosen background beats silently
+  /// showing the original room. Nil only when the matte or
+  /// extent is too broken to cut with at all.
+  private func plainAlphaMasked(
+    foreground: CIImage,
+    mask: CIImage,
+    background: CIImage,
+    extent: CGRect
+  ) -> (composited: CIImage, alpha: CIImage?)? {
+    guard extent.origin.x.isFinite, extent.origin.y.isFinite,
+      extent.width.isFinite, extent.height.isFinite,
+      extent.width > 0, extent.height > 0,
+      extent.width <= Self.maxCanvasEdge,
+      extent.height <= Self.maxCanvasEdge,
+      extent.width * extent.height <= Self.maxCanvasPixels,
+      mask.extent.origin.x.isFinite, mask.extent.origin.y.isFinite,
+      mask.extent.width.isFinite, mask.extent.height.isFinite,
+      mask.extent.width > 0, mask.extent.height > 0,
+      mask.extent.width <= Self.maxCanvasEdge,
+      mask.extent.height <= Self.maxCanvasEdge
+    else { return nil }
+    let fg = foreground.cropped(to: extent)
+    let bg = background.cropped(to: extent)
+    // Any matte convention -> grayscale rgb = alpha, a = 1,
+    // then a lazy affine scale onto the canvas (the placed
+    // matte is normally canvas-sized already; a smaller one
+    // scales exactly as the refined path's upscale would
+    // place it, minus the guided snap).
+    let normalized = MaskEdgeKernels.normalizeMask?.apply(
+      extent: mask.extent, roiCallback: { _, rect in rect },
+      arguments: [mask]
+    )?.cropped(to: mask.extent) ?? mask
+    let scaleX = extent.width / mask.extent.width
+    let scaleY = extent.height / mask.extent.height
+    let alpha = normalized.transformed(
+      by: CGAffineTransform(scaleX: scaleX, y: scaleY)
+        .concatenating(CGAffineTransform(
+          translationX: extent.origin.x - mask.extent.origin.x * scaleX,
+          y: extent.origin.y - mask.extent.origin.y * scaleY))
+    ).cropped(to: extent)
+    if let blended = MaskEdgeKernels.blend?.apply(
+      extent: extent, roiCallback: { _, rect in rect },
+      arguments: [fg, alpha, bg])
+    {
+      return (blended.cropped(to: extent), alpha)
+    }
+    // Blend kernel unavailable: CIBlendWithAlphaMask reads
+    // the mask's ALPHA channel, so move the grayscale matte
+    // value (red) into alpha first.
+    guard
+      let alphaMatte = apply(
+        purpose: "plainAlphaMatte", name: "CIColorMatrix",
+        extent: extent,
+        configure: { filter in
+          filter.setValue(alpha, forKey: kCIInputImageKey)
+          filter.setValue(
+            CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputRVector")
+          filter.setValue(
+            CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputGVector")
+          filter.setValue(
+            CIVector(x: 0, y: 0, z: 0, w: 0), forKey: "inputBVector")
+          filter.setValue(
+            CIVector(x: 1, y: 0, z: 0, w: 0), forKey: "inputAVector")
+        }),
+      let cut = apply(
+        purpose: "plainAlphaMask", name: "CIBlendWithAlphaMask",
+        extent: extent,
+        configure: { filter in
+          filter.setValue(fg, forKey: kCIInputImageKey)
+          filter.setValue(bg, forKey: kCIInputBackgroundImageKey)
+          filter.setValue(alphaMatte, forKey: "inputMaskImage")
+        })
+    else { return nil }
+    return (cut, alpha)
   }
 
   private func compositeWithAlphaImpl(
@@ -313,16 +411,20 @@ final class MaskEdgeRefiner {
     let bg = background.cropped(to: extent)
     // Finite + bounded extent: an infinite/huge canvas extent
     // passes a plain > 0 check and then asks the GPU for an
-    // unbounded allocation. Failure returns the unmasked
-    // foreground, per the discipline above.
+    // unbounded allocation. Failure degrades to the plain
+    // alpha-masked subject (which re-checks the same bounds
+    // and only then gives up to the foreground).
     guard extent.origin.x.isFinite, extent.origin.y.isFinite,
       extent.width.isFinite, extent.height.isFinite,
       extent.width > 0, extent.height > 0,
       extent.width <= Self.maxCanvasEdge,
       extent.height <= Self.maxCanvasEdge,
-      extent.width * extent.height <= Self.maxCanvasPixels,
-      MaskEdgeKernels.blend != nil
-    else { return (fg, nil) }
+      extent.width * extent.height <= Self.maxCanvasPixels
+    else {
+      return plainAlphaMasked(
+        foreground: fg, mask: mask, background: bg, extent: extent)
+        ?? (fg, nil)
+    }
 
     let resolved = MaskEdgeResolved.resolve(
       edge: params.edge, contractPx: params.contractPx,
@@ -331,7 +433,11 @@ final class MaskEdgeRefiner {
 
     guard let alpha = refinedAlpha(
       mask: mask, guide: fg, params: params, resolved: resolved, extent: extent)
-    else { return (fg, nil) }
+    else {
+      return plainAlphaMasked(
+        foreground: fg, mask: mask, background: bg, extent: extent)
+        ?? (fg, nil)
+    }
 
     // Colour work on the foreground edge band, in spec order:
     // decontaminate (remove old room) BEFORE light wrap (add new
@@ -363,7 +469,12 @@ final class MaskEdgeRefiner {
     {
       return (blended.cropped(to: extent), alpha)
     }
-    return (fg, nil)
+    // Blend kernel unavailable/failed: plain cut with the
+    // REFINED alpha (normalising it is the identity) over the
+    // plate — still the masked subject, never raw foreground.
+    return plainAlphaMasked(
+      foreground: subject, mask: alpha, background: bg, extent: extent)
+      ?? (fg, nil)
   }
 
   // MARK: Alpha pipeline (spec steps 1–6)

@@ -1,24 +1,91 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { memo, useCallback, useEffect, useRef } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { AUTO_EFFECT_PRESETS } from '../lib/autoEffects';
 import { hapticSelection } from '../lib/haptics';
+import { TRANSITION_BY_ID, type TransitionId } from '../lib/transitions';
 import { colors, radius, spacing } from '../theme';
+import { SegmentedControl } from './SegmentedControl';
 
 /**
- * Auto tab (2026-12-26): one-tap vibe presets. A card applies a
- * transition combo on every cut plus the preset's cut pace and
- * look (and outline pattern / rhythm mode where the preset carries
- * them) through the editor's normal commit path — one undo step
- * takes the whole preset back. The panel only renders the catalog
- * from src/lib/autoEffects.ts and reports the tap; the editor owns
- * the EDL, history and preview rebuild.
+ * Auto tab (2026-12-26; placement UI 2026-12-30): one-tap vibe
+ * presets, placeable on a scope of the cut. A card applies a
+ * transition combo (plus outline pattern where the preset carries
+ * one) through the editor's normal commit path — one undo step
+ * takes the whole placement back. Whole scope also applies the
+ * preset's cut pace (raw look, never a grade); scoped placements
+ * (cut / range / section) restyle only their frames and leave
+ * pace, rhythm and everything outside untouched, so placements
+ * stack field-by-field in apply order (src/lib/autoEffects.ts
+ * placement core). The panel only renders the catalog and the
+ * editor's placement stack and reports taps; the editor owns the
+ * EDL, scope selection, history and preview rebuild.
+ *
+ * Layout — five fixed elements in a fixed-height panel (the
+ * EffectPicker contract): scope segmented, readout line, preset
+ * grid, placed-stack chip row, undo row. Only the grid scrolls
+ * vertically; the stack row scrolls horizontally. The parent
+ * gives the panel its height (flex: 1 / explicit height); the
+ * grid's flexGrow/flexShrink with an auto basis also keeps it
+ * content-sized under a legacy whole-panel scroller instead of
+ * collapsing, so the panel never renders as an empty shell.
  *
  * Preset fields are read defensively (name/label, description/
  * blurb, pace/look/mode under their contract names) so a catalog
  * tweak in the core lib never blanks a card here.
  */
+
+/** Where the next preset tap lands. `whole` is the original
+ *  one-tap restyle (pace included); the rest are placements. */
+export type AutoEffectsScope = 'whole' | 'cut' | 'range' | 'section';
+
+/** One placed preset in the stack, as the editor labels it
+ *  (e.g. "Hype · Cut 3–5"). Frames are timeline frames, end
+ *  exclusive — identity for the chip, never shown raw. */
+export interface AutoPlacementChip {
+  presetId: string;
+  startFrame: number;
+  endFrame: number;
+  label: string;
+}
+
+export interface AutoEffectsPanelProps {
+  /** Presets restyle an existing cut — with no cut the cards
+   *  explain themselves instead of applying to nothing. */
+  hasCut: boolean;
+  /** Last preset applied this session, highlighted on its card
+   *  and on its most recent placement chip. */
+  appliedPresetId?: string | null;
+  canUndo?: boolean;
+  onApplyPreset: (presetId: string) => void;
+  onUndo?: () => void;
+  /** Placement scope for the next tap. Defaults to `whole`;
+   *  the segmented row only appears once the editor wires
+   *  scope (either prop), so an unwired editor keeps the
+   *  original whole-cut panel with no dead control. */
+  scope?: AutoEffectsScope;
+  onScopeChange?: (scope: AutoEffectsScope) => void;
+  /** One line naming what the scope currently covers (selected
+   *  cut / range / section, times). Editor-owned wording;
+   *  a scope-aware default shows when absent. */
+  readout?: string;
+  /** Placed presets in apply order (later wins on overlap).
+   *  Empty/absent hides the stack row. */
+  placements?: readonly AutoPlacementChip[];
+  /** Tap a placement chip to re-select its scope/preset. */
+  onPlacementTap?: (index: number) => void;
+}
+
+const SCOPE_OPTIONS: readonly { value: AutoEffectsScope; label: string }[] = [
+  { value: 'whole', label: 'Whole' },
+  { value: 'cut', label: 'Cut' },
+  { value: 'range', label: 'Range' },
+  { value: 'section', label: 'Section' },
+];
+
+const NO_PLACEMENTS: readonly AutoPlacementChip[] = [];
+
 interface AutoPresetView {
   id: string;
   name?: string;
@@ -37,6 +104,7 @@ interface AutoPresetView {
   outline?: unknown;
   maskEffect?: unknown;
   outlineModes?: unknown;
+  transitionPattern?: readonly { kind?: string }[];
 }
 
 const PRESETS = AUTO_EFFECT_PRESETS as readonly AutoPresetView[];
@@ -63,29 +131,55 @@ function humanize(value: string): string {
     .join(' ');
 }
 
-/** What this preset changes, as small chips on the card. */
-function presetChips(preset: AutoPresetView): string[] {
+function hasOutline(preset: AutoPresetView): boolean {
+  return Boolean(
+    preset.outlinePattern || preset.outline || preset.maskEffect || preset.outlineModes,
+  );
+}
+
+/** The preset's main transition — transitionPattern[0], the step
+ *  a scoped placement puts on its entry boundary. */
+function mainTransitionName(preset: AutoPresetView): string | null {
+  const kind = preset.transitionPattern?.[0]?.kind;
+  if (!kind) return null;
+  return TRANSITION_BY_ID.get(kind as TransitionId)?.name ?? humanize(kind);
+}
+
+/** What this preset changes, as small chips on the card. Whole
+ *  scope claims the pace (and rhythm) it applies; a scoped
+ *  placement applies neither, so its chips drop both claims and
+ *  name the main transition that lands on the entry cut. */
+function presetChips(preset: AutoPresetView, scoped: boolean): string[] {
+  if (scoped) {
+    const chips: string[] = [];
+    const main = mainTransitionName(preset);
+    if (main) chips.push(main);
+    chips.push('Transitions in scope', 'Raw look');
+    if (hasOutline(preset)) chips.push('Outline effects');
+    return chips;
+  }
   const chips = ['Transitions every cut'];
   const pace = preset.shuffleFrequency ?? preset.frequency ?? preset.pace;
   if (pace) chips.push(`${humanize(pace)} pace`);
   chips.push('Raw look');
   const mode = preset.rhythmModeId ?? preset.rhythmMode;
   if (mode) chips.push(humanize(mode));
-  if (preset.outlinePattern || preset.outline || preset.maskEffect || preset.outlineModes) {
-    chips.push('Outline effects');
-  }
+  if (hasOutline(preset)) chips.push('Outline effects');
   return chips;
 }
 
 /** Catalog view models resolved once at module load: name/blurb/
  *  chips/icon never change, so a panel re-render (applied preset,
- *  undo availability) does not recompute them per card. */
+ *  scope, undo availability) does not recompute them per card.
+ *  Both chip sets are prebuilt — a scope toggle swaps the array
+ *  reference, it never rebuilds strings. */
 interface AutoPresetCardView {
   id: string;
   name: string;
   blurb?: string;
   icon: keyof typeof Ionicons.glyphMap;
   chips: string[];
+  scopedChips: string[];
 }
 
 const PRESET_CARDS: readonly AutoPresetCardView[] = PRESETS.map((preset) => ({
@@ -93,30 +187,43 @@ const PRESET_CARDS: readonly AutoPresetCardView[] = PRESETS.map((preset) => ({
   name: preset.name ?? preset.label ?? preset.title ?? humanize(preset.id),
   blurb: preset.description ?? preset.blurb,
   icon: PRESET_ICONS[preset.id] ?? 'sparkles-outline',
-  chips: presetChips(preset),
+  chips: presetChips(preset, false),
+  scopedChips: presetChips(preset, true),
 }));
 
+const PRESET_NAME_BY_ID: ReadonlyMap<string, string> = new Map(
+  PRESET_CARDS.map((card) => [card.id, card.name]),
+);
+
 /** One preset card, memoised: only the previously/newly applied
- *  cards change on a pick. `onApply` is the panel's stable handler
+ *  cards change on a pick (a scope toggle re-chips every card,
+ *  which is the point). `onApply` is the panel's stable handler
  *  (latest-callback ref), so an inline parent callback cannot
  *  invalidate every card. */
 const AutoPresetCard = memo(function AutoPresetCard({
   card,
   applied,
   disabled,
+  scoped,
   onApply,
 }: {
   card: AutoPresetCardView;
   applied: boolean;
   disabled: boolean;
+  scoped: boolean;
   onApply: (presetId: string) => void;
 }) {
+  const chips = scoped ? card.scopedChips : card.chips;
+  // Blurbs sell the whole vibe ("chill pace", "rapid cuts") — a
+  // scoped placement applies neither, so scoped cards drop the
+  // blurb rather than promise a re-cut that will not happen.
+  const blurb = scoped ? undefined : card.blurb;
   return (
     <Pressable
       disabled={disabled}
       onPress={() => onApply(card.id)}
       accessibilityRole="button"
-      accessibilityLabel={`Apply ${card.name} preset${card.blurb ? `. ${card.blurb}` : ''}`}
+      accessibilityLabel={`Apply ${card.name} preset${blurb ? `. ${blurb}` : ''}. ${chips.join(', ')}`}
       accessibilityState={{ disabled, selected: applied }}
       style={({ pressed }) => [
         styles.card,
@@ -137,13 +244,13 @@ const AutoPresetCard = memo(function AutoPresetCard({
           <Ionicons name="checkmark-circle" size={18} color={colors.accent} />
         ) : null}
       </View>
-      {card.blurb ? (
+      {blurb ? (
         <Text style={styles.cardBlurb} numberOfLines={2}>
-          {card.blurb}
+          {blurb}
         </Text>
       ) : null}
       <View style={styles.chipRow}>
-        {card.chips.map((chip) => (
+        {chips.map((chip) => (
           <View key={chip} style={styles.chip}>
             <Text style={styles.chipText}>{chip}</Text>
           </View>
@@ -153,72 +260,222 @@ const AutoPresetCard = memo(function AutoPresetCard({
   );
 });
 
+/** One placement in the stack, memoised on its label/selection;
+ *  `onTap` is the panel's stable index handler. */
+const PlacementChip = memo(function PlacementChip({
+  index,
+  label,
+  selected,
+  disabled,
+  onTap,
+}: {
+  index: number;
+  label: string;
+  selected: boolean;
+  disabled: boolean;
+  onTap: (index: number) => void;
+}) {
+  return (
+    <Pressable
+      disabled={disabled}
+      onPress={() => onTap(index)}
+      accessibilityRole="button"
+      accessibilityLabel={`Re-select placement ${index + 1}: ${label}`}
+      accessibilityState={{ disabled, selected }}
+      style={({ pressed }) => [
+        styles.placementChip,
+        selected && styles.placementChipSelected,
+        pressed && styles.cardPressed,
+      ]}>
+      <Text style={styles.placementOrder}>{index + 1}</Text>
+      <Text
+        style={[styles.placementLabel, selected && styles.placementLabelSelected]}
+        numberOfLines={1}>
+        {label}
+      </Text>
+    </Pressable>
+  );
+});
+
+function defaultReadout(scope: AutoEffectsScope, hasCut: boolean): string {
+  if (!hasCut) return 'Shuffle a cut first — then place a preset here.';
+  switch (scope) {
+    case 'cut':
+      return 'Places on the selected cut — pace stays as is.';
+    case 'range':
+      return 'Places on the selected range — pace stays as is.';
+    case 'section':
+      return 'Places on this section — pace stays as is.';
+    default:
+      return 'Restyles the whole cut, pace included — raw look.';
+  }
+}
+
 export const AutoEffectsPanel = memo(function AutoEffectsPanel({
   hasCut,
   appliedPresetId,
   canUndo,
   onApplyPreset,
   onUndo,
-}: {
-  /** Presets restyle an existing cut — with no cut the cards
-   *  explain themselves instead of applying to nothing. */
-  hasCut: boolean;
-  /** Last preset applied this session, highlighted on its card. */
-  appliedPresetId?: string | null;
-  canUndo?: boolean;
-  onApplyPreset: (presetId: string) => void;
-  onUndo?: () => void;
-}) {
-  // Stable card handler: the editor may pass an inline callback;
-  // routing through a latest-ref keeps every memoised card's
-  // onApply identical across panel re-renders.
-  const onApplyPresetRef = useRef(onApplyPreset);
+  scope: scopeProp,
+  onScopeChange,
+  readout,
+  placements = NO_PLACEMENTS,
+  onPlacementTap,
+}: AutoEffectsPanelProps) {
+  const scope = scopeProp ?? 'whole';
+  const scoped = scope !== 'whole';
+  const showScope = scopeProp !== undefined || onScopeChange !== undefined;
+
+  // Stable handlers: the editor may pass inline callbacks;
+  // routing through latest-refs keeps every memoised card/chip
+  // handler identical across panel re-renders.
+  const callbacksRef = useRef({ onApplyPreset, onUndo, onScopeChange, onPlacementTap });
   useEffect(() => {
-    onApplyPresetRef.current = onApplyPreset;
-  }, [onApplyPreset]);
+    callbacksRef.current = { onApplyPreset, onUndo, onScopeChange, onPlacementTap };
+  }, [onApplyPreset, onUndo, onScopeChange, onPlacementTap]);
   const handleApply = useCallback((presetId: string) => {
     hapticSelection();
-    onApplyPresetRef.current(presetId);
+    callbacksRef.current.onApplyPreset(presetId);
   }, []);
+  const handleScopeChange = useCallback((next: AutoEffectsScope) => {
+    // SegmentedControl already fired the selection haptic.
+    callbacksRef.current.onScopeChange?.(next);
+  }, []);
+  const handlePlacementTap = useCallback((index: number) => {
+    hapticSelection();
+    callbacksRef.current.onPlacementTap?.(index);
+  }, []);
+  const handleUndo = useCallback(() => {
+    hapticSelection();
+    callbacksRef.current.onUndo?.();
+  }, []);
+
+  // The applied preset's most recent placement is the current
+  // one — earlier chips of the same preset stay unhighlighted.
+  let appliedPlacementIndex = -1;
+  if (appliedPresetId) {
+    for (let i = placements.length - 1; i >= 0; i -= 1) {
+      if (placements[i].presetId === appliedPresetId) {
+        appliedPlacementIndex = i;
+        break;
+      }
+    }
+  }
+
+  const undoDisabled = !canUndo || !onUndo;
+
   return (
     <View style={styles.wrap}>
-      <Text style={styles.caption}>
-        {hasCut
-          ? 'One tap restyles the whole cut — transitions on every cut, plus pace — raw look, no grade. Your cuts and song sync stay put.'
-          : 'Shuffle a cut first — then one tap here restyles the whole thing.'}
+      {showScope ? (
+        <View
+          style={!onScopeChange && styles.scopeDisabled}
+          pointerEvents={onScopeChange ? 'auto' : 'none'}>
+          <SegmentedControl
+            options={SCOPE_OPTIONS}
+            value={scope}
+            onChange={handleScopeChange}
+            accessibilityLabel="Auto preset scope"
+          />
+        </View>
+      ) : null}
+
+      <Text style={styles.readout} numberOfLines={1}>
+        {readout ?? defaultReadout(scope, hasCut)}
       </Text>
-      <View style={styles.grid}>
+
+      <ScrollView
+        style={styles.gridScroll}
+        contentContainerStyle={styles.grid}
+        showsVerticalScrollIndicator={false}
+        nestedScrollEnabled
+        keyboardShouldPersistTaps="handled">
         {PRESET_CARDS.map((card) => (
           <AutoPresetCard
             key={card.id}
             card={card}
             applied={appliedPresetId === card.id}
             disabled={!hasCut}
+            scoped={scoped}
             onApply={handleApply}
           />
         ))}
-      </View>
+      </ScrollView>
+
+      {placements.length > 0 ? (
+        <View style={styles.stackRow}>
+          <Text style={styles.stackLabel}>Placed</Text>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            nestedScrollEnabled
+            style={styles.stackScroll}
+            contentContainerStyle={styles.stackContent}>
+            {placements.map((placement, index) => (
+              <PlacementChip
+                key={`${placement.presetId}-${placement.startFrame}-${placement.endFrame}-${index}`}
+                index={index}
+                label={
+                  placement.label ||
+                  PRESET_NAME_BY_ID.get(placement.presetId) ||
+                  humanize(placement.presetId)
+                }
+                selected={index === appliedPlacementIndex}
+                disabled={!onPlacementTap}
+                onTap={handlePlacementTap}
+              />
+            ))}
+          </ScrollView>
+        </View>
+      ) : null}
+
       <View style={styles.undoRow}>
-        <Text style={styles.caption}>Changed your mind? Undo takes the whole preset back.</Text>
-        {canUndo && onUndo ? (
-          <Pressable
-            onPress={onUndo}
-            accessibilityRole="button"
-            accessibilityLabel="Undo last change"
-            style={styles.undoButton}>
-            <Ionicons name="arrow-undo-outline" size={16} color={colors.accent} />
-            <Text style={styles.undoText}>Undo</Text>
-          </Pressable>
-        ) : null}
+        <Text style={styles.caption} numberOfLines={1}>
+          {placements.length > 0
+            ? 'Undo takes the last placement back.'
+            : 'Changed your mind? Undo takes the whole preset back.'}
+        </Text>
+        <Pressable
+          disabled={undoDisabled}
+          onPress={handleUndo}
+          accessibilityRole="button"
+          accessibilityLabel="Undo last change"
+          accessibilityState={{ disabled: undoDisabled }}
+          style={({ pressed }) => [
+            styles.undoButton,
+            undoDisabled && styles.undoButtonDisabled,
+            pressed && styles.cardPressed,
+          ]}>
+          <Ionicons
+            name="arrow-undo-outline"
+            size={16}
+            color={undoDisabled ? colors.labelTertiary : colors.accent}
+          />
+          <Text style={[styles.undoText, undoDisabled && styles.undoTextDisabled]}>
+            Undo
+          </Text>
+        </Pressable>
       </View>
     </View>
   );
 });
 
 const styles = StyleSheet.create({
-  wrap: { gap: spacing.md },
-  caption: { fontSize: 13, color: colors.labelSecondary, lineHeight: 18, flexShrink: 1 },
-  grid: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
+  // Fills the fixed-height panel the parent gives it; rows are
+  // fixed, the grid below takes the leftover height.
+  wrap: { flex: 1, minHeight: 0, gap: spacing.sm },
+  scopeDisabled: { opacity: 0.45 },
+  readout: { fontSize: 13, color: colors.labelSecondary, lineHeight: 18 },
+  // The only vertical scroller. flexGrow/flexShrink (auto basis,
+  // not flex: 1's 0 basis) so an unbounded legacy parent sizes
+  // it to content instead of collapsing it to nothing.
+  gridScroll: { flexGrow: 1, flexShrink: 1, minHeight: 0 },
+  grid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+    paddingBottom: spacing.sm,
+  },
   card: {
     width: '48.5%',
     gap: spacing.sm,
@@ -242,6 +499,35 @@ const styles = StyleSheet.create({
     backgroundColor: colors.panel,
   },
   chipText: { fontSize: 11, fontWeight: '600', color: colors.labelSecondary },
+  stackRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
+  stackLabel: { fontSize: 13, fontWeight: '600', color: colors.labelSecondary },
+  stackScroll: { flex: 1, minWidth: 0 },
+  stackContent: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
+  placementChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    minHeight: 32,
+    maxWidth: 220,
+    paddingHorizontal: spacing.md,
+    borderRadius: radius.pill,
+    backgroundColor: colors.elevated,
+    borderWidth: 1,
+    borderColor: 'transparent',
+  },
+  placementChipSelected: {
+    borderColor: colors.accent,
+    backgroundColor: colors.accentDim,
+  },
+  placementOrder: { fontSize: 11, fontWeight: '700', color: colors.labelTertiary },
+  placementLabel: {
+    flexShrink: 1,
+    fontSize: 13,
+    fontWeight: '500',
+    color: colors.labelSecondary,
+  },
+  placementLabelSelected: { color: colors.label, fontWeight: '600' },
+  caption: { fontSize: 13, color: colors.labelSecondary, lineHeight: 18, flexShrink: 1 },
   undoRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.md },
   undoButton: {
     flexDirection: 'row',
@@ -253,5 +539,7 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.hairline,
   },
+  undoButtonDisabled: { opacity: 0.45 },
   undoText: { fontSize: 13, fontWeight: '600', color: colors.accent },
+  undoTextDisabled: { color: colors.labelTertiary },
 });

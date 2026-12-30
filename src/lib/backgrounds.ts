@@ -1926,17 +1926,20 @@ function cloneSourcePayload(
  *
  *  `options.maskEffect` / `options.outlineOnly` are the
  *  segment's per-cut outline fields (EdlSegment.maskEffect /
- *  outlineOnly, forwarded as CutMaskOverride): a maskEffect
- *  config, or outlineOnly true, renders over the EXACT
- *  original room plate — kind 'blurred', blurAmount 0,
- *  dimAmount 0, background untouched — with render = the cut
- *  effect, or the take's effect when maskEffect is absent
- *  (inherit). maskEffect null is explicit none on this cut:
- *  the take's effect is suppressed (plate as resolved, or the
- *  clean original room when outlineOnly). maskEnabled false
- *  suppresses everything, cut effect included. A cut effect
- *  renders even when the take has no plate — outline effects
- *  never need a replacement background.
+ *  outlineOnly, forwarded as CutMaskOverride), decoupled
+ *  2026-12-30: ONLY outlineOnly true forces the EXACT original
+ *  room plate — kind 'blurred', blurAmount 0, dimAmount 0,
+ *  background untouched — with render = the cut effect, or the
+ *  take's effect when maskEffect is absent (inherit). A
+ *  maskEffect config WITHOUT outlineOnly renders over the
+ *  resolved plate (poster/ambient/yours, opacity included),
+ *  replacing the take's effect stack for this cut; with no
+ *  plate to resolve it is a legacy orphan and keeps the
+ *  original room (a forced-mask cut gets the default poster).
+ *  maskEffect null is explicit none on this cut: the take's
+ *  effect is suppressed (plate as resolved, or the clean
+ *  original room when outlineOnly). maskEnabled false
+ *  suppresses everything, cut effect included.
  *
  *  `options.backgroundOpacity` is the segment's per-cut plate
  *  opacity override (EdlSegment.backgroundOpacity): it wins
@@ -1981,7 +1984,9 @@ export function backgroundRequestForTake(
       ? null
       : sanitizePersonRender(options.maskEffect);
   const outlineOnly = options.outlineOnly === true;
-  if (cutEffect || outlineOnly) {
+  // Original-room plate builder: outlineOnly cuts, plus the
+  // legacy-orphan fallback below (cut effect, no plate).
+  const roomPlate = (): CompositeClipBackground => {
     // Exact original-room plate: blurred kind at blur 0 / dim 0
     // is the clip's own frame untouched (native radius 0), so
     // only the outline graphics are added. Mask settings ride
@@ -2024,7 +2029,8 @@ export function backgroundRequestForTake(
       ...cloneSourcePayload(options.cloneTakeId, take?.id, options.takes),
       ...effect,
     };
-  }
+  };
+  if (outlineOnly) return roomPlate();
   let bg = effects.background;
   // Timeline-clip plate: resolve the stored take reference to that
   // take's CURRENT uri (same user-video plate path natively). A
@@ -2037,7 +2043,12 @@ export function backgroundRequestForTake(
     bg?.kind === 'clip' ? clipPlateUri(bg.sourceTakeId, options.takes) : undefined;
   if (bg?.kind === 'clip' && !clipUri) bg = undefined;
   if (!bg) {
-    if (options.maskEnabled !== true) return undefined;
+    if (options.maskEnabled !== true) {
+      // Legacy orphan: a cut effect with no plate and no
+      // outlineOnly keeps the original room rather than
+      // vanishing (or inventing a poster the user never picked).
+      return cutEffect ? roomPlate() : undefined;
+    }
     bg = defaultMaskPosterBackground(mask);
   }
   const entry =
@@ -2133,6 +2144,14 @@ export function backgroundRequestForTake(
       // Per-cut explicit none (maskEffect null, no outlineOnly):
       // the plate stays, the take's effect is suppressed here.
       if (cutEffect === null) return {};
+      // Per-cut effect without outlineOnly: render it OVER this
+      // resolved plate (decoupled — the plate and its opacity
+      // survive), replacing the take's effect stack wholesale.
+      if (cutEffect) {
+        return {
+          render: personRenderPayload(cutEffect) as CompositeClipBackground['render'],
+        };
+      }
       // Layered stack: personEffectPayload collapses a legacy /
       // equivalent one-layer stack to exactly the `render` block
       // above (byte-identical); only a real stack emits

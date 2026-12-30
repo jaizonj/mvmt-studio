@@ -10,7 +10,9 @@ import {
   sanitizeTransitionIn,
   type Edl,
 } from './edl';
+import { isAutoEffectPresetId, type AutoPlacement } from './autoEffects';
 import { sanitizeKeyframeTracks } from './keyframes';
+import { sanitizeVideoEffects } from './videoEffects';
 import { defaultLyricStyle } from './lyrics';
 import type {
   AudioTrack,
@@ -349,6 +351,33 @@ function sanitizeTake(raw: unknown): Take | null {
   return take as unknown as Take;
 }
 
+/** Placement-stack cap at hydration (see sanitizeEdl). */
+const MAX_AUTO_PLACEMENTS = 24;
+
+/**
+ * Untrusted stored Auto placement stack → clean stack, or
+ * undefined when nothing valid survives (absent = legacy).
+ * Entries with an unknown preset or an empty/inverted/non-finite
+ * frame range drop individually — one junk entry never costs
+ * the stack — frames normalise to integers (start floored at 0,
+ * end ceiled, end exclusive, matching autoEffects.ts), and the
+ * stack caps at MAX_AUTO_PLACEMENTS keeping the newest.
+ */
+function sanitizeAutoPlacements(raw: unknown): AutoPlacement[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const placements: AutoPlacement[] = [];
+  for (const entry of raw) {
+    if (!isObj(entry) || !isAutoEffectPresetId(entry.presetId)) continue;
+    if (!isNum(entry.startFrame) || !isNum(entry.endFrame)) continue;
+    const startFrame = Math.max(0, Math.floor(entry.startFrame));
+    const endFrame = Math.ceil(entry.endFrame);
+    if (endFrame <= startFrame) continue;
+    placements.push({ presetId: entry.presetId, startFrame, endFrame });
+  }
+  if (placements.length === 0) return undefined;
+  return placements.slice(-MAX_AUTO_PLACEMENTS);
+}
+
 function sanitizeEdl(raw: unknown): Edl | null {
   if (!isObj(raw) || raw.version !== 1) return null;
   if (!isNum(raw.fps) || raw.fps <= 0) return null;
@@ -425,9 +454,27 @@ function sanitizeEdl(raw: unknown): Edl | null {
     const cloneTakeId = sanitizeCloneTakeId(seg.cloneTakeId);
     if (cloneTakeId) segment.cloneTakeId = cloneTakeId;
     else delete segment.cloneTakeId;
+    // Per-cut video effects: the catalog sanitiser drops unknown
+    // kinds, clamps intensity/params/windows and caps the stack;
+    // absent/junk/empty drops to absent (legacy segments hydrate
+    // byte-identically, an empty stack is never re-saved).
+    // Explicit window offsets clamp into the cut at the next
+    // layout (layoutSegments knows the timeline length).
+    const videoEffects = sanitizeVideoEffects(seg.videoEffects);
+    if (videoEffects.length > 0) segment.videoEffects = videoEffects;
+    else delete segment.videoEffects;
     segments.push(segment);
   }
   const edl: Obj = { ...raw, segments };
+  // Recorded Auto placements: known presets only, integer
+  // non-empty frame ranges, capped at 24 keeping the NEWEST
+  // (later placements win where scopes overlap, and their
+  // segment fields are already applied — dropping the oldest
+  // labels loses nothing renderable). Absent/junk/empty drops
+  // to absent, so a legacy EDL hydrates byte-identically.
+  const autoPlacements = sanitizeAutoPlacements(raw.autoPlacements);
+  if (autoPlacements) edl.autoPlacements = autoPlacements;
+  else delete edl.autoPlacements;
   // Aspect mode: unknown = dropped (reads as 9:16, the historical
   // canvas behaviour); a known mode passes through and the
   // request builder pins the canvas to its export resolution.

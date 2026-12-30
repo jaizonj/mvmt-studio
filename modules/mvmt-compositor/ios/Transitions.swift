@@ -29,6 +29,12 @@ import Vision
 // pair crossfades (or, when both clips share one background, a
 // single background on the composition clock runs unbroken under
 // the whole window — no restart, no geometric transform).
+// Per-clip video effects are whole-frame: body spans and
+// non-continuity blends effect the staged composite, and a
+// continuity window effects the foreground-over-plate composite
+// AFTER the split blend (renderTransition) — never the split
+// foreground alone over a clean plate, which popped against the
+// effected body frame at both window edges.
 //
 // LEGACY PRESERVATION: plain 'dip' and 'crossfade' (black, no
 // hold, gamma 1, linear easing, no colour) with no background on
@@ -628,8 +634,35 @@ enum MvmtTransitionKind: String {
   case filmStrip = "film-strip"
   case sprayStencil = "spray-stencil"
   case echoStepPrint = "echo-step-print"
+  // 2026-12-29 set (TransitionCreative.swift): whole-frame GPU
+  // effects over the staged pair. None of these reads a person
+  // mask, so none is in needsPersonMask below — staging them
+  // never forces Vision / a precomputed matte.
+  case clockWipe = "clock-wipe"
+  case blinds
+  case checkerboard
+  case heartWipe = "heart-wipe"
+  case starWipe = "star-wipe"
+  case diagonalSlide = "diagonal-slide"
+  case stretchSqueeze = "stretch-squeeze"
+  case roll
+  case bounceDrop = "bounce-drop"
+  case swing
+  case doorSplit = "door-split"
+  case zoomRotate = "zoom-rotate"
+  case tvOff = "tv-off"
+  case confettiBurst = "confetti-burst"
+  case bokehDissolve = "bokeh-dissolve"
+  case smokeDissolve = "smoke-dissolve"
+  case ripple
+  case fisheyeWarp = "fisheye-warp"
+  case cubeFold = "cube-fold"
+  case gradientBlurWipe = "gradient-blur-wipe"
 
   /// The creative subset, delegated to CreativeTransitionEngine.
+  /// Raw values are shared with CreativeTransitionKind, so every
+  /// creative case above (incl. the 2026-12-29 whole-frame set)
+  /// maps by rawValue with no per-kind table to drift.
   var creativeKind: CreativeTransitionKind? {
     CreativeTransitionKind(rawValue: rawValue)
   }
@@ -709,19 +742,26 @@ enum MvmtTransitionKind: String {
   /// fallback (transitionInKind). Returns the kind only when the
   /// boundary must render on the GPU core path — a non-legacy
   /// kind, or a legacy kind whose neighbours carry a background /
-  /// continuity / jump-cut (stage order, see header). Plain
-  /// dip/crossfade returns nil and keeps its opacity ramps.
+  /// video effects / continuity / jump-cut (stage order, see
+  /// header: a ramp blends raw frames, so it can express neither
+  /// the mask/background stage nor a per-clip video effect, and
+  /// staging an effect clip under a dip ramp would swallow the
+  /// ramp). Plain dip/crossfade returns nil and keeps its
+  /// opacity ramps.
   static func gpuKind(
     styleKind: String?, legacyKind: String?,
     outgoingHasBackground: Bool, incomingHasBackground: Bool,
     backgroundContinuityStable: Bool, locationJumpCut: Bool,
-    needsGpuParams: Bool = false
+    needsGpuParams: Bool = false,
+    outgoingHasVideoEffects: Bool = false,
+    incomingHasVideoEffects: Bool = false
   ) -> MvmtTransitionKind? {
     guard let raw = styleKind ?? legacyKind,
       let kind = MvmtTransitionKind(bridgeValue: raw)
     else { return nil }
     if !kind.isLegacyRampKind { return kind }
     if outgoingHasBackground || incomingHasBackground
+      || outgoingHasVideoEffects || incomingHasVideoEffects
       || backgroundContinuityStable || locationJumpCut
       || needsGpuParams
     {
@@ -805,6 +845,20 @@ struct MvmtClipLayerDescriptor {
   var takeId: String = ""
   var sourceStartSeconds: Double = 0
   var speed: Double = 1
+  /// Per-clip whole-frame video effects (VideoEffects.swift),
+  /// parsed by the builder from the clip's bridge `videoEffects`
+  /// and applied to this clip's staged composite in stageClip —
+  /// on body spans and before any non-continuity blend. A
+  /// continuity window instead applies them after its
+  /// foreground-over-plate composite (renderTransition), so the
+  /// plate is effected exactly as it is in the body spans. They ride
+  /// INSIDE this descriptor, so they inherit its transport for
+  /// free: mvmtSingleClip / mvmtCoreTransition on the instruction
+  /// (carriedCopy in MvmtCompositorModule.swift, copy AND
+  /// mutableCopy) and the preview span registry's fallback copy
+  /// of those same descriptors. No separate instruction field,
+  /// no global slot. Empty = no effects, historical path.
+  var videoEffects: [MvmtVideoEffectSpec] = []
 }
 
 /// One boundary's GPU transition, spanning [start, end] =
@@ -1128,7 +1182,16 @@ final class MvmtTransitionRenderer {
   private struct CachedLiveMask {
     var image: CIImage?
     var coverage: Double
+    /// When this entry was stored. NEGATIVE entries (image
+    /// nil) expire after `liveNegativeTTLSeconds`: a transient
+    /// Vision failure / momentarily-missed person must not pin
+    /// that source bucket unmasked for the renderer's lifetime.
+    /// Positive entries are a deterministic function of the
+    /// source frame and do not expire.
+    var storedAt = Date()
   }
+  /// Negative live-mask TTL (aligns with the plate-miss TTL).
+  static let liveNegativeTTLSeconds = 5.0
   /// Per-instance byte budgets (see MvmtByteCache): live
   /// compositors are few (preview + export), and the memory-
   /// warning purge reaches every registered instance below.
@@ -1137,15 +1200,24 @@ final class MvmtTransitionRenderer {
   /// true while the live matte is trusted. Enter unmasked below
   /// `maskCoverageFloor`, re-enter masked above
   /// `maskCoverageRecover` — the band between keeps the previous
-  /// decision, so a borderline matte cannot flicker. Live is the
-  /// interim preview path only (export gates on precomputed
-  /// masks, whose guard is a deterministic function of source
-  /// time), so this state cannot break preview/export parity.
+  /// decision, so a borderline matte cannot flicker. Live is
+  /// the interim path while a cache prepares (export gates on
+  /// precomputed masks, whose guard is a deterministic
+  /// function of source time) and the fallback when a present
+  /// cache fails to DECODE (precomputedMask); a healthy cache
+  /// — including a valid empty matte, which stages plate-only
+  /// with no live churn — never reaches this state. Reset in
+  /// purgeCaches so stale distrust cannot outlive its matte.
   private var liveMaskTrustedByTake: [String: Bool] = [:]
   /// Coverage (mean matte alpha) below which a matte is treated
-  /// as no-person: 0.3% of frame is a sliver, not a performer —
-  /// an all-zero/near-zero matte would erase them, so the stage
-  /// degrades to the unmasked frame instead.
+  /// as no-person: 0.3% of frame is a sliver, not a performer.
+  /// What that means depends on the matte's provenance: a valid
+  /// PRECOMPUTED matte under the floor (with smoothed coverage
+  /// also low) is believed — nobody there, plate-only stage; a
+  /// LIVE interim matte under the floor is distrusted instead
+  /// (fast Vision false negatives must not erase a performer
+  /// while the cache prepares), so live degrades to the
+  /// unmasked frame via the hysteresis above.
   static let maskCoverageFloor = 0.003
   /// Smoothed (±0.2 s) coverage must also be under this for the
   /// precomputed guard to trip — sustained absence, not a dip.
@@ -1234,6 +1306,11 @@ final class MvmtTransitionRenderer {
     backgroundImageCache.purge()
     videoFrameCache.purge()
     cacheLock.lock()
+    // Hysteresis state must not outlive the caches it judged:
+    // a take left "untrusted" by a purged live matte would
+    // otherwise stay unmasked until coverage cleared the
+    // higher recover threshold on some later frame.
+    liveMaskTrustedByTake.removeAll()
     cloneMetaCache.removeAll()
     // Dropping the references is enough: a generator / pool
     // buffer a render is holding right now stays alive on its
@@ -1530,11 +1607,83 @@ final class MvmtTransitionRenderer {
     var matte: CIImage? = nil
   }
 
-  /// `side` is 0 for the outgoing/single clip, 1 for the incoming
-  /// clip of a transition. It selects the per-side filter slots /
-  /// refiner instances so the two staged clips in one frame graph
-  /// never share a CIFilter instance (masking QA P0-4).
+  /// Stage one clip, then apply its whole-frame video effects
+  /// (VideoEffects.swift) to the staged composite. Body spans
+  /// (renderGuarded's single clip), transition endpoints, a
+  /// degraded one-sided window, and both sides of a
+  /// non-continuity blend all read that effected `composited`,
+  /// so an effect can never show in the body and vanish inside
+  /// a transition window, in preview or export. The ONE
+  /// exception is a continuity window's interior pair:
+  /// renderTransition passes applyVideoEffects=false, blends
+  /// the uneffected split foregrounds over the plate, and only
+  /// then effects the finished foreground-over-plate composite
+  /// (crossfading the two clips' effect lists by progress).
+  /// Effecting the split foreground alone left the plate clean
+  /// inside the window while the body spans effect plate +
+  /// person together — a visible pop at both edges for any
+  /// colour/blur/grain/shake effect.
+  ///
+  /// Pipeline order: mask/background stage FIRST, video effects
+  /// over the finished staged frame, transition blend after, Look
+  /// grade last (the compositor grades the core image). Effects
+  /// land on `composited` only; `foreground` is the uneffected
+  /// premultiplied person layer the continuity blend reads.
+  /// `original` / `matte` are never effected: compare Original is
+  /// the raw frame by definition, and split compare's right half
+  /// is the effected composite. Original/matte compare frames
+  /// never read `composited`, so effects are skipped outright
+  /// there rather than building a graph nobody renders.
+  ///
+  /// Clip-local time is composition seconds minus the segment
+  /// start, UNCLAMPED: inside a transition window the incoming
+  /// head reads negative local time and the outgoing tail
+  /// extension reads past the segment end, which is exactly the
+  /// window semantics VideoEffects.swift defines (sustained
+  /// effects identity outside their window, entrance/exit holds
+  /// clamp) — clamping here would restart/freeze an effect at
+  /// the window edge instead of letting it ride through.
   private func stageClip(
+    _ clip: MvmtClipLayerDescriptor,
+    request: AVAsynchronousVideoCompositionRequest,
+    seconds: Double,
+    extent: CGRect,
+    splitForeground: Bool,
+    needsMask: Bool,
+    side: Int,
+    forExport: Bool = false,
+    tier: PreviewQualityTier = .full,
+    compare: MvmtPreviewCompareSnapshot = .off,
+    morph: MvmtPosterMorphSnapshot = MvmtPosterMorphSnapshot(),
+    applyVideoEffects: Bool = true
+  ) -> StagedClip? {
+    guard
+      var staged = stageClipMaskBackground(
+        clip, request: request, seconds: seconds, extent: extent,
+        splitForeground: splitForeground, needsMask: needsMask,
+        side: side, forExport: forExport, tier: tier,
+        compare: compare, morph: morph)
+    else { return nil }
+    guard applyVideoEffects, !clip.videoEffects.isEmpty,
+      compare.mode != .original, compare.mode != .matte
+    else { return staged }
+    let clipLocalSeconds = seconds - clip.clipStartSeconds
+    // ciContext nil: apply() returns a lazy graph and the caller
+    // (LookVideoCompositor) renders it — see VideoEffects.swift.
+    staged.composited = MvmtVideoEffects.apply(
+      staged.composited, effects: clip.videoEffects,
+      clipLocalTime: clipLocalSeconds, canvasSize: extent.size,
+      ciContext: nil)
+    return staged
+  }
+
+  /// The mask/background stage proper (stageClip above wraps it
+  /// with video effects). `side` is 0 for the outgoing/single
+  /// clip, 1 for the incoming clip of a transition. It selects
+  /// the per-side filter slots / refiner instances so the two
+  /// staged clips in one frame graph never share a CIFilter
+  /// instance (masking QA P0-4).
+  private func stageClipMaskBackground(
     _ clip: MvmtClipLayerDescriptor,
     request: AVAsynchronousVideoCompositionRequest,
     seconds: Double,
@@ -1608,6 +1757,17 @@ final class MvmtTransitionRenderer {
     /// True when `mask` is the precomputed HQ matte (not the
     /// fast live interim): gates MaskEdgeParams.fineDetail.
     var maskFromCache = false
+    /// True only for a VALID precomputed matte whose coverage
+    /// guard tripped: the bake decoded fine and found nobody
+    /// there (sustained near-zero). Distinct from every failure
+    /// spelling (no cache / decode failure / live miss), which
+    /// keeps the historical raw-frame fallback below. A nobody
+    /// frame stages as plate-only (background set) or an empty
+    /// split foreground over the raw frame (no background) —
+    /// never the raw room behind a replacement background, and
+    /// never live-Vision churn / provider invalidation for a
+    /// matte that is telling the truth.
+    var maskNobodyThere = false
     if wantsMask {
       // Precomputed masks first (PersonMaskEngine: offline
       // segmentation, temporally stabilised, cached — preview
@@ -1624,14 +1784,23 @@ final class MvmtTransitionRenderer {
         sourceExtent: source.extent, ciTransform: ciTransform, extent: extent,
         cropToExtent: !placementRecovers)
       if precomputed.cachePresent {
-        // Cache present but guard-tripped (sustained near-zero
-        // coverage): mask stays nil and the stage degrades to
-        // the unmasked frame — never fall through to live Vision,
-        // which would reintroduce the parity/perf hole the
-        // prepare gate closed.
+        // Authoritative cache answer: a person matte, or
+        // nobodyThere (valid empty matte — mask stays nil and
+        // the stage below shows the plate, not the raw room).
         mask = precomputed.mask
         maskFromCache = precomputed.mask != nil
+        maskNobodyThere = precomputed.nobodyThere
       } else {
+        // No cache, OR a present-but-unusable one (maskImage
+        // nil / decode failure — precomputedMask invalidates
+        // that provider): live segmentation serves instead of
+        // silently rendering unmasked behind a broken matte
+        // forever. A coverage-guard trip is NOT in this branch:
+        // a decoded matte that found nobody is believed (see
+        // precomputedMask), so an empty room pays no live
+        // Vision and never invalidates its own cache.
+        // Same code path in preview and export; export's
+        // prepare gate means a healthy cache is the norm there.
         mask = personMask(
           buffer: buffer, clip: clip, seconds: seconds,
           sourceExtent: source.extent, ciTransform: ciTransform, extent: extent,
@@ -1640,6 +1809,17 @@ final class MvmtTransitionRenderer {
     }
 
     guard var background = clip.background else {
+      if maskNobodyThere {
+        // No plate to show: the raw frame IS the background.
+        // The split foreground is empty (transparent), so a
+        // continuity blend crossfades the rooms/plates with no
+        // phantom opaque person layer; composited is the frame
+        // body spans and masked-kind fallbacks read.
+        return StagedClip(
+          foreground: CIImage(color: .clear).cropped(to: extent),
+          background: frame, composited: frame, mask: nil,
+          original: frame)
+      }
       if splitForeground, let mask {
         let foreground = alphaMasked(
           frame, mask: mask, extent: extent, slot: "alphaMask|\(slot)")
@@ -1654,10 +1834,16 @@ final class MvmtTransitionRenderer {
         matte: compareMatte(mask, compare: compare, extent: extent, slot: slot))
     }
 
-    // Background set but no usable person mask (Vision failed /
-    // no person): show the raw frame rather than cutting a
-    // hole in the subject.
-    if mask == nil {
+    // Background set but no person mask from a FAILURE (no
+    // cache and live Vision failed/missed, or a decode failure
+    // whose live fallback also missed): show the raw frame
+    // rather than cutting a hole in a subject who may well be
+    // there. maskNobodyThere is the opposite case — a valid
+    // matte proved nobody is there — so it falls through to
+    // plate construction and returns plate-only below: the
+    // replacement background stays up with nobody in front of
+    // it instead of the raw room flashing back.
+    if mask == nil, !maskNobodyThere {
       return StagedClip(
         foreground: frame, background: frame, composited: frame, mask: nil,
         original: frame)
@@ -1711,6 +1897,26 @@ final class MvmtTransitionRenderer {
       plate = alphaScaled(
         plate, factor: backgroundOpacity, slot: "bgOpacity|\(slot)")
         .composited(over: frame).cropped(to: extent)
+    }
+    if maskNobodyThere {
+      // Plate-only stage: foreground empty, background and
+      // composited are the plate exactly as built above
+      // (keyframed poster values, morph, plate clock and
+      // backgroundOpacity-over-frame all applied — the same
+      // background a present person would stand in front of).
+      // No subject colour match, contact shadow, refiner or
+      // person-effect/outline decor runs on a near-zero matte:
+      // levels/dilation would amplify a sliver into a ghost.
+      // Outline-only cuts are preserved by construction —
+      // their plate is the exact original frame (blurred kind,
+      // blur 0 + dim 0), so plate-only IS the untouched room
+      // with no outline, as before. mask stays nil so masked
+      // transition kinds take their whole-frame fallback over
+      // the plate and compare Matte shows black.
+      return StagedClip(
+        foreground: CIImage(color: .clear).cropped(to: extent),
+        background: plate, composited: plate, mask: nil,
+        original: frame)
     }
     // Pro compositing match (CompositeMatch.swift): plate
     // statistics (16x16 downsample, cached per plate identity
@@ -2106,12 +2312,26 @@ final class MvmtTransitionRenderer {
   // MARK: Person mask (precomputed cache first, live fallback)
 
   /// Mask from the precomputed per-take cache (PersonMaskEngine)
-  /// in canvas space. `cachePresent` distinguishes "no complete
-  /// cache for the clip's recipe" (caller falls back to live
-  /// segmentation while preparation runs) from "cache present
-  /// but the no-person guard tripped" (mask nil, caller degrades
-  /// to the unmasked frame — an all-zero matte must never erase
-  /// the performer, masking critic P1-6). Mask time is take-local
+  /// in canvas space. Three outcomes, kept distinct because
+  /// they need opposite handling (masking critic P1):
+  ///  - person matte served: (mask, cachePresent, !nobodyThere)
+  ///  - VALID matte, coverage guard tripped (decoded fine,
+  ///    sustained near-zero current AND smoothed): nobody is
+  ///    there. (nil, cachePresent, nobodyThere) — the caller
+  ///    stages plate-only. NO invalidation (the cache is
+  ///    healthy; invalidating it made every empty frame drop
+  ///    the provider, churn live Vision, and flash the raw
+  ///    room behind the replacement background) and NO live
+  ///    arbitration.
+  ///  - no complete cache, or maskImage/decode failure:
+  ///    (nil, !cachePresent, !nobodyThere) — the caller falls
+  ///    through to live segmentation, and a present-but-broken
+  ///    provider is invalidated so it cannot pin the clip
+  ///    silently unmasked.
+  /// The guard's sustained (current + ±0.2 s smoothed) shape is
+  /// what makes believing it safe: a one-frame dip never trips
+  /// it, and the HQ bake is the same matte export's prepare
+  /// gate vouched for. Mask time is take-local
   /// source time — the same expression that picks the video
   /// frame, so trim/speed/shuffle and transition head/extension
   /// frames all stay in sync.
@@ -2124,18 +2344,33 @@ final class MvmtTransitionRenderer {
     // False when person placement may recover the aspect-fill
     // crop: the caller crops after placement instead.
     cropToExtent: Bool = true
-  ) -> (mask: CIImage?, cachePresent: Bool) {
+  ) -> (mask: CIImage?, cachePresent: Bool, nobodyThere: Bool) {
     guard !clip.takeUri.isEmpty, sourceExtent.width > 0, sourceExtent.height > 0
-    else { return (nil, false) }
+    else { return (nil, false, false) }
     let background = clip.background
+    let maskFps = background?.maskFps ?? PersonMaskEngine.defaultFps
+    let maskQuality = background?.maskQuality ?? PersonMaskEngine.defaultQuality
+    let maskShortEdge = background?.maskShortEdge
+      ?? Double(PersonMaskEngine.maskShortEdge)
     guard
       let provider = PersonMaskEngine.provider(
         takeUri: clip.takeUri, takeId: clip.takeId,
-        fps: background?.maskFps ?? PersonMaskEngine.defaultFps,
-        quality: background?.maskQuality ?? PersonMaskEngine.defaultQuality,
-        maskShortEdge: background?.maskShortEdge
-          ?? Double(PersonMaskEngine.maskShortEdge))
-    else { return (nil, false) }
+        fps: maskFps, quality: maskQuality,
+        maskShortEdge: maskShortEdge)
+    else { return (nil, false, false) }
+    // Present-but-broken cache (decode failure only — the
+    // coverage guard below never reaches here): drop the
+    // provider (short miss TTL inside the engine bounds disk
+    // rechecks) and report cachePresent=false so the caller
+    // serves the live matte instead of silently unmasked
+    // forever.
+    func unusable() -> (mask: CIImage?, cachePresent: Bool, nobodyThere: Bool) {
+      PersonMaskEngine.invalidateProvider(
+        takeUri: clip.takeUri, takeId: clip.takeId,
+        fps: maskFps, quality: maskQuality,
+        maskShortEdge: maskShortEdge)
+      return (nil, false, false)
+    }
     let sourceTime = PersonMaskEngine.sourceTime(
       segmentSourceStart: clip.sourceStartSeconds,
       compositionTime: seconds,
@@ -2145,16 +2380,25 @@ final class MvmtTransitionRenderer {
       rawMask.extent.width.isFinite, rawMask.extent.height.isFinite,
       rawMask.extent.width > 0, rawMask.extent.height > 0,
       rawMask.extent.width <= 8192, rawMask.extent.height <= 8192
-    else { return (nil, true) }
-    // No-person guard: sustained near-zero coverage (current AND
-    // ±0.2 s smoothed — the smoothing is the hysteresis, a pure
-    // function of source time) means Vision found nobody; using
-    // the matte would erase whoever is actually there.
+    else { return unusable() }
+    // No-person guard: sustained near-zero coverage (current
+    // AND ±0.2 s smoothed — the smoothing is the hysteresis, a
+    // pure function of source time) on a matte that decoded
+    // fine means nobody is there. Believe it: mask nil +
+    // nobodyThere, provider left intact, no live fallback.
+    // (The old spelling routed this through unusable() —
+    // invalidate + live Vision on every empty frame, then the
+    // raw room when live also found nobody, so the background
+    // replacement vanished exactly when the performer stepped
+    // out. A genuinely poisoned all-zero bake now shows the
+    // plate with nobody in front of it rather than the room;
+    // that is the prepare gate's / bake's failure to surface,
+    // not something per-frame live churn can repair.)
     let coverage = provider.coverage(atSourceTime: sourceTime)
     if coverage.current < Self.maskCoverageFloor,
       coverage.smoothed < Self.maskCoverageSmoothedFloor
     {
-      return (nil, true)
+      return (nil, true, true)
     }
     // Stored mask is raw-source coordinates at stored size:
     // scale onto the source extent, then ride the frame's
@@ -2164,7 +2408,7 @@ final class MvmtTransitionRenderer {
         scaleX: sourceExtent.width / rawMask.extent.width,
         y: sourceExtent.height / rawMask.extent.height))
     let placedMask = atSource.transformed(by: ciTransform)
-    return (cropToExtent ? placedMask.cropped(to: extent) : placedMask, true)
+    return (cropToExtent ? placedMask.cropped(to: extent) : placedMask, true, false)
   }
 
   /// Clone-from-another-take subject (clone person modes):
@@ -2182,10 +2426,16 @@ final class MvmtTransitionRenderer {
   /// matte rides the same ciTransform as the raw frame and
   /// the two stay registered at any orientation. Decoded
   /// frames cache per bucket in videoFrameCache; asset
-  /// metadata caches per URI. Any failure — missing/self
-  /// reference, undecodable file, no mask cache, no-person
-  /// guard — returns nil and the clone modes duplicate the
-  /// clip's own person instead. Never black, never a hole.
+  /// metadata caches per URI. Any FAILURE — missing/self
+  /// reference, undecodable file, no mask cache, matte decode
+  /// failure — returns nil and the clone modes duplicate the
+  /// clip's own person instead. A VALID clone matte tripping
+  /// the no-person coverage guard is not a failure: nobody is
+  /// in the clone take at this moment, so it returns an empty
+  /// subject (clear foreground, black mask) and the clone
+  /// copies render invisible — no provider invalidation, no
+  /// own-person substitution for a person who is not there.
+  /// Never black, never a hole.
   private func cloneTakeSubject(
     clip: MvmtClipLayerDescriptor,
     background: CompositeClipBackgroundRecord,
@@ -2252,17 +2502,40 @@ final class MvmtTransitionRenderer {
       let provider = PersonMaskEngine.provider(
         takeUri: cloneUri, takeId: cloneTakeId,
         fps: background.maskFps, quality: background.maskQuality,
-        maskShortEdge: background.maskShortEdge),
-      let rawMask = provider.maskImage(atSourceTime: sample),
+        maskShortEdge: background.maskShortEdge)
+    else { return nil }
+    // Present-but-broken clone matte (decode failure only):
+    // invalidate like the main stage does, so a broken clone
+    // cache cannot silently pin the clone modes to own-person
+    // copies forever; own-person copies still serve this
+    // frame. The coverage guard below never reaches here.
+    func unusableClone() -> (foreground: CIImage, mask: CIImage)? {
+      PersonMaskEngine.invalidateProvider(
+        takeUri: cloneUri, takeId: cloneTakeId,
+        fps: background.maskFps, quality: background.maskQuality,
+        maskShortEdge: background.maskShortEdge)
+      return nil
+    }
+    guard let rawMask = provider.maskImage(atSourceTime: sample),
       rawMask.extent.width.isFinite, rawMask.extent.height.isFinite,
       rawMask.extent.width > 0, rawMask.extent.height > 0,
       rawMask.extent.width <= 8192, rawMask.extent.height <= 8192
-    else { return nil }
+    else { return unusableClone() }
+    // Valid matte, nobody in the clone take right now: empty
+    // subject, provider intact, and no frame decode (the
+    // matte-first order above already saved it). The black
+    // mask is the signal PosterStencil's stagedClone reads —
+    // refined alpha stays zero, centroid falls back to the
+    // own centre, and every clone copy composites invisible
+    // while the clip's own person keeps their slot. Returning
+    // nil here would substitute own-person copies instead.
     let coverage = provider.coverage(atSourceTime: sample)
     if coverage.current < Self.maskCoverageFloor,
       coverage.smoothed < Self.maskCoverageSmoothedFloor
     {
-      return nil
+      return (
+        CIImage(color: .clear).cropped(to: extent),
+        CIImage(color: .black).cropped(to: extent))
     }
 
     // Placed frame, cached per bucket + canvas size. Decode
@@ -2419,10 +2692,17 @@ final class MvmtTransitionRenderer {
       + "|\(Int(extent.minX)),\(Int(extent.minY)),\(Int(extent.width))x\(Int(extent.height))"
       + "|\(t.a),\(t.b),\(t.c),\(t.d),\(t.tx),\(t.ty)"
       + (cropToExtent ? "" : "|uncropped")
-    if let cached = maskCache.get(key) {
-      // Negative entries (no person found) return nil without
-      // re-running Vision; positive entries still pass the
-      // no-person hysteresis for this take.
+    // Negative entries (no person found / Vision failed)
+    // return nil without re-running Vision — but only within
+    // their TTL; an expired negative misses here and re-runs
+    // Vision below (overwriting the entry), so a transient
+    // failure cannot pin this bucket unmasked forever.
+    // Positive entries still pass the no-person hysteresis.
+    if let cached = maskCache.get(key),
+      cached.image != nil
+        || Date().timeIntervalSince(cached.storedAt)
+          <= Self.liveNegativeTTLSeconds
+    {
       guard let image = cached.image else { return nil }
       return liveMaskTrusted(takeId: clip.takeId, coverage: cached.coverage)
         ? image : nil
@@ -3279,22 +3559,57 @@ final class MvmtTransitionRenderer {
         return applyCompare(needed, compare: compare, extent: extent)
       }
     }
+    // Continuity interior: stage both sides WITHOUT video
+    // effects — they are applied once, after the foreground-
+    // over-plate composite below, matching the body spans
+    // (whole effected frame). Non-continuity blends read each
+    // side's effected composited, as before. Endpoints above
+    // keep the effected single-side stage, which is exactly
+    // the limit the interior composite approaches.
     let outgoing = stageClip(
       transition.outgoing, request: request, seconds: seconds,
       extent: extent, splitForeground: continuity,
       needsMask: boundaryNeedsMask || transition.outgoing.background != nil, side: 0,
-      forExport: forExport, tier: tier, compare: compare, morph: morph)
+      forExport: forExport, tier: tier, compare: compare, morph: morph,
+      applyVideoEffects: !continuity)
     let incoming = stageClip(
       transition.incoming, request: request, seconds: seconds,
       extent: extent, splitForeground: continuity,
       needsMask: boundaryNeedsMask || transition.incoming.background != nil, side: 1,
-      forExport: forExport, tier: tier, compare: compare, morph: morph)
+      forExport: forExport, tier: tier, compare: compare, morph: morph,
+      applyVideoEffects: !continuity)
     // A missing side (no pre/post-roll footage) degrades to the
     // side that exists — the boundary reads as a cut at the
-    // window edge instead of a hole.
+    // window edge instead of a hole. A continuity pair staged
+    // uneffected above, so the surviving side's effects land
+    // here (whole composite, as its body span reads) instead
+    // of popping off for the degraded window; non-continuity
+    // sides already carry theirs from stageClip.
     guard let outgoing, let incoming else {
-      guard let only = outgoing ?? incoming else { return nil }
-      return applyCompare(only, compare: compare, extent: extent)
+      func degraded(
+        _ staged: StagedClip, _ clip: MvmtClipLayerDescriptor
+      ) -> StagedClip {
+        var result = staged
+        guard continuity, !clip.videoEffects.isEmpty,
+          compare.mode != .original, compare.mode != .matte
+        else { return result }
+        result.composited = MvmtVideoEffects.apply(
+          result.composited, effects: clip.videoEffects,
+          clipLocalTime: seconds - clip.clipStartSeconds,
+          canvasSize: extent.size, ciContext: nil)
+        return result
+      }
+      if let outgoing {
+        return applyCompare(
+          degraded(outgoing, transition.outgoing),
+          compare: compare, extent: extent)
+      }
+      if let incoming {
+        return applyCompare(
+          degraded(incoming, transition.incoming),
+          compare: compare, extent: extent)
+      }
+      return nil
     }
 
     // Preview compare inside a transition window. The composite
@@ -3379,7 +3694,57 @@ final class MvmtTransitionRenderer {
           outgoing.background, incoming.background, progress: p, extent: extent,
           slot: "plate")
       }
-      let composited = foreground.composited(over: plate).cropped(to: extent)
+      var composited = foreground.composited(over: plate).cropped(to: extent)
+      // Video effects AFTER the foreground-over-plate
+      // composite (see stageClip): the body spans effect
+      // plate + person together, so the window must too, or
+      // the plate pops clean at both edges. Both clips'
+      // effect lists are applied to the SAME finished
+      // composite — each at its own unclamped clip-local time,
+      // exactly as its body span reads — and crossfaded by
+      // progress: p→0 is the outgoing body frame, p→1 the
+      // incoming one, a one-sided effect fades in/out across
+      // the window instead of snapping on the person only, and
+      // the common same-preset-both-sides case keeps the plate
+      // effected throughout (two effect graphs + one crossfade,
+      // continuity-with-effects windows only; no effects on
+      // either side adds no graph node). background-only
+      // hard-cuts the performer at the midpoint, so its effect
+      // mix steps there too rather than pre-blending the
+      // incoming effect over the outgoing performer.
+      // Original/matte compare returned above, so split
+      // compare's right half is this effected composite.
+      let outgoingEffects = transition.outgoing.videoEffects
+      let incomingEffects = transition.incoming.videoEffects
+      if !outgoingEffects.isEmpty || !incomingEffects.isEmpty {
+        let effectMix: Double =
+          transition.backgroundMode == "background-only"
+          ? (seconds < (transition.startSeconds + transition.endSeconds) / 2
+            ? 0 : 1)
+          : p
+        func effected(_ effects: [MvmtVideoEffectSpec], clipStart: Double) -> CIImage {
+          effects.isEmpty
+            ? composited
+            : MvmtVideoEffects.apply(
+              composited, effects: effects,
+              clipLocalTime: seconds - clipStart,
+              canvasSize: extent.size, ciContext: nil)
+        }
+        if effectMix <= 0 {
+          composited = effected(
+            outgoingEffects, clipStart: transition.outgoing.clipStartSeconds)
+        } else if effectMix >= 1 {
+          composited = effected(
+            incomingEffects, clipStart: transition.incoming.clipStartSeconds)
+        } else {
+          composited = crossfade(
+            effected(
+              outgoingEffects, clipStart: transition.outgoing.clipStartSeconds),
+            effected(
+              incomingEffects, clipStart: transition.incoming.clipStartSeconds),
+            progress: effectMix, extent: extent, slot: "continuityEffects")
+        }
+      }
       return splitCompareIfNeeded(
         composited, outgoing: outgoing, incoming: incoming,
         progress: p, compare: compare, extent: extent)
@@ -3949,7 +4314,12 @@ final class MvmtTransitionRenderer {
       .cloneSplit, .insetZoom, .silhouette, .photoPolaroid,
       .photoStamp, .photoStack, .tornPaper, .stickerPeel,
       .chalkSketch, .inkSplash, .halftoneDissolve, .neonTrace,
-      .mirrorShard, .filmStrip, .sprayStencil, .echoStepPrint:
+      .mirrorShard, .filmStrip, .sprayStencil, .echoStepPrint,
+      .clockWipe, .blinds, .checkerboard, .heartWipe, .starWipe,
+      .diagonalSlide, .stretchSqueeze, .roll, .bounceDrop, .swing,
+      .doorSplit, .zoomRotate, .tvOff, .confettiBurst,
+      .bokehDissolve, .smokeDissolve, .ripple, .fisheyeWarp,
+      .cubeFold, .gradientBlurWipe:
       // Unreachable: delegated above. Crossfade is the defined
       // fallback if that ever changes.
       return crossfade(out, inc, progress: p, extent: extent)

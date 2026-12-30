@@ -1,10 +1,12 @@
 import {
   layoutSegments,
+  sanitizeSegmentVideoEffects,
   segmentSpeed,
   segmentTimelineDurationFrames,
   type Edl,
   type EdlSegment,
 } from './edl';
+import type { VideoEffectInstance } from './videoEffects';
 
 /**
  * Edit Modes Stage 2 — rhythm modes (docs/EDIT-MODES.md §3).
@@ -42,6 +44,17 @@ import {
  *   round-robin leaves it on its original take — a piece handed
  *   to a different take inherits that take's plate state, since
  *   the override was chosen against the original take's.
+ * - Per-cut video effects (`videoEffects`, whole-frame) likewise
+ *   survive every re-cut: each piece/loop copy gets its own copy
+ *   of the stack (they render on any take, so fast-cut pieces
+ *   keep them even when reassigned), with an explicit window
+ *   offset shifted by the piece's position in the original cut
+ *   and clamped into the piece — a window that started before
+ *   the piece replays from the piece start, one starting after
+ *   it lands on the piece's last frame rather than vanishing.
+ *   Anchor-default windows (no explicit offset) copy verbatim
+ *   and re-anchor per piece (a fade-in replays per fast-cut
+ *   piece / loop play — that is the mode's rhythm).
  */
 
 export type RhythmModeId = 'fast-cuts' | 'fast-slow-fast' | 'repeat' | 'stutter';
@@ -136,7 +149,37 @@ type Partial = {
   outlineOnly?: boolean;
   backgroundOpacity?: number;
   cloneTakeId?: string;
+  videoEffects?: VideoEffectInstance[];
 };
+
+/**
+ * A piece's copy of a cut's video-effects stack: sanitised fresh
+ * copy, explicit window offsets shifted by the piece's timeline
+ * offset inside the original cut and clamped into the piece
+ * (see the header). Undefined when the cut carries no effects,
+ * so pieces of an untouched cut store exactly what they always
+ * did.
+ */
+function videoEffectsForPiece(
+  effects: VideoEffectInstance[] | undefined,
+  pieceTimelineOffsetFrames: number,
+  pieceTimelineFrames: number,
+): VideoEffectInstance[] | undefined {
+  const clean = sanitizeSegmentVideoEffects(effects);
+  if (!clean) return undefined;
+  const maxOffset = Math.max(0, Math.floor(pieceTimelineFrames) - 1);
+  return clean.map((effect) =>
+    effect.startOffsetFrames !== undefined
+      ? {
+          ...effect,
+          startOffsetFrames: Math.min(
+            maxOffset,
+            Math.max(0, effect.startOffsetFrames - pieceTimelineOffsetFrames),
+          ),
+        }
+      : effect,
+  );
+}
 
 function partialOf(s: EdlSegment): Partial {
   return {
@@ -156,6 +199,11 @@ function partialOf(s: EdlSegment): Partial {
     ...(s.outlineOnly ? { outlineOnly: true } : {}),
     ...(s.backgroundOpacity !== undefined ? { backgroundOpacity: s.backgroundOpacity } : {}),
     ...(s.cloneTakeId ? { cloneTakeId: s.cloneTakeId } : {}),
+    // Per-cut video effects copy (fresh instances/params — a
+    // mode rebuild never aliases the stored stack).
+    ...(sanitizeSegmentVideoEffects(s.videoEffects)
+      ? { videoEffects: sanitizeSegmentVideoEffects(s.videoEffects) }
+      : {}),
   };
 }
 
@@ -213,22 +261,39 @@ function splitSegmentAt(segment: EdlSegment, timelinePoints: number[]): Partial[
   if (cuts.length === 0) return [partialOf(segment)];
   const pieces: Partial[] = [];
   let cursorSrc = 0;
+  let cursorTimeline = 0;
   cuts.forEach((cut, i) => {
+    // Video effects copy per piece, explicit offsets shifted by
+    // the piece's position in the original cut and clamped into
+    // the piece (header contract).
+    const videoEffects = videoEffectsForPiece(
+      segment.videoEffects,
+      cursorTimeline,
+      cut.dTimeline - cursorTimeline,
+    );
     pieces.push({
       ...partialOf(segment),
       id: i === 0 ? segment.id : `${segment.id}-s${i}`,
       sourceStartFrame: segment.sourceStartFrame + cursorSrc,
       durationFrames: cut.dSource - cursorSrc,
+      ...(videoEffects ? { videoEffects } : {}),
     });
     cursorSrc = cut.dSource;
+    cursorTimeline = cut.dTimeline;
   });
   const tailSource = segment.durationFrames - cursorSrc;
   if (tailSource > 0) {
+    const videoEffects = videoEffectsForPiece(
+      segment.videoEffects,
+      cursorTimeline,
+      segTimeline - cursorTimeline,
+    );
     pieces.push({
       ...partialOf(segment),
       id: `${segment.id}-s${cuts.length}`,
       sourceStartFrame: segment.sourceStartFrame + cursorSrc,
       durationFrames: tailSource,
+      ...(videoEffects ? { videoEffects } : {}),
     });
   }
   return pieces;
@@ -255,9 +320,11 @@ export function clipEdlToFrames(edl: Edl, maxFrames: number): Edl {
       used += timeline;
     } else {
       const sourceFrames = Math.max(1, Math.floor(remaining * segmentSpeed(segment)));
+      const videoEffects = videoEffectsForPiece(segment.videoEffects, 0, remaining);
       kept.push({
         ...partialOf(segment),
         durationFrames: Math.min(segment.durationFrames, sourceFrames),
+        ...(videoEffects ? { videoEffects } : {}),
       });
       used += remaining;
     }
@@ -334,6 +401,9 @@ function fastCutPartials(
         ...(piece.maskEffect !== undefined ? { maskEffect: piece.maskEffect } : {}),
         ...(piece.outlineOnly ? { outlineOnly: true } : {}),
         ...(piece.personTransform ? { personTransform: piece.personTransform } : {}),
+        // Whole-frame video effects ride every piece too (the
+        // split already shifted/clamped their offsets per piece).
+        ...(piece.videoEffects ? { videoEffects: piece.videoEffects } : {}),
       });
     }
   }
@@ -413,7 +483,22 @@ export function applyFastSlowFast(edl: Edl, takeIds: string[], regionFrames: num
       for (const p of middlePartials) {
         if (sourceLeft <= 0) break;
         const durationFrames = Math.min(p.durationFrames, sourceLeft);
-        trimmed.push({ ...p, durationFrames });
+        // Trimming the slow stretch clamps explicit effect
+        // offsets into the piece's (stretched) timeline length.
+        const videoEffects = videoEffectsForPiece(
+          p.videoEffects,
+          0,
+          segmentTimelineDurationFrames({
+            ...p,
+            durationFrames,
+            timelineStartFrame: 0,
+          }),
+        );
+        trimmed.push({
+          ...p,
+          durationFrames,
+          ...(videoEffects ? { videoEffects } : {}),
+        });
         sourceLeft -= durationFrames;
       }
       middlePartials = trimmed;
@@ -454,7 +539,19 @@ export function applyRepeat(edl: Edl, segmentId: string, regionFrames: number, o
     ...(segment.maskEffect !== undefined ? { maskEffect: segment.maskEffect } : {}),
     ...(segment.outlineOnly ? { outlineOnly: true } : {}),
   };
+  // Video effects copy onto every loop play (replaying with the
+  // slice) and the remainder, offsets clamped into each piece;
+  // the remainder's offsets shift past the slice it follows.
+  const sliceTimeline = segmentTimelineDurationFrames({
+    ...segment,
+    durationFrames: sliceFrames,
+  });
   for (let play = 0; play < totalPlays; play += 1) {
+    const videoEffects = videoEffectsForPiece(
+      segment.videoEffects,
+      0,
+      sliceTimeline,
+    );
     partials.push({
       id: play === 0 ? segment.id : `${segment.id}-r${play + 1}`,
       takeId: segment.takeId,
@@ -462,11 +559,17 @@ export function applyRepeat(edl: Edl, segmentId: string, regionFrames: number, o
       durationFrames: sliceFrames,
       ...(segment.speed !== undefined ? { speed: segment.speed } : {}),
       ...maskOverride,
+      ...(videoEffects ? { videoEffects } : {}),
       fixedSource: true,
     });
   }
   const restFrames = segment.durationFrames - sliceFrames;
   if (restFrames > 0) {
+    const videoEffects = videoEffectsForPiece(
+      segment.videoEffects,
+      sliceTimeline,
+      segmentTimelineDurationFrames({ ...segment, durationFrames: restFrames }),
+    );
     partials.push({
       id: `${segment.id}-rest`,
       takeId: segment.takeId,
@@ -474,6 +577,7 @@ export function applyRepeat(edl: Edl, segmentId: string, regionFrames: number, o
       durationFrames: restFrames,
       ...(segment.speed !== undefined ? { speed: segment.speed } : {}),
       ...maskOverride,
+      ...(videoEffects ? { videoEffects } : {}),
       fixedSource: true,
     });
   }

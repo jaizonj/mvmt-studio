@@ -65,7 +65,13 @@ export type PersonMaskUiStatus =
   | 'ready'
   | 'failed'
   | 'cancelled'
-  | 'deferred';
+  | 'deferred'
+  /** Native bake gave up after its thermal-pause cap (phone
+   *  serious/critical for the whole budget): distinct from a
+   *  plain failure — a retry is already scheduled behind a
+   *  cooldown backoff, and auto-triggers must not re-bake
+   *  into the hot phone in the meantime. */
+  | 'paused-thermal';
 
 export interface PersonMaskState {
   status: PersonMaskUiStatus;
@@ -74,6 +80,43 @@ export interface PersonMaskState {
   stage: PersonMaskStage | null;
   /** Ready-cache manifest details, when status is 'ready'. */
   manifest: PersonMaskStatus | null;
+  /** User-facing explanation for paused-thermal / backed-off
+   *  failures; absent for ordinary states. */
+  message?: string | null;
+  /** Epoch ms of the scheduled automatic retry, when one is
+   *  armed behind a backoff; absent otherwise. */
+  retryAtMs?: number | null;
+}
+
+/** Shown while the phone is too hot to bake masks. */
+export const PERSON_MASK_THERMAL_MESSAGE = 'Paused — phone hot, will retry when cool';
+
+/** Cooldown before the next automatic bake after the native
+ *  thermal-pause cap fails a job: 60s, doubling to a 5min cap.
+ *  The native bake already waited out its 60s pause budget, so
+ *  retrying sooner just re-pauses and re-fails on a hot phone. */
+export function personMaskThermalBackoffMs(consecutiveFailures: number): number {
+  return Math.min(300_000, 60_000 * 2 ** Math.max(0, consecutiveFailures - 1));
+}
+
+/** Backoff for repeated non-thermal failures (incl. a bridge
+ *  that reports no reason): first failure retries freely, then
+ *  20s doubling to a 2min cap, so a persistently failing take
+ *  cannot re-bake on every auto-trigger. */
+export function personMaskFailureBackoffMs(consecutiveFailures: number): number {
+  if (consecutiveFailures < 2) return 0;
+  return Math.min(120_000, 20_000 * 2 ** (consecutiveFailures - 2));
+}
+
+/** A failure is thermal when the native failure reason says so
+ *  (e.g. "compute-failed-at-paused-thermal-42pct", recorded
+ *  when the thermal-pause cap expires) or the last stage the
+ *  job reported before failing was the thermal pause. */
+export function isThermalPersonMaskFailure(
+  failureReason: string | null | undefined,
+  lastStage: PersonMaskStage | null | undefined,
+): boolean {
+  return lastStage === 'paused-thermal' || (failureReason?.includes('thermal') ?? false);
 }
 
 const IDLE: PersonMaskState = { status: 'idle', progress: 0, stage: null, manifest: null };
@@ -100,6 +143,9 @@ interface QueuedJob {
 const pendingJobs: QueuedJob[] = [];
 let queueRunning = false;
 let queueSeq = 0;
+/** The job currently running (never preempted); queued-drop
+ *  state handling must not mark its take cancelled. */
+let runningJob: QueuedJob | null = null;
 
 function pumpQueue(): void {
   if (queueRunning || pendingJobs.length === 0) return;
@@ -108,11 +154,13 @@ function pumpQueue(): void {
   )[0];
   pendingJobs.splice(pendingJobs.indexOf(next), 1);
   queueRunning = true;
+  runningJob = next;
   next
     .run()
     .then(next.resolve, () => next.resolve(null))
     .finally(() => {
       queueRunning = false;
+      if (runningJob === next) runningJob = null;
       pumpQueue();
     });
 }
@@ -128,12 +176,112 @@ function setState(takeId: string, next: PersonMaskState): void {
     previous.status === next.status &&
     previous.stage === next.stage &&
     Math.abs(previous.progress - next.progress) < 0.01 &&
-    previous.manifest === next.manifest
+    previous.manifest === next.manifest &&
+    (previous.message ?? null) === (next.message ?? null) &&
+    (previous.retryAtMs ?? null) === (next.retryAtMs ?? null)
   ) {
     return;
   }
   states.set(takeId, next);
   notify();
+}
+
+// -- Failure backoff -------------------------------------------------
+// A thermal failure is device-wide (every recipe/take would
+// re-pause on the hot phone), so its cooldown is global and
+// every take that auto-triggers during it joins the waiter
+// list for the one scheduled retry. Repeated plain failures
+// back off per recipe key, so the export ladder's lighter
+// rungs (different keys) are never blocked by a heavier rung.
+interface MaskRetryWaiter {
+  take: Pick<Take, 'id' | 'uri'>;
+  options: Required<Omit<PersonMaskPrepareOptions, 'qualityMode'>>;
+  priority: MattePriority;
+  key: string;
+}
+interface MaskRetryBackoff {
+  consecutiveFailures: number;
+  retryAtMs: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  waiters: MaskRetryWaiter[];
+}
+let thermalBackoff: MaskRetryBackoff | null = null;
+const failureBackoffByKey = new Map<string, MaskRetryBackoff>();
+
+function upsertWaiter(waiters: MaskRetryWaiter[], waiter: MaskRetryWaiter): MaskRetryWaiter[] {
+  return [...waiters.filter((w) => w.key !== waiter.key), waiter];
+}
+
+/** Arm (or re-arm) the scheduled retry for a backoff scope:
+ *  'thermal' for the global cooldown, else a recipe key. */
+function armRetryBackoff(
+  scope: string,
+  waiter: MaskRetryWaiter,
+  consecutiveFailures: number,
+  delayMs: number,
+): number {
+  const previous = scope === 'thermal' ? thermalBackoff : failureBackoffByKey.get(scope);
+  if (previous?.timer) clearTimeout(previous.timer);
+  const entry: MaskRetryBackoff = {
+    consecutiveFailures,
+    retryAtMs: delayMs > 0 ? Date.now() + delayMs : 0,
+    timer: null,
+    waiters: upsertWaiter(previous?.waiters ?? [], waiter),
+  };
+  if (delayMs > 0) {
+    entry.timer = setTimeout(() => {
+      entry.timer = null;
+      entry.retryAtMs = 0;
+      for (const w of entry.waiters) {
+        void ensurePersonMasks(w.take, { ...w.options, priority: w.priority, bypassBackoff: true });
+      }
+    }, delayMs);
+  }
+  if (scope === 'thermal') thermalBackoff = entry;
+  else failureBackoffByKey.set(scope, entry);
+  return entry.retryAtMs;
+}
+
+/** A bake landed: drop its backoff counts, and if the thermal
+ *  cooldown was holding other takes, release them now — the
+ *  phone just proved cool enough to finish a bake. */
+function clearBackoffOnSuccess(key: string): void {
+  failureBackoffByKey.delete(key);
+  if (!thermalBackoff) return;
+  const held = thermalBackoff.waiters.filter((w) => w.key !== key);
+  if (thermalBackoff.timer) clearTimeout(thermalBackoff.timer);
+  thermalBackoff = null;
+  for (const w of held) {
+    void ensurePersonMasks(w.take, { ...w.options, priority: w.priority, bypassBackoff: true });
+  }
+}
+
+/** Explicit user retry: cancel the pending timers (the bake
+ *  runs now) but keep the failure counts, so a repeat thermal
+ *  failure backs off further instead of resetting. */
+function clearBackoffTimersForManualRetry(key: string): void {
+  for (const entry of [thermalBackoff, failureBackoffByKey.get(key)]) {
+    if (!entry) continue;
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = null;
+    entry.retryAtMs = 0;
+  }
+}
+
+/** Take removed / preparation cancelled: it must not be
+ *  retried by a timer after the user said stop. */
+function dropBackoffWaitersForTake(takeId: string): void {
+  const prune = (entry: MaskRetryBackoff | null | undefined): boolean => {
+    if (!entry) return true;
+    entry.waiters = entry.waiters.filter((w) => w.take.id !== takeId);
+    if (entry.waiters.length > 0) return false;
+    if (entry.timer) clearTimeout(entry.timer);
+    return true;
+  };
+  if (prune(thermalBackoff)) thermalBackoff = null;
+  for (const [key, entry] of failureBackoffByKey) {
+    if (prune(entry)) failureBackoffByKey.delete(key);
+  }
 }
 
 export async function getPersonMaskFailureDetail(
@@ -189,6 +337,18 @@ function ensureProgressSubscription(): void {
   progressSubscription = addPersonMaskProgressListener((event) => {
     if (!event || typeof event.takeId !== 'string') return;
     const previous = getPersonMaskState(event.takeId);
+    // Terminal states are owned by ensurePersonMasks' settle
+    // path (backoff message/retryAt): a late duplicate
+    // progress event must not wipe them back to a bare
+    // failed/preparing. A genuine new bake flips the state to
+    // preparing/queued itself before native events resume.
+    const terminal =
+      previous.status === 'ready' ||
+      previous.status === 'failed' ||
+      previous.status === 'paused-thermal' ||
+      previous.status === 'cancelled' ||
+      previous.status === 'deferred';
+    if (terminal && event.stage !== 'done' && event.stage !== 'cached') return;
     if (event.stage === 'done' || event.stage === 'cached') {
       setState(event.takeId, {
         status: 'ready',
@@ -199,7 +359,23 @@ function ensureProgressSubscription(): void {
     } else if (event.stage === 'cancelled') {
       setState(event.takeId, { status: 'cancelled', progress: 0, stage: event.stage, manifest: null });
     } else if (event.stage === 'failed') {
-      setState(event.takeId, { status: 'failed', progress: 0, stage: event.stage, manifest: null });
+      // Failing straight out of the thermal pause is the native
+      // pause-cap expiring, not a bake error: surface the
+      // distinct paused state right away (ensurePersonMasks
+      // confirms via the native failure reason and arms the
+      // cooldown retry). Keep the progress reached.
+      if (previous.stage === 'paused-thermal' || previous.status === 'paused-thermal') {
+        setState(event.takeId, {
+          status: 'paused-thermal',
+          progress: previous.progress,
+          stage: 'paused-thermal',
+          manifest: null,
+          message: PERSON_MASK_THERMAL_MESSAGE,
+          retryAtMs: previous.retryAtMs ?? null,
+        });
+      } else {
+        setState(event.takeId, { status: 'failed', progress: 0, stage: event.stage, manifest: null });
+      }
     } else if (event.stage === 'deferred-low-power') {
       setState(event.takeId, { status: 'deferred', progress: 0, stage: event.stage, manifest: null });
     } else {
@@ -232,9 +408,22 @@ export function ensurePersonMasks(
      *  the manifest duration (export gate: a corrupt/truncated
      *  cache must recompute, not report ready). */
     verifyReady?: boolean;
+    /** Explicit user retry (tap): bake now even inside a
+     *  thermal/failure cooldown. Auto-triggers omit this and
+     *  join the scheduled retry instead of re-baking. */
+    manual?: boolean;
+    /** Internal: the scheduled backoff retry itself. */
+    bypassBackoff?: boolean;
   } = {},
 ): Promise<PersonMaskStatus | null> {
-  const { priority = 'normal', verifyReady = false, qualityMode, ...prepareOptions } = options;
+  const {
+    priority = 'normal',
+    verifyReady = false,
+    manual = false,
+    bypassBackoff = false,
+    qualityMode,
+    ...prepareOptions
+  } = options;
   const merged = {
     ...PERSON_MASK_DEFAULTS,
     ...prepareOptions,
@@ -259,6 +448,62 @@ export function ensurePersonMasks(
     }
     return existing;
   }
+  if (manual) clearBackoffTimersForManualRetry(inflightKey);
+  // Cooldown gate: an auto-trigger inside the thermal (global)
+  // or repeated-failure (per-recipe) backoff must not re-bake
+  // immediately — that loop is what kept a hot phone hot. It
+  // joins the scheduled retry's waiters and resolves null now
+  // (callers already treat null as not-ready), unless the
+  // cache landed in the meantime.
+  if (!manual && !bypassBackoff) {
+    const now = Date.now();
+    const thermalBlocked = thermalBackoff && thermalBackoff.retryAtMs > now ? thermalBackoff : null;
+    const failureEntry = failureBackoffByKey.get(inflightKey);
+    const failureBlocked = failureEntry && failureEntry.retryAtMs > now ? failureEntry : null;
+    const blocked = thermalBlocked ?? failureBlocked;
+    if (blocked) {
+      blocked.waiters = upsertWaiter(blocked.waiters, {
+        take,
+        options: merged,
+        priority,
+        key: inflightKey,
+      });
+      const retryAtMs = blocked.retryAtMs;
+      return (async (): Promise<PersonMaskStatus | null> => {
+        const cached = await personMaskStatusNative(take.id, take.uri, merged);
+        if (cached?.status === 'ready') {
+          clearBackoffOnSuccess(inflightKey);
+          setState(take.id, { status: 'ready', progress: 1, stage: 'cached', manifest: cached });
+          return cached;
+        }
+        // A bake for this take may have started meanwhile
+        // (manual retry): it owns the state.
+        if (!inflight.has(inflightKey)) {
+          if (thermalBlocked) {
+            const current = getPersonMaskState(take.id);
+            setState(take.id, {
+              status: 'paused-thermal',
+              progress: current.status === 'paused-thermal' ? current.progress : 0,
+              stage: 'paused-thermal',
+              manifest: null,
+              message: PERSON_MASK_THERMAL_MESSAGE,
+              retryAtMs,
+            });
+          } else {
+            setState(take.id, {
+              status: 'failed',
+              progress: 0,
+              stage: 'failed',
+              manifest: null,
+              message: 'Mask preparation did not finish — will retry shortly.',
+              retryAtMs,
+            });
+          }
+        }
+        return null;
+      })();
+    }
+  }
   // No stale-ready shortcut (matte-cache audit P1): a take that
   // was ready can be evicted/corrupted afterwards, and returning
   // the remembered manifest let the export gate pass on a matte
@@ -270,6 +515,7 @@ export function ensurePersonMasks(
       // Instant cache hit: no preparing UI.
       const cached = await personMaskStatusNative(take.id, take.uri, merged);
       if (cached?.status === 'ready') {
+        clearBackoffOnSuccess(inflightKey);
         setState(take.id, { status: 'ready', progress: 1, stage: 'cached', manifest: cached });
         return cached;
       }
@@ -277,22 +523,76 @@ export function ensurePersonMasks(
     setState(take.id, { status: 'preparing', progress: 0, stage: 'queued', manifest: null });
     const result = await preparePersonMasksNative(take.id, take.uri, merged);
     if (result?.status === 'ready') {
+      clearBackoffOnSuccess(inflightKey);
       setState(take.id, { status: 'ready', progress: 1, stage: 'done', manifest: result });
       return result;
     }
     const current = getPersonMaskState(take.id);
-    if (current.status === 'preparing') {
-      // Native progress events normally set cancelled/failed/
-      // deferred; a bare null means unavailable — say failed so
-      // the UI can offer retry instead of spinning forever.
-      setState(take.id, { status: 'failed', progress: 0, stage: 'failed', manifest: null });
+    // User cancel / Low Power deferral are choices, not
+    // failures: no backoff, no scheduled retry.
+    if (current.status === 'cancelled' || current.status === 'deferred') return null;
+    // Classify the failure from the native reason (the prepare
+    // call itself resolves bare null). Thermal-cap failures
+    // record e.g. "compute-failed-at-paused-thermal-42pct";
+    // the last reported stage covers a bridge without a reason.
+    const status = await personMaskStatusNative(take.id, take.uri, merged);
+    if (status?.status === 'ready') {
+      clearBackoffOnSuccess(inflightKey);
+      setState(take.id, { status: 'ready', progress: 1, stage: 'cached', manifest: status });
+      return status;
     }
+    const waiter: MaskRetryWaiter = { take, options: merged, priority, key: inflightKey };
+    if (
+      current.status === 'paused-thermal' ||
+      isThermalPersonMaskFailure(status?.failureReason, current.stage)
+    ) {
+      const consecutive = (thermalBackoff?.consecutiveFailures ?? 0) + 1;
+      const retryAtMs = armRetryBackoff(
+        'thermal',
+        waiter,
+        consecutive,
+        personMaskThermalBackoffMs(consecutive),
+      );
+      setState(take.id, {
+        status: 'paused-thermal',
+        progress: current.progress,
+        stage: 'paused-thermal',
+        manifest: null,
+        message: PERSON_MASK_THERMAL_MESSAGE,
+        retryAtMs,
+      });
+      return null;
+    }
+    const consecutive = (failureBackoffByKey.get(inflightKey)?.consecutiveFailures ?? 0) + 1;
+    const delayMs = personMaskFailureBackoffMs(consecutive);
+    const retryAtMs = armRetryBackoff(inflightKey, waiter, consecutive, delayMs);
+    // Native progress events normally set failed; a bare null
+    // means unavailable — say failed either way so the UI can
+    // offer retry instead of spinning forever.
+    setState(take.id, {
+      status: 'failed',
+      progress: 0,
+      stage: 'failed',
+      manifest: null,
+      message: delayMs > 0 ? 'Mask preparation did not finish — will retry shortly.' : null,
+      retryAtMs: delayMs > 0 ? retryAtMs : null,
+    });
     return null;
   };
   const queued = new Promise<PersonMaskStatus | null>((resolve) => {
     pendingJobs.push({ takeId: take.id, key: inflightKey, priority, seq: queueSeq++, run, resolve });
   });
   inflight.set(inflightKey, queued);
+  // Preparing/queued from enqueue, not from run(): a job waiting
+  // behind another take used to read idle (no status, no retry,
+  // export gate guessing) until its turn came. Already-ready
+  // keeps reading ready (run() re-verifies the cache and flips
+  // to preparing itself on a miss) and already-preparing keeps
+  // its progress — no flash/haptic on a cached mask.
+  const atEnqueue = getPersonMaskState(take.id);
+  if (atEnqueue.status !== 'ready' && atEnqueue.status !== 'preparing') {
+    setState(take.id, { status: 'preparing', progress: 0, stage: 'queued', manifest: null });
+  }
   pumpQueue();
   void queued.finally(() => {
     if (inflight.get(inflightKey) === queued) inflight.delete(inflightKey);
@@ -340,15 +640,30 @@ export function onBackgroundEnabledForMasks(takes: readonly Take[]): void {
  *  mask state) for a take the user already removed. The running
  *  job is untouched here — native cancel owns it. */
 function dropQueuedJobs(takeId: string): void {
+  let dropped = false;
   for (let i = pendingJobs.length - 1; i >= 0; i -= 1) {
     if (pendingJobs[i].takeId !== takeId) continue;
     const [job] = pendingJobs.splice(i, 1);
     if (inflight.get(job.key) !== undefined) inflight.delete(job.key);
     job.resolve(null);
+    dropped = true;
+  }
+  // No idle wedge: enqueue set preparing/queued, so a dropped
+  // queued job must land on cancelled (status + retry visible)
+  // instead of spinning as preparing forever. A still-running
+  // or still-queued job for the same take owns the state.
+  if (
+    dropped &&
+    runningJob?.takeId !== takeId &&
+    !pendingJobs.some((job) => job.takeId === takeId) &&
+    getPersonMaskState(takeId).status === 'preparing'
+  ) {
+    setState(takeId, { status: 'cancelled', progress: 0, stage: 'cancelled', manifest: null });
   }
 }
 
 export function onTakeRemovedForMasks(takeId: string): void {
+  dropBackoffWaitersForTake(takeId);
   dropQueuedJobs(takeId);
   void cancelPersonMaskPrepareNative(takeId);
   void invalidatePersonMaskCacheNative(takeId);
@@ -357,10 +672,12 @@ export function onTakeRemovedForMasks(takeId: string): void {
 }
 
 export function cancelPersonMasks(takeId: string): void {
+  // Cancelling also cancels the scheduled cooldown retry.
+  dropBackoffWaitersForTake(takeId);
   dropQueuedJobs(takeId);
   void cancelPersonMaskPrepareNative(takeId);
   const current = getPersonMaskState(takeId);
-  if (current.status === 'preparing') {
+  if (current.status === 'preparing' || current.status === 'paused-thermal') {
     setState(takeId, { status: 'cancelled', progress: 0, stage: 'cancelled', manifest: null });
   }
 }
@@ -481,7 +798,7 @@ export function usePersonMaskStates(takeIds: readonly string[]): PersonMaskState
         .filter(Boolean)
         .map((id) => {
           const s = getPersonMaskState(id);
-          return `${id}:${s.status}:${s.stage ?? ''}:${Math.round(s.progress * 100)}`;
+          return `${id}:${s.status}:${s.stage ?? ''}:${Math.round(s.progress * 100)}:${s.retryAtMs ?? ''}`;
         })
         .join('|'),
     [idsKey],
