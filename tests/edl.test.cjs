@@ -7,6 +7,51 @@
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const Module = require('node:module');
+
+// persistence.ts (autoBase / legacy hydration tests below) pulls
+// expo-file-system + backgrounds.ts, which pulls expo-asset /
+// expo-image-picker / ./media — stub the native leaves exactly
+// like tests/take-effects.test.cjs; the sanitiser is pure.
+const originalLoad = Module._load;
+Module._load = function (request, parent, isMain) {
+  if (request === 'expo-asset') return { Asset: { fromModule: () => ({}) } };
+  if (request === 'expo-image-picker') return {};
+  if (request === 'expo-file-system') {
+    class StubPath {}
+    return { Directory: StubPath, File: StubPath, Paths: { document: '/tmp' } };
+  }
+  if (request === './media' || request.endsWith('/media')) {
+    return { persistBackgroundFile: async (uri) => uri };
+  }
+  if (/\.(jpg|jpeg|png|mp4|mov)$/.test(request)) return 1;
+  return originalLoad.apply(this, arguments);
+};
+
+// The test:edl script compiles shuffleEdl + editModes only, so
+// persistence.js is absent from .build-edl on a fresh checkout.
+// Compile it (same tsc flags as the script) when missing or
+// older than its source; adding src/lib/persistence.ts to the
+// script's compile list makes this a no-op.
+const persistenceJs = path.join(__dirname, '.build-edl/src/lib/persistence.js');
+const persistenceTs = path.join(__dirname, '../src/lib/persistence.ts');
+if (
+  !fs.existsSync(persistenceJs) ||
+  fs.statSync(persistenceJs).mtimeMs < fs.statSync(persistenceTs).mtimeMs
+) {
+  require('node:child_process').execFileSync(
+    path.join(__dirname, '../node_modules/.bin/tsc'),
+    [
+      '--ignoreConfig', 'src/lib/persistence.ts',
+      '--outDir', 'tests/.build-edl', '--rootDir', '.',
+      '--module', 'commonjs', '--target', 'ES2022', '--skipLibCheck',
+    ],
+    { cwd: path.join(__dirname, '..'), stdio: 'inherit' },
+  );
+}
+const { sanitizePersistedProjects } = require('./.build-edl/src/lib/persistence.js');
 const { buildEdlFromShuffle, buildEdlFromSingleTake, validateAgainstAssets, sequenceKey } = require('./.build-edl/src/lib/shuffleEdl.js');
 const { buildSections } = require('./.build-edl/src/lib/analysis.js');
 const {
@@ -15,6 +60,7 @@ const {
   applyFastCuts,
   applyFastSlowFast,
   applyRepeat,
+  repeatTargetSegmentId,
   repeatClippedFrames,
   clipEdlToFrames,
 } = require('./.build-edl/src/lib/editModes.js');
@@ -671,10 +717,10 @@ test('transitions: windows clamp halves to neighbours and never overlap', () => 
   );
   const windows = transitionWindows(edl);
   assert.equal(windows.length, 2);
-  // Raw halves would be min(15, 90, 10) = 10 each; the gap
-  // between boundaries is 10 frames, so each half caps at 5.
-  assert.equal(windows[0].halfFrames, 5);
-  assert.equal(windows[1].halfFrames, 5);
+  // Body reserve: half caps at floor(10/3) = 3 so the 10f middle
+  // cut keeps a masked body span between the two windows.
+  assert.equal(windows[0].halfFrames, 3);
+  assert.equal(windows[1].halfFrames, 3);
   assert.equal(windows[0].boundaryFrame, 90);
   assert.equal(windows[1].boundaryFrame, 100);
   assert.ok(windows[0].boundaryFrame + windows[0].halfFrames <= windows[1].boundaryFrame - windows[1].halfFrames);
@@ -1735,15 +1781,13 @@ test('maskEffect: layout/validate/request carry config, null and outlineOnly', (
     validated.edl.segments.map((s) => [s.maskEffect?.mode ?? s.maskEffect, s.outlineOnly]),
     [['hearts', true], [null, true], [undefined, undefined]],
   );
-  // Request: outline cuts render over the exact original room
-  // (blurred, blur 0, dim 0); explicit none has no render; the
-  // untouched cut keeps the take plate verbatim.
+  // Request: a resolved plate wins over legacy outlineOnly —
+  // outline renders over the plate; explicit none strips only
+  // the effect; the untouched cut keeps the take plate verbatim.
   const req = edlToCompositeRequest(edl, uriOf, { takeBackground: () => plateOf() });
-  assert.equal(req.clips[0].background.kind, 'blurred');
-  assert.equal(req.clips[0].background.blurAmount, 0);
-  assert.equal(req.clips[0].background.dimAmount, 0);
+  assert.equal(req.clips[0].background.kind, 'location');
   assert.equal(req.clips[0].background.render.mode, 'hearts');
-  assert.equal(req.clips[1].background.kind, 'blurred');
+  assert.equal(req.clips[1].background.kind, 'location');
   assert.equal('render' in req.clips[1].background, false);
   assert.equal(req.clips[2].background.kind, 'location');
   assert.deepEqual(maskRequiredTakeIds(req.clips), ['wild']);
@@ -1931,4 +1975,431 @@ test('autoPlacements: layout + validation carry the stack, absent stays absent',
     { ...plain, autoPlacements: [] },
   );
   assert.equal('autoPlacements' in emptied, false, 'empty stack never stored');
+});
+
+// ---------------------------------------------------------------------
+// Drum-onset cut boundaries: onsetSections replace the subdivided
+// phrase sections verbatim; the pace becomes a minimum-shot gate
+// (minShotSeconds), so cuts land on onsets, never on an even slice.
+// Absent/null/degenerate onsets must reproduce the legacy beat path
+// byte-for-byte, and sync mapping is untouched.
+// ---------------------------------------------------------------------
+
+/** Irregular kick boundaries over the 15s region (gaps 0.22–0.83s —
+ *  deliberately off the 0.5s beat grid, so an even subdivision could
+ *  never produce these boundaries). */
+const KICK_BOUNDARIES = [
+  0, 0.37, 0.9, 1.31, 1.98, 2.27, 3.1, 3.58, 4.02, 4.71, 5.13, 5.66,
+  6.24, 6.61, 7.29, 7.88, 8.31, 9.04, 9.47, 10.02, 10.39, 11.07,
+  11.58, 12.01, 12.73, 13.22, 13.69, 14.31, 14.78, 15,
+];
+
+function makeKickSections() {
+  return KICK_BOUNDARIES.slice(0, -1).map((startSeconds, i) => ({
+    index: i,
+    startSeconds,
+    endSeconds: KICK_BOUNDARIES[i + 1],
+    energy: 0.3 + ((i * 37) % 10) / 14, // varied, deterministic
+  }));
+}
+
+/** Pace target lengths (SHUFFLE_FREQUENCY_LENGTHS), seconds. */
+const PACE_SECONDS = { chill: 4, normal: 2, fast: 1, rapid: 0.5 };
+
+test('onset: gapless coverage of the whole region at every pace', () => {
+  for (const frequency of ['chill', 'normal', 'fast', 'rapid']) {
+    const { edl, shuffleInfo } = build({ frequency, onsetSections: makeKickSections() });
+    assert.ok(shuffleInfo, `${frequency}: shuffle should succeed`);
+    assert.ok(edl.segments.length > 0, `${frequency}: segments expected`);
+    assertGapless(edl, REGION_FRAMES);
+    for (const segment of edl.segments) {
+      assert.ok(segment.sourceStartFrame >= 0, `${frequency}/${segment.id}: source start clamped at 0`);
+    }
+  }
+});
+
+test('onset: every boundary lands on a kick onset or the region end', () => {
+  const allowedFrames = new Set(KICK_BOUNDARIES.map((s) => secondsToFrames(s, FPS)));
+  assert.ok(allowedFrames.has(REGION_FRAMES), 'region end is an allowed boundary');
+  for (const frequency of ['chill', 'normal', 'fast', 'rapid']) {
+    for (const seed of [42, 7]) {
+      const { edl } = build({ frequency, seed, onsetSections: makeKickSections() });
+      for (const segment of edl.segments) {
+        assert.ok(
+          allowedFrames.has(segment.timelineStartFrame),
+          `${frequency}/seed${seed}/${segment.id}: start ${segment.timelineStartFrame}f is not an onset`,
+        );
+        assert.ok(
+          allowedFrames.has(segment.timelineStartFrame + segment.durationFrames),
+          `${frequency}/seed${seed}/${segment.id}: end is not an onset or the region end`,
+        );
+      }
+    }
+  }
+  // And the onsets really drive the cut: at rapid pace at least one
+  // interior boundary sits off the legacy 0.5s (15f) beat grid.
+  const { edl } = build({ frequency: 'rapid', onsetSections: makeKickSections() });
+  assert.ok(
+    edl.segments.slice(1).some((s) => s.timelineStartFrame % 15 !== 0),
+    'rapid onset cut should have off-beat-grid boundaries',
+  );
+});
+
+test('onset: pace is a minimum-shot gate — no shot but a possible final tail is shorter', () => {
+  const counts = {};
+  for (const frequency of ['chill', 'normal', 'fast', 'rapid']) {
+    const { edl } = build({ frequency, onsetSections: makeKickSections() });
+    counts[frequency] = edl.segments.length;
+    const minFrames = PACE_SECONDS[frequency] * FPS;
+    edl.segments.slice(0, -1).forEach((segment) => {
+      assert.ok(
+        segment.durationFrames >= minFrames,
+        `${frequency}/${segment.id}: ${segment.durationFrames}f is under the ${minFrames}f pace gate`,
+      );
+    });
+  }
+  // The gate still sets the cut rate: a faster pace cuts more.
+  assert.ok(counts.rapid > counts.chill, JSON.stringify(counts));
+  assert.ok(counts.fast > counts.chill, JSON.stringify(counts));
+});
+
+test('onset: deterministic for a given seed', () => {
+  const a = build({ frequency: 'rapid', onsetSections: makeKickSections() });
+  const b = build({ frequency: 'rapid', onsetSections: makeKickSections() });
+  assert.equal(JSON.stringify(a), JSON.stringify(b));
+  const other = build({ frequency: 'rapid', seed: 1337, onsetSections: makeKickSections() });
+  assert.notEqual(sequenceKey(other.edl), sequenceKey(a.edl), 'a different seed should produce a different edit');
+});
+
+test('onset: null, empty and degenerate onset sections fall back to the legacy path byte-for-byte', () => {
+  const legacy = JSON.stringify(build());
+  assert.equal(JSON.stringify(build({ onsetSections: null })), legacy, 'null = legacy');
+  assert.equal(JSON.stringify(build({ onsetSections: [] })), legacy, 'empty = legacy');
+
+  // Non-contiguous: a gap between sections.
+  const gapped = makeKickSections();
+  gapped[3] = { ...gapped[3], startSeconds: gapped[3].startSeconds + 0.2 };
+  assert.equal(JSON.stringify(build({ onsetSections: gapped })), legacy, 'gap = legacy');
+
+  // Non-contiguous: an overlap.
+  const overlapped = makeKickSections();
+  overlapped[3] = { ...overlapped[3], endSeconds: overlapped[3].endSeconds + 0.2 };
+  assert.equal(JSON.stringify(build({ onsetSections: overlapped })), legacy, 'overlap = legacy');
+
+  // Sub-0.1s detector noise anywhere poisons the grid.
+  const noisy = makeKickSections();
+  noisy[2] = { ...noisy[2], endSeconds: noisy[2].startSeconds + 0.05 };
+  noisy[3] = { ...noisy[3], startSeconds: noisy[2].endSeconds };
+  assert.equal(JSON.stringify(build({ onsetSections: noisy })), legacy, 'sub-0.1s section = legacy');
+});
+
+test('onset: syncAdjustFrames shift is preserved exactly with onset sections', () => {
+  const base = build({ frequency: 'rapid', onsetSections: makeKickSections() });
+  const calTakes = makeTakes(0);
+  calTakes[1].syncAdjustFrames = 3; // 'mid'
+  const cal = build({ frequency: 'rapid', takes: calTakes, onsetSections: makeKickSections() });
+
+  // Calibration must not change WHICH takes the shuffle picks, nor
+  // where the onset boundaries fall.
+  assert.equal(sequenceKey(cal.edl), sequenceKey(base.edl));
+  assert.equal(cal.edl.segments.length, base.edl.segments.length);
+  let midChecked = 0;
+  cal.edl.segments.forEach((segment, i) => {
+    const before = base.edl.segments[i];
+    assert.equal(segment.timelineStartFrame, before.timelineStartFrame);
+    assert.equal(segment.durationFrames, before.durationFrames);
+    if (segment.takeId === 'mid') {
+      // +3 frames of calibration reads the footage 3 frames earlier.
+      assert.equal(segment.sourceStartFrame, Math.max(0, before.sourceStartFrame - 3));
+      midChecked += 1;
+    } else {
+      assert.equal(segment.sourceStartFrame, before.sourceStartFrame, 'other takes are untouched');
+    }
+  });
+  assert.ok(midChecked > 0, 'expected at least one mid segment in the onset cut');
+});
+
+test('onset: sparse 4s sections at Normal pace never leave a giant shot', () => {
+  // Kicks every 4s = exactly 2x Normal pace: sections hybrid-subdivide
+  // and the post-engine split-back caps shots at 1.25x pace (2.5s),
+  // gapless, no adjacent same take, across seeds.
+  const sparse = [0, 4, 8, 12, 15].slice(0, -1).map((startSeconds, i, arr) => ({
+    index: i,
+    startSeconds,
+    endSeconds: [4, 8, 12, 15][i],
+    energy: 0.5,
+  }));
+  for (let seed = 1; seed <= 20; seed += 1) {
+    const { edl } = build({ frequency: 'normal', seed, onsetSections: sparse });
+    let cursor = 0;
+    edl.segments.forEach((segment, i) => {
+      assert.equal(segment.timelineStartFrame, cursor, `seed${seed} gapless`);
+      assert.ok(
+        segment.durationFrames <= 75,
+        `seed${seed} shot ${segment.durationFrames}f exceeds 2.5s cap`,
+      );
+      if (i > 0) assert.notEqual(segment.takeId, edl.segments[i - 1].takeId);
+      cursor += segment.durationFrames;
+    });
+    assert.equal(cursor, 450, `seed${seed} covers 15s region`);
+  }
+});
+
+// ---------------------------------------------------------------------
+// autoBase persistence + legacy hydration (src/lib/persistence.ts):
+// the pre-Auto snapshot round-trips whole — including the look
+// intensity captured with it — an over-cap snapshot drops whole
+// (never a silently truncated base), junk snapshot entries cannot
+// shift a real segment into index 0, and a legacy project with
+// none of the new fields hydrates byte-identically (cutOn absent
+// reads as 'beat'; no default is materialised).
+// ---------------------------------------------------------------------
+
+function storedProject(edlOverrides = {}, projectOverrides = {}) {
+  return {
+    id: 'p1',
+    name: 'Base test',
+    createdAt: 1,
+    updatedAt: 2,
+    track: null,
+    trackRegion: { startSeconds: 0, durationSeconds: null },
+    takes: [],
+    edl: {
+      version: 1,
+      fps: 30,
+      canvas: { width: 1080, height: 1920 },
+      totalFrames: 120,
+      audio: { uri: 'file:///song.mp3', regionStartFrame: 0, volume: 1 },
+      segments: [
+        { id: 'live-a', takeId: 'calm', timelineStartFrame: 0, sourceStartFrame: 0, durationFrames: 60 },
+        { id: 'live-b', takeId: 'wild', timelineStartFrame: 60, sourceStartFrame: 60, durationFrames: 60 },
+      ],
+      ...edlOverrides,
+    },
+    lastShuffleSequence: null,
+    shuffleFrequency: 'normal',
+    ...projectOverrides,
+  };
+}
+
+/** Save = JSON.stringify(state); load = sanitizePersistedProjects. */
+function roundTripProject(project) {
+  const envelope = { version: 1, projects: [project], activeProjectId: project.id };
+  return sanitizePersistedProjects(JSON.parse(JSON.stringify(envelope))).projects[0];
+}
+
+const baseSegment = (id, start, extra = {}) => ({
+  id,
+  takeId: 'calm',
+  timelineStartFrame: start,
+  sourceStartFrame: start,
+  durationFrames: 60,
+  ...extra,
+});
+
+test('autoBase: round-trip keeps segments, pace, look id + intensity, provenance', () => {
+  const autoBase = {
+    segments: [
+      baseSegment('base-a', 0, { maskAutoPresetId: 'hype', backgroundOpacity: 0.5, cloneTakeId: 'wild' }),
+      baseSegment('base-b', 60, {
+        transitionIn: { kind: 'whip-pan', durationFrames: 12, autoPresetId: 'hype' },
+      }),
+    ],
+    shuffleFrequency: 'fast',
+    lookId: 'warm',
+    lookIntensity: 0.35,
+  };
+  const loaded = roundTripProject(storedProject({ autoBase }));
+  assert.deepEqual(loaded.edl.autoBase, autoBase);
+  // Explicit 0 intensity is a real captured value, not absent.
+  const zero = roundTripProject(
+    storedProject({ autoBase: { ...autoBase, lookIntensity: 0 } }),
+  );
+  assert.equal(zero.edl.autoBase.lookIntensity, 0);
+});
+
+test('autoBase: lookIntensity clamps 0..1; junk drops the field, never the base', () => {
+  const withIntensity = (lookIntensity) =>
+    roundTripProject(
+      storedProject({
+        autoBase: { segments: [baseSegment('base-a', 0)], lookId: 'warm', lookIntensity },
+      }),
+    ).edl.autoBase;
+  assert.equal(withIntensity(1.7).lookIntensity, 1);
+  assert.equal(withIntensity(-0.2).lookIntensity, 0);
+  for (const junk of ['0.5', null, true, {}]) {
+    const base = withIntensity(junk);
+    assert.ok(base, `base survives lookIntensity ${JSON.stringify(junk)}`);
+    assert.equal('lookIntensity' in base, false, 'junk intensity drops to absent');
+    assert.equal(base.lookId, 'warm');
+  }
+});
+
+test('autoBase: over the 2048 cap drops WHOLE, never a truncated base', () => {
+  const segments = Array.from({ length: 2049 }, (_, i) =>
+    baseSegment(`base-${i}`, i * 60),
+  );
+  const loaded = roundTripProject(storedProject({ autoBase: { segments, lookId: 'warm' } }));
+  assert.equal('autoBase' in loaded.edl, false, 'over-cap snapshot dropped whole');
+  assert.equal(loaded.edl.segments.length, 2, 'live edit untouched');
+  // Exactly at the cap the snapshot survives entire.
+  const atCap = roundTripProject(
+    storedProject({ autoBase: { segments: segments.slice(0, 2048) } }),
+  );
+  assert.equal(atCap.edl.autoBase.segments.length, 2048);
+});
+
+test('autoBase: junk entries sanitise at original index (no shift into index 0)', () => {
+  const transitionIn = { kind: 'dip', durationFrames: 12 };
+  const loaded = roundTripProject(
+    storedProject({
+      autoBase: {
+        segments: [
+          'junk',
+          baseSegment('base-b', 60, { transitionIn }),
+          { id: 'broken' },
+          baseSegment('base-c', 120, { transitionIn }),
+        ],
+      },
+    }),
+  );
+  assert.deepEqual(
+    loaded.edl.autoBase.segments.map((s) => s.id),
+    ['base-b', 'base-c'],
+    'junk entries drop individually',
+  );
+  // base-b was stored at index 1: its entry boundary is real and
+  // must not be stripped by the junk ahead of it.
+  assert.deepEqual(loaded.edl.autoBase.segments[0].transitionIn, transitionIn);
+  assert.deepEqual(loaded.edl.autoBase.segments[1].transitionIn, transitionIn);
+  // A genuine index-0 segment still loses its (boundary-less)
+  // transition, junk later in the list notwithstanding.
+  const first = roundTripProject(
+    storedProject({
+      autoBase: {
+        segments: [baseSegment('base-a', 0, { transitionIn }), null, baseSegment('base-b', 60, { transitionIn })],
+      },
+    }),
+  );
+  assert.equal('transitionIn' in first.edl.autoBase.segments[0], false);
+  assert.deepEqual(first.edl.autoBase.segments[1].transitionIn, transitionIn);
+});
+
+test('legacy: project without cutOn/autoBase/provenance hydrates byte-identically', () => {
+  const legacy = storedProject();
+  const loaded = roundTripProject(legacy);
+  assert.equal(JSON.stringify(loaded), JSON.stringify(legacy));
+  assert.equal('cutOn' in loaded, false, "absent cutOn stays absent (store reads 'beat')");
+  assert.equal('autoBase' in loaded.edl, false);
+  assert.equal('autoPlacements' in loaded.edl, false);
+  // A known cutOn round-trips; junk drops back to absent = beat.
+  assert.equal(roundTripProject(storedProject({}, { cutOn: 'kick' })).cutOn, 'kick');
+  assert.equal('cutOn' in roundTripProject(storedProject({}, { cutOn: 'loud' })), false);
+});
+
+// ---------------------------------------------------------------------
+// Edit-mode carry audit: every re-cut (fast cuts / repeat /
+// stutter / fast–slow–fast) carries the whole per-cut layer —
+// mask layer + maskAutoPresetId stamp, backgroundOpacity,
+// cloneTakeId, personTransform, videoEffects, speed — while
+// transitionIn is stripped by design (the editor re-applies the
+// Auto combo after a rhythm re-cut) and maskEnabled drops only
+// on fast-cut pieces reassigned to another take (plate rule).
+// ---------------------------------------------------------------------
+
+test('modes: carry audit — per-cut layer rides every piece, transitions strip', () => {
+  const layer = {
+    maskEnabled: false,
+    maskEffect: { mode: 'hearts' },
+    outlineOnly: true,
+    maskAutoPresetId: 'hype',
+    backgroundOpacity: 0.5,
+    cloneTakeId: 'wild',
+    personTransform: { scale: 1.2, offsetX: 0.1, offsetY: -0.1 },
+    videoEffects: [fxShake()],
+    speed: 0.5,
+  };
+  const edl = maskEdl([
+    { id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 60, ...layer },
+    {
+      id: 'b', takeId: 'mid', sourceStartFrame: 60, durationFrames: 60, ...layer,
+      transitionIn: { kind: 'dip', durationFrames: 12, autoPresetId: 'hype' },
+    },
+  ]);
+  const assertLayer = (segments, label) => {
+    assert.ok(segments.length > 0, label);
+    for (const s of segments) {
+      assert.equal(s.maskEffect?.mode, 'hearts', `${label}/${s.id} mask layer`);
+      assert.equal(s.outlineOnly, true, `${label}/${s.id} outlineOnly`);
+      assert.equal(s.maskAutoPresetId, 'hype', `${label}/${s.id} stamp`);
+      assert.equal(s.backgroundOpacity, 0.5, `${label}/${s.id} opacity`);
+      assert.equal(s.cloneTakeId, 'wild', `${label}/${s.id} clone`);
+      assert.deepEqual(s.personTransform, layer.personTransform, `${label}/${s.id} framing`);
+      assert.equal(s.videoEffects?.length, 1, `${label}/${s.id} videoEffects`);
+      assert.equal('transitionIn' in s, false, `${label}/${s.id} transition stripped by design`);
+    }
+  };
+
+  // Fast cuts: layer rides even reassigned pieces; maskEnabled
+  // (plate-specific) survives only on the piece's original take.
+  const fast = applyFastCuts(edl, ['calm', 'mid']);
+  assertLayer(fast.segments, 'fast');
+  for (const s of fast.segments) {
+    assert.equal(s.speed, 0.5, `fast/${s.id} speed`);
+    const originalTake = s.id.startsWith('a') ? 'calm' : 'mid';
+    if (s.takeId === originalTake) assert.equal(s.maskEnabled, false, `fast/${s.id} own take keeps override`);
+    else assert.equal('maskEnabled' in s, false, `fast/${s.id} reassigned piece inherits plate`);
+  }
+
+  // Repeat + stutter: same cut, same take — everything rides,
+  // maskEnabled included.
+  for (const [label, options] of [['repeat', REPEAT_MODE], ['stutter', STUTTER_MODE]]) {
+    const looped = applyRepeat(edl, 'a', 0, options);
+    assertLayer(looped.segments, label);
+    for (const s of looped.segments) {
+      assert.equal(s.speed, 0.5, `${label}/${s.id} speed`);
+      assert.equal(s.maskEnabled, false, `${label}/${s.id} maskEnabled`);
+    }
+  }
+
+  // Fast–slow–fast: layer rides; the middle stretch's speed is
+  // the mode's own 0.5x (here coincidentally the stored speed).
+  const fsf = applyFastSlowFast(edl, ['calm', 'mid'], 240);
+  assertLayer(fsf.segments, 'fast-slow-fast');
+});
+
+test('modes: repeat target maps by timeline frame after a base restore', () => {
+  const restored = maskEdl([
+    { id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 60 },
+    { id: 'b', takeId: 'mid', sourceStartFrame: 60, durationFrames: 60 },
+    { id: 'c', takeId: 'wild', sourceStartFrame: 120, durationFrames: 60 },
+  ]);
+  // Selected was a rhythm piece of b in the pre-restore cut: its
+  // id is gone from the restored base, its timeline frame is not.
+  assert.equal(
+    repeatTargetSegmentId(restored.segments, { id: 'b-r2', timelineStartFrame: 90 }),
+    'b',
+  );
+  // Exact id wins even when the frame points elsewhere.
+  assert.equal(
+    repeatTargetSegmentId(restored.segments, { id: 'c', timelineStartFrame: 10 }),
+    'c',
+  );
+  // No selection = first cut (historical fallback); a frame past
+  // the rebuilt end clamps to the last cut, never back to first.
+  assert.equal(repeatTargetSegmentId(restored.segments, null), 'a');
+  assert.equal(
+    repeatTargetSegmentId(restored.segments, { id: 'gone', timelineStartFrame: 999 }),
+    'c',
+  );
+  assert.equal(repeatTargetSegmentId([], { id: 'a', timelineStartFrame: 0 }), undefined);
+  // And the mapped id loops b, not the first cut.
+  const looped = applyRepeat(
+    restored,
+    repeatTargetSegmentId(restored.segments, { id: 'b-s1', timelineStartFrame: 75 }),
+    0,
+    REPEAT_MODE,
+  );
+  assert.ok(looped.segments.some((s) => s.id === 'b-r2'), 'b looped');
+  assert.ok(!looped.segments.some((s) => s.id === 'a-r2'), 'a not looped');
 });

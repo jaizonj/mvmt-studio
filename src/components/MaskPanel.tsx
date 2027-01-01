@@ -103,6 +103,60 @@ import { PersonEffectPicker } from './PersonEffectPicker';
 import { CALM_SPRING } from './ui/motion';
 import { SegmentedControl } from './SegmentedControl';
 
+/** Display name of the plate on a take, for the collapsed
+ *  Background replacement row ("On · Acid Rave") — the row used
+ *  to say only On/Off, so which plate was live stayed hidden
+ *  until the section opened. Catalog plates resolve their tile
+ *  label; user media uses its file name; the kind tiles use
+ *  their tile names. Null when no plate is on. */
+function plateNameFor(
+  background: TakeBackground | null | undefined,
+  clipTakeLabel?: string,
+): string | null {
+  if (!background) return null;
+  const catalogLabel = (id: string | undefined): string | null => {
+    if (!id) return null;
+    for (const catalog of [
+      LOCATION_BACKGROUNDS,
+      POSTER_BACKGROUNDS,
+      GRAPHIC_POSTER_BACKGROUNDS,
+      HQ_POSTER_BACKGROUNDS,
+      PHOTO_POSTER_BACKGROUNDS,
+      POSTER_ART_BACKGROUNDS,
+      ANIMATED_LOOP_BACKGROUNDS,
+      ANIMATED_POSTER_BACKGROUNDS,
+    ]) {
+      const entry = catalog.find((candidate) => candidate.id === id);
+      if (entry) return entry.label;
+    }
+    return null;
+  };
+  switch (background.kind) {
+    case 'location':
+      return catalogLabel(background.locationId) ?? 'Location';
+    case 'poster':
+      return background.uri
+        ? (background.name ?? 'My Poster')
+        : (catalogLabel(background.posterId) ?? 'Poster');
+    case 'video':
+      return background.name ?? 'My Video';
+    case 'photo':
+      return background.name ?? 'Photo';
+    case 'clip':
+      return clipTakeLabel ?? 'Another take';
+    case 'solid':
+      return 'Solid';
+    case 'gradient':
+      return 'Gradient';
+    case 'blurred':
+      return 'Blurred room';
+    case 'transparent':
+      return 'Transparent';
+    default:
+      return null;
+  }
+}
+
 /** One picker tile. A real component (not a render helper
  *  function) so onPress is an event-handler prop: tile handlers
  *  may read refs (pendingOffPatchRef via apply, lastPosterRef
@@ -376,12 +430,14 @@ const MaskProgressStatus = memo(function MaskProgressStatus({
 
 /**
  * Outline effects (2026-12-26): the Mask tab's main value — an
- * effect ringed around the person over the ORIGINAL room, no
- * background replacement. The picker lists every outline-capable
- * mode from the posterStencil meta (new modes appear as the core
- * catalog grows), with contract labels as fallback so a mode is
- * never blank. Applying writes the cut's maskEffect + outlineOnly
- * through the editor callbacks — this panel never touches the EDL.
+ * effect ringed around the person, over the take's plate when
+ * one is on and the original room when it is not. The picker
+ * lists every outline-capable mode from the posterStencil meta
+ * (new modes appear as the core catalog grows), with contract
+ * labels as fallback so a mode is never blank. Applying writes
+ * the cut's maskEffect through the editor callbacks (never
+ * outlineOnly — that would discard a picked plate); this panel
+ * never touches the EDL.
  */
 const OUTLINE_MODE_IDS = OUTLINE_EFFECT_MODES;
 
@@ -569,8 +625,8 @@ export const MaskPanel = memo(function MaskPanel({
   hasSelectedCut?: boolean;
   /** e.g. "Cut 3" — named in the outline scope row. */
   cutLabel?: string;
-  /** Write maskEffect (+ outlineOnly) on this cut or every cut;
-   *  null config = explicit none. Editor commits + rebuilds. */
+  /** Write maskEffect on this cut or every cut (background
+   *  untouched); null config = explicit none. Editor commits. */
   onApplyOutlineEffect?: (
     config: PersonRenderConfig | null,
     scope: 'cut' | 'all',
@@ -1014,6 +1070,13 @@ export const MaskPanel = memo(function MaskPanel({
   const enabledCount = studio.takes.filter((t) =>
     sanitizeTakeBackground(t.background),
   ).length;
+  // Collapsed-row value names the live plate ("On · Acid Rave").
+  const plateName = plateNameFor(
+    current,
+    current?.kind === 'clip'
+      ? studio.takes.find((t) => t.id === current.sourceTakeId)?.displayName
+      : undefined,
+  );
   const lastPlateByTakeRef = useRef<Record<string, TakeBackground>>({});
   useEffect(() => {
     if (current && maskTake) lastPlateByTakeRef.current[maskTake.id] = current;
@@ -1337,7 +1400,9 @@ export const MaskPanel = memo(function MaskPanel({
         style={styles.disclosureRow}>
         <Text style={styles.sliderLabel}>Background replacement</Text>
         <View style={styles.disclosureValue}>
-          <Text style={styles.sliderValue}>{enabled ? 'On' : 'Off'}</Text>
+          <Text style={[styles.sliderValue, styles.disclosurePlateName]} numberOfLines={1}>
+            {enabled ? (plateName ? `On · ${plateName}` : 'On') : 'Off'}
+          </Text>
           <Ionicons
             name={backgroundOpen ? 'chevron-up' : 'chevron-down'}
             size={16}
@@ -2681,6 +2746,8 @@ const styles = StyleSheet.create({
   sliderLabelRow: { flexDirection: 'row', justifyContent: 'space-between' },
   sliderLabel: { fontSize: 15, color: colors.label },
   sliderValue: { fontSize: 13, color: colors.labelSecondary, fontVariant: ['tabular-nums'] },
+  // Long plate/file names truncate instead of squeezing the row label.
+  disclosurePlateName: { maxWidth: 180, flexShrink: 1 },
   animateRow: {
     flexDirection: 'row',
     alignItems: 'center',

@@ -568,8 +568,16 @@ enum PersonMaskEngine {
 
   private static let jobsLock = NSLock()
   private static var jobs: [String: JobBox] = [:]
-  /// Last preparation failure per take (diagnostics): JS used to
-  /// see only "failed". Bounded, cleared on success.
+  /// Last mask failure per take (diagnostics): JS used to
+  /// see only "failed". Bounded. Retained while the take's
+  /// cache is missing/preparing so a real failure surfaces
+  /// as statusJSON's failureReason, and cleared when the
+  /// cache reports ready (clearFailure, called from
+  /// statusJSON's ready branch — every prepare() success
+  /// exit returns through it), so a transient interim
+  /// live-miss recorded while the cache was still preparing
+  /// cannot stick and later masquerade as a prep failure
+  /// when the cache is missing again.
   private static var lastFailureByTake: [String: String] = [:]
   static func recordFailure(takeId: String, reason: String) {
     guard !takeId.isEmpty else { return }
@@ -582,6 +590,17 @@ enum PersonMaskEngine {
   static func lastFailure(takeId: String) -> String? {
     jobsLock.lock(); defer { jobsLock.unlock() }
     return lastFailureByTake[takeId]
+  }
+  /// Forget a take's recorded failure: its matte is ready,
+  /// so whatever failed before (prep error, interim live
+  /// miss) no longer describes the take. Only the ready
+  /// transition calls this — a missing/preparing status
+  /// must keep surfacing the failure until a success.
+  static func clearFailure(takeId: String) {
+    guard !takeId.isEmpty else { return }
+    jobsLock.lock()
+    lastFailureByTake.removeValue(forKey: takeId)
+    jobsLock.unlock()
   }
   private static let gate = PersonMaskGate()
 
@@ -763,6 +782,16 @@ enum PersonMaskEngine {
       guard let directory = self.directory(for: url, takeId: takeId, recipe: candidate),
         let index = readIndex(directory: directory)
       else { continue }
+      // Ready transition: any failure recorded before this
+      // matte landed (prep error, transient interim live
+      // miss) is stale now — clear it so it cannot stick
+      // as failureReason if the cache is missing again
+      // later. Every prepare() success exit (cache hit,
+      // waited/twin job, fresh bake) returns through this
+      // branch; missing/preparing below deliberately do
+      // not clear, so a real failure keeps surfacing
+      // until a success.
+      clearFailure(takeId: takeId)
       stampUsed(directory: directory)
       let videoURL = directory.appendingPathComponent("mask.mov")
       let bytes = (try? FileManager.default.attributesOfItem(atPath: videoURL.path))?[.size] as? NSNumber

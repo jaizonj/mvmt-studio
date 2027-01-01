@@ -55,7 +55,7 @@
     "doctor": "expo-doctor",
     "test": "node -e \"const {spawnSync}=require('node:child_process');const scripts=Object.keys(require('./package.json').scripts).filter((name)=>name.startsWith('test:'));if(!scripts.length){console.error('No test:* scripts found');process.exit(1);}const failed=[];for(const name of scripts){console.log('\\n=== npm run '+name+' ===');const result=spawnSync('npm',['run',name],{stdio:'inherit',shell:true});if(result.error||result.status!==0)failed.push(name);}if(failed.length){console.error('\\nFailed: '+failed.join(', '));process.exit(1);}console.log('\\nAll '+scripts.length+' test:* scripts passed.');\"",
     "test:shuffle": "tsc --ignoreConfig src/lib/shuffle.ts src/lib/analysis.ts --outDir tests/.build --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/shuffle.test.cjs",
-    "test:edl": "tsc --ignoreConfig src/lib/shuffleEdl.ts src/lib/editModes.ts --outDir tests/.build-edl --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/edl.test.cjs",
+    "test:edl": "tsc --ignoreConfig src/lib/shuffleEdl.ts src/lib/editModes.ts src/lib/persistence.ts --outDir tests/.build-edl --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/edl.test.cjs",
     "test:lyrics": "tsc --ignoreConfig src/lib/lyrics.ts --outDir tests/.build-lyrics --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/lyrics.test.cjs",
     "test:library": "tsc --ignoreConfig src/lib/songLibrary.ts --outDir tests/.build-library --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/library.test.cjs",
     "test:looks": "tsc --ignoreConfig src/lib/looks.ts src/lib/exportSize.ts src/lib/loudness.ts --outDir tests/.build-looks --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/looks.test.cjs",
@@ -87,7 +87,8 @@
     "test:pass3-critic": "node --test tests/pass3-critic.test.cjs",
     "test:editor-layout": "tsc --ignoreConfig src/lib/editorLayout.ts --outDir tests/.build-editor-layout --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/editor-layout.test.cjs",
     "test:auto-effects": "tsc --ignoreConfig src/lib/autoEffects.ts src/lib/maskExportFallback.ts src/lib/backgrounds.ts src/lib/persistence.ts src/lib/edl.ts --outDir tests/.build-auto-effects --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/auto-effects.test.cjs",
-    "test:video-effects": "tsc --ignoreConfig src/lib/videoEffects.ts --outDir tests/.build-video-effects --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/video-effects.test.cjs"
+    "test:video-effects": "tsc --ignoreConfig src/lib/videoEffects.ts --outDir tests/.build-video-effects --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/video-effects.test.cjs",
+    "test:drum-onsets": "tsc --ignoreConfig src/lib/drumOnsets.ts --outDir tests/.build-drum-onsets --rootDir . --module commonjs --target ES2022 --skipLibCheck && node --test tests/drum-onsets.test.cjs"
   },
   "private": true
 }

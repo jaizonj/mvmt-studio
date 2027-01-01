@@ -165,10 +165,11 @@ export interface EdlSegment {
    * take's person effect; null = explicit NONE on this cut (the
    * take's effect is suppressed here, plate otherwise as
    * resolved); a config = this cut's effect. A config renders
-   * over the resolved plate (poster/ambient/yours) — only
-   * `outlineOnly: true` forces the exact original room plate
-   * (kind 'blurred', blurAmount 0, dimAmount 0); a config with
-   * no plate to resolve (legacy orphan) keeps the room.
+   * over the resolved plate (poster/ambient/yours) — a resolved
+   * plate always wins, including over a legacy
+   * `outlineOnly: true`; only a config with no plate to resolve
+   * (legacy orphan) keeps the exact original room plate
+   * (kind 'blurred', blurAmount 0, dimAmount 0).
    * `maskEnabled: false` still suppresses
    * everything on the cut. Carried by layoutSegments /
    * validateEdl / persistence and honoured by
@@ -176,13 +177,23 @@ export interface EdlSegment {
    */
   maskEffect?: PersonRenderConfig | null;
   /**
-   * True = this cut renders over the original room plate
-   * (background untouched: kind 'blurred', blur 0, dim 0) with
-   * the cut effect (or the take's effect when maskEffect is
-   * absent). Absent/false = the take's plate as resolved.
+   * Legacy outline flag. A resolved poster/ambient/user plate
+   * WINS over it (backgrounds render over anything); it only
+   * selects the original room plate (kind 'blurred', blur 0,
+   * dim 0) when no plate resolves (orphan), with the cut
+   * effect (or the take's effect when maskEffect is absent).
+   * Absent/false = the take's plate as resolved.
    * Only `true` is ever stored.
    */
   outlineOnly?: boolean;
+  /**
+   * Provenance: id of the Auto preset that set this cut's mask
+   * effect. Bookkeeping only — rendering never reads it.
+   * Absent = not set by an Auto preset (legacy cuts store
+   * byte-identically). Only a sane string survives layout /
+   * validation (see sanitizeAutoPresetId).
+   */
+  maskAutoPresetId?: string;
   /**
    * Per-cut background plate opacity override 0..1 (2026-12-26
    * clone+opacity contract). Absent = inherit the take plate's
@@ -237,9 +248,11 @@ export interface EdlSegment {
 /** The per-cut mask fields forwarded to the take-background
  *  resolver (third argument of `takeBackground`): the segment's
  *  sanitised maskEffect (absent = inherit, null = explicit
- *  none, config = this cut's effect) and outlineOnly flag.
- *  backgroundRequestForTake accepts the same shape in its
- *  options, so the editor/export wiring forwards it verbatim. */
+ *  none, config = this cut's effect) and legacy outlineOnly
+ *  flag (a resolved plate wins over it; it only selects the
+ *  room when no plate resolves). backgroundRequestForTake
+ *  accepts the same shape in its options, so the
+ *  editor/export wiring forwards it verbatim. */
 export interface CutMaskOverride {
   maskEffect?: PersonRenderConfig | null;
   outlineOnly?: boolean;
@@ -311,6 +324,28 @@ export function sanitizeCloneTakeId(value: unknown): string | undefined {
 }
 
 /**
+ * Sanitised provenance / base string (maskAutoPresetId,
+ * transition autoPresetId, autoBase shuffleFrequency/lookId):
+ * only a sane string survives — a string that is non-empty
+ * after trimming, at most 128 chars, with no control
+ * characters. Anything else (absent, junk from an old or
+ * hand-edited file) reads as absent, so legacy cuts store and
+ * request byte-identically. The single sanitisation point —
+ * layout, validation and the segment copy paths all read
+ * these fields through here. (Preset-id validity against the
+ * Auto catalog is not checked here: that would cycle into
+ * autoEffects.ts, and provenance must survive a preset being
+ * renamed/removed.)
+ */
+export function sanitizeAutoPresetId(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 128) return undefined;
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+/**
  * Sanitised per-cut video effects stack: the catalog sanitiser
  * (src/lib/videoEffects.ts — unknown kinds dropped, params
  * completed/clamped, duplicate ids keep the first, capped per
@@ -363,6 +398,77 @@ function carriedAutoPlacements(base: Edl): AutoPlacement[] | undefined {
   const placements = base.autoPlacements;
   if (!Array.isArray(placements) || placements.length === 0) return undefined;
   return placements.map((placement) => ({ ...placement }));
+}
+
+/** One autoBase segment, copied (never aliased — nested
+ *  transition/mask/person/effect objects copied too) with its
+ *  provenance strings sanitised. Structural otherwise: the
+ *  snapshot's timing/source fields ride verbatim, exactly as
+ *  autoPlacements entries do. */
+function copiedAutoBaseSegment(segment: EdlSegment): EdlSegment {
+  const copy: EdlSegment = { ...segment };
+  const maskAutoPresetId = sanitizeAutoPresetId(segment.maskAutoPresetId);
+  if (maskAutoPresetId) copy.maskAutoPresetId = maskAutoPresetId;
+  else delete copy.maskAutoPresetId;
+  if (segment.transitionIn && typeof segment.transitionIn === 'object') {
+    const transitionIn = { ...segment.transitionIn };
+    if (transitionIn.params && typeof transitionIn.params === 'object') {
+      transitionIn.params = { ...transitionIn.params };
+    }
+    const autoPresetId = sanitizeAutoPresetId(transitionIn.autoPresetId);
+    if (autoPresetId) transitionIn.autoPresetId = autoPresetId;
+    else delete transitionIn.autoPresetId;
+    copy.transitionIn = transitionIn;
+  }
+  if (segment.maskEffect && typeof segment.maskEffect === 'object') {
+    copy.maskEffect = { ...segment.maskEffect };
+  }
+  if (segment.personTransform && typeof segment.personTransform === 'object') {
+    copy.personTransform = { ...segment.personTransform };
+  }
+  if (Array.isArray(segment.videoEffects)) {
+    copy.videoEffects = segment.videoEffects.map((effect) => ({
+      ...effect,
+      ...(effect.params && typeof effect.params === 'object'
+        ? { params: { ...effect.params } }
+        : {}),
+    }));
+  }
+  return copy;
+}
+
+/**
+ * Carried Auto base snapshot for a layout rebuild: a fresh copy
+ * (segments copied, never aliased) when the base EDL carries
+ * one, absent when it carries none / an empty or malformed
+ * snapshot (legacy byte-identical). shuffleFrequency/lookId
+ * keep only sane strings and lookIntensity only a finite
+ * number (clamped 0..1, mirroring persistence hydration),
+ * independently — a junk value drops that field, never the
+ * snapshot. Dropping lookIntensity here would lose the
+ * persisted field on every layout rebuild.
+ */
+function carriedAutoBase(base: Edl): Edl['autoBase'] {
+  const raw = base.autoBase;
+  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.segments)) {
+    return undefined;
+  }
+  const segments = raw.segments
+    .filter((segment) => segment && typeof segment === 'object')
+    .map(copiedAutoBaseSegment);
+  if (segments.length === 0) return undefined;
+  const shuffleFrequency = sanitizeAutoPresetId(raw.shuffleFrequency);
+  const lookId = sanitizeAutoPresetId(raw.lookId);
+  const lookIntensity =
+    typeof raw.lookIntensity === 'number' && Number.isFinite(raw.lookIntensity)
+      ? Math.min(1, Math.max(0, raw.lookIntensity))
+      : undefined;
+  return {
+    segments,
+    ...(shuffleFrequency ? { shuffleFrequency } : {}),
+    ...(lookId ? { lookId } : {}),
+    ...(lookIntensity !== undefined ? { lookIntensity } : {}),
+  };
 }
 
 /**
@@ -465,6 +571,14 @@ export interface EdlSegmentTransition {
   /** Stored kind/duration/intensity came from the feature scorer. */
   autoScored?: boolean;
   /**
+   * Provenance: id of the Auto preset that set this boundary's
+   * transition. Bookkeeping only — rendering never reads it.
+   * Absent = not set by an Auto preset (legacy transitions
+   * store byte-identically). Only a sane string survives
+   * sanitisation (see sanitizeAutoPresetId).
+   */
+  autoPresetId?: string;
+  /**
    * Location jump-cut on the beat: the background location swaps
    * hard on the beat nearest the boundary instead of blending
    * through the transition (paired with backgroundMode
@@ -547,6 +661,11 @@ export function sanitizeTransitionIn(
   if (raw.auto === true) extras.auto = true;
   // Scored provenance only means anything alongside Auto.
   if (raw.auto === true && raw.autoScored === true) extras.autoScored = true;
+  // Auto-preset provenance: only a sane string survives,
+  // independent of the auto flag (a preset can leave a hard
+  // cut / a later manual tweak keeps its origin recorded).
+  const autoPresetId = sanitizeAutoPresetId(raw.autoPresetId);
+  if (autoPresetId) extras.autoPresetId = autoPresetId;
   if (raw.locked === true) extras.locked = true;
   if (
     typeof raw.easing === 'string' &&
@@ -752,13 +871,22 @@ export interface TransitionWindow {
  * The effective transition windows of an EDL — the resolved form
  * of every segment's `transitionIn`, ready for the native builder.
  * A window spans [boundary − half, boundary + half]; the half is
- * the requested duration / 2, clamped so a window never exceeds
- * its neighbouring cuts and never overlaps the window next to it
- * (each half is at most half the gap to the neighbouring
- * boundary). A transition on the first segment (no boundary) or a
- * window clamped below 1 frame produces nothing. Total timeline
- * length is unchanged — windows overlap the boundary, they never
- * extend the cut.
+ * the requested duration / 2, capped at a third of the shorter
+ * neighbouring cut's TIMELINE length (floor(minNeighbour / 3))
+ * so every cut keeps a masked body outside its transitions:
+ * a 15f cut in a fast/rapid shuffle hosts at most a 5f half on
+ * each side (5f in + 5f body + 5f out), 8f/7f cuts a 2f half,
+ * and a 30f cut is unchanged for a 15f transition (half 7f).
+ * The cap also makes neighbouring windows non-overlapping by
+ * construction (each side takes at most a third of the shared
+ * cut). A window is never dropped for shrinking — its
+ * effective duration may fall below the catalog minimum —
+ * except when the shorter neighbour is under 3 frames, where
+ * the cap is 0 and the boundary hard-cuts. A transition on
+ * the first segment (no boundary) produces nothing. Total
+ * timeline length is unchanged — windows overlap the boundary,
+ * they never extend the cut. Preview and export share this
+ * builder, so both reserve the same body.
  */
 export function transitionWindows(
   edl: Edl,
@@ -784,7 +912,13 @@ export function transitionWindows(
       resolvedDef.maxDurationFrames,
       Math.max(resolvedDef.minDurationFrames, t.durationFrames),
     );
-    const half = Math.min(Math.floor(clampedDuration / 2), prevDur, nextDur);
+    // Masked-body reserve: cap the half at a third of the
+    // shorter neighbour (see the function doc). The catalog
+    // minimum clamps the REQUESTED duration above; the
+    // effective window may still shrink below it here rather
+    // than swallowing a fast cut whole or being dropped.
+    const bodyReserveCap = Math.floor(Math.min(prevDur, nextDur) / 3);
+    const half = Math.min(Math.floor(clampedDuration / 2), bodyReserveCap);
     if (half < 1) continue;
     raw.push({
       boundaryFrame: edl.segments[i].timelineStartFrame,
@@ -847,9 +981,12 @@ export function transitionWindows(
       locked: t.locked === true,
     });
   }
-  // Resolve overlaps between neighbouring windows: two windows
-  // [B1−h1, B1+h1] and [B2−h2, B2+h2] overlap exactly when
-  // h1 + h2 > B2 − B1, so cap each half at half the gap.
+  // Neighbouring windows cannot overlap on a gapless EDL (the
+  // body-reserve cap gives each side at most a third of the
+  // shared cut). This stays as a safety net for malformed
+  // timeline starts: two windows [B1−h1, B1+h1] and
+  // [B2−h2, B2+h2] overlap exactly when h1 + h2 > B2 − B1, so
+  // cap each half at half the gap.
   for (let i = 0; i + 1 < raw.length; i += 1) {
     const gap = raw[i + 1].boundaryFrame - raw[i].boundaryFrame;
     if (raw[i].halfFrames + raw[i + 1].halfFrames > gap) {
@@ -915,6 +1052,24 @@ export interface Edl {
    * persistence.ts (known presets only, capped at 24).
    */
   autoPlacements?: AutoPlacement[];
+  /**
+   * Snapshot of the edit Auto was applied over (the pre-Auto
+   * segments, plus the shuffle frequency / look in effect), so
+   * a scoped vibe can be re-applied from — or undone back to —
+   * the base instead of stacking on its own output.
+   * Bookkeeping only — rendering never reads it. Absent = no
+   * Auto base recorded (legacy EDLs hydrate and store
+   * byte-identically; an empty/malformed snapshot is never
+   * stored). Carried by layoutSegments like autoPlacements
+   * (segments copied, never aliased; shuffleFrequency/lookId
+   * keep only sane strings, lookIntensity a finite 0..1).
+   */
+  autoBase?: {
+    segments: EdlSegment[];
+    shuffleFrequency?: string;
+    lookId?: string;
+    lookIntensity?: number;
+  };
 }
 
 /** Measured facts about one source asset (from native inspectAsset). */
@@ -1086,6 +1241,7 @@ export function layoutSegments(
     maskEnabled?: boolean;
     maskEffect?: PersonRenderConfig | null;
     outlineOnly?: boolean;
+    maskAutoPresetId?: string;
     backgroundOpacity?: number;
     cloneTakeId?: string;
     videoEffects?: VideoEffectInstance[];
@@ -1102,6 +1258,7 @@ export function layoutSegments(
         maskEnabled: _rawMask,
         maskEffect: _rawMaskEffect,
         outlineOnly: _rawOutlineOnly,
+        maskAutoPresetId: _rawMaskAutoPresetId,
         backgroundOpacity: _rawBackgroundOpacity,
         cloneTakeId: _rawCloneTakeId,
         videoEffects: _rawVideoEffects,
@@ -1125,6 +1282,9 @@ export function layoutSegments(
       // ever stores `true`.
       const maskEffect = sanitizeMaskEffect(_rawMaskEffect);
       const outlineOnly = sanitizeOutlineOnly(_rawOutlineOnly);
+      // Mask Auto provenance rides layout the same way: only a
+      // sane string is stored, absent/junk store nothing.
+      const maskAutoPresetId = sanitizeAutoPresetId(_rawMaskAutoPresetId);
       // Background opacity override + clone source ride layout
       // the same way: absent/junk store nothing, a clamped value
       // (incl. explicit 1) and a take id round-trip.
@@ -1145,6 +1305,7 @@ export function layoutSegments(
         ...(maskEnabled !== undefined ? { maskEnabled } : {}),
         ...(maskEffect !== undefined ? { maskEffect } : {}),
         ...(outlineOnly ? { outlineOnly } : {}),
+        ...(maskAutoPresetId ? { maskAutoPresetId } : {}),
         ...(backgroundOpacity !== undefined ? { backgroundOpacity } : {}),
         ...(cloneTakeId ? { cloneTakeId } : {}),
         ...(videoEffects ? { videoEffects } : {}),
@@ -1153,16 +1314,22 @@ export function layoutSegments(
       cursor += segmentTimelineDurationFrames(segment);
       return segment;
     });
-  // The Auto placement stack rides every layout rebuild (copied,
-  // never aliased; absent/empty stays absent so a legacy EDL
-  // round-trips byte-identically).
+  // The Auto placement stack and Auto base snapshot ride every
+  // layout rebuild (copied, never aliased; absent/empty stays
+  // absent so a legacy EDL round-trips byte-identically).
   const autoPlacements = carriedAutoPlacements(base);
-  const { autoPlacements: _basePlacements, ...baseRest } = base;
+  const autoBase = carriedAutoBase(base);
+  const {
+    autoPlacements: _basePlacements,
+    autoBase: _baseAutoBase,
+    ...baseRest
+  } = base;
   return {
     ...baseRest,
     segments,
     totalFrames: cursor,
     ...(autoPlacements ? { autoPlacements } : {}),
+    ...(autoBase ? { autoBase } : {}),
   };
 }
 
@@ -1195,6 +1362,7 @@ export function validateEdl(edl: Edl, assets: AssetMeasure[]): EdlValidation {
     maskEnabled?: boolean;
     maskEffect?: PersonRenderConfig | null;
     outlineOnly?: boolean;
+    maskAutoPresetId?: string;
     backgroundOpacity?: number;
     cloneTakeId?: string;
     videoEffects?: VideoEffectInstance[];
@@ -1234,6 +1402,10 @@ export function validateEdl(edl: Edl, assets: AssetMeasure[]): EdlValidation {
     // clamping a source range never changes this cut's effect.
     const maskEffect = sanitizeMaskEffect(segment.maskEffect);
     const outlineOnly = sanitizeOutlineOnly(segment.outlineOnly);
+    // Mask Auto provenance rides validation too (only a sane
+    // string; the transition's autoPresetId and the EDL's
+    // autoBase ride via layoutSegments below).
+    const maskAutoPresetId = sanitizeAutoPresetId(segment.maskAutoPresetId);
     // Opacity override + clone source ride validation too.
     const backgroundOpacity = sanitizeBackgroundOpacity(segment.backgroundOpacity);
     const cloneTakeId = sanitizeCloneTakeId(segment.cloneTakeId);
@@ -1253,6 +1425,7 @@ export function validateEdl(edl: Edl, assets: AssetMeasure[]): EdlValidation {
       ...(maskEnabled !== undefined ? { maskEnabled } : {}),
       ...(maskEffect !== undefined ? { maskEffect } : {}),
       ...(outlineOnly ? { outlineOnly } : {}),
+      ...(maskAutoPresetId ? { maskAutoPresetId } : {}),
       ...(backgroundOpacity !== undefined ? { backgroundOpacity } : {}),
       ...(cloneTakeId ? { cloneTakeId } : {}),
       ...(videoEffects ? { videoEffects } : {}),
@@ -1377,6 +1550,9 @@ export function edlWithKeyframeSpeeds(
         ? { maskEffect: sanitizeMaskEffect(segment.maskEffect) }
         : {}),
       ...(sanitizeOutlineOnly(segment.outlineOnly) ? { outlineOnly: true } : {}),
+      ...(sanitizeAutoPresetId(segment.maskAutoPresetId)
+        ? { maskAutoPresetId: sanitizeAutoPresetId(segment.maskAutoPresetId) }
+        : {}),
       ...(sanitizeBackgroundOpacity(segment.backgroundOpacity) !== undefined
         ? { backgroundOpacity: sanitizeBackgroundOpacity(segment.backgroundOpacity) }
         : {}),
@@ -1425,19 +1601,21 @@ export function defaultMaskEnabledBackground(): CompositeClipBackground {
 }
 
 /**
- * The exact-original-room plate an outline cut renders over
- * (2026-12-26 contract): kind 'blurred' with blurAmount 0 and
- * dimAmount 0 — native radius 0 at blur 0, so the plate is the
- * clip's own frame untouched and only the outline graphics are
- * added. Mask settings (edge/lightMatch/recipe/pro overrides)
- * carry from the resolver's plate when there is one; plate
- * identity fields (catalog/uri/poster/gradient/colour) never
- * ride — there is no replacement background to identify.
- * `effect` is the render block to stamp: a cut effect payload,
- * the take's render/renderLayers (inherit), or {} (explicit
- * none). backgroundRequestForTake builds the same plate from
- * the take stack; this builder-side copy guarantees the
- * contract even for an unwired resolver.
+ * The exact-original-room plate an orphan outline cut renders
+ * over — only when NO poster/ambient/user plate resolves (a
+ * resolved plate always wins over legacy outlineOnly): kind
+ * 'blurred' with blurAmount 0 and dimAmount 0 — native radius
+ * 0 at blur 0, so the plate is the clip's own frame untouched
+ * and only the outline graphics are added. Mask settings
+ * (edge/lightMatch/recipe/pro overrides) carry from the
+ * resolver's plate when there is one; plate identity fields
+ * (catalog/uri/poster/gradient/colour) never ride — there is
+ * no replacement background to identify. `effect` is the
+ * render block to stamp: a cut effect payload, the take's
+ * render/renderLayers (inherit), or {} (explicit none).
+ * backgroundRequestForTake builds the same plate from the
+ * take stack; this builder-side copy guarantees the contract
+ * even for an unwired resolver.
  */
 export function outlinePlateBackground(
   base: CompositeClipBackground | undefined,
@@ -1456,7 +1634,7 @@ export function outlinePlateBackground(
       : {}),
     ...(base?.edgeDetail ? { edgeDetail: { ...base.edgeDetail } } : {}),
     ...(base?.composite ? { composite: { ...base.composite } } : {}),
-    // Plate opacity + clone source survive the outline forcing;
+    // Plate opacity + clone source survive onto the room plate;
     // edlToCompositeRequest re-resolves both authoritatively.
     ...(base?.backgroundOpacity !== undefined
       ? { backgroundOpacity: base.backgroundOpacity }
@@ -1644,23 +1822,29 @@ export function edlToCompositeRequest(
      * dormant mask/effect stack, so preview and export force
      * identically through this one builder. The builder enforces
      * the override itself either way — `false` suppresses any
-     * plate the callback returns, and `true` falls back to
-     * `defaultMaskEnabledBackground()` when the callback yields
-     * none — so an unwired caller can never silently render the
-     * opposite of what the cut says.
+     * plate the callback returns, and `true` with no cut effect
+     * falls back to `defaultMaskEnabledBackground()` when the
+     * callback yields none — so an unwired caller can never
+     * silently render the opposite of what the cut says. With a
+     * cut effect present the fallback does NOT invent that
+     * poster: the orphan branch below returns the exact-room
+     * plate, so the outline/effect renders over the untouched
+     * original exactly as the wired path resolves it.
      *
      * The segment's per-cut mask effect / outline flag ride as
-     * the third argument (CutMaskOverride, sanitised): ONLY
-     * outlineOnly forces the exact original-room plate (kind
-     * 'blurred', blur 0, dim 0); a maskEffect config without it
-     * renders over the resolved plate (legacy orphan with no
-     * plate keeps the room), render = the cut effect (or the
-     * take's effect when inheriting), and maskEffect null
-     * suppresses the take's effect on this cut. The builder
-     * enforces all of it itself
-     * (outlinePlateBackground) whether or not the resolver
-     * honours the third argument — backgroundRequestForTake
-     * does, so the wired path and the fallback agree.
+     * the third argument (CutMaskOverride, sanitised): a
+     * resolved poster/ambient/user plate WINS over a legacy
+     * outlineOnly — backgrounds render over anything — and
+     * only a cut with no plate to resolve (legacy orphan)
+     * keeps the exact original-room plate (kind 'blurred',
+     * blur 0, dim 0). A maskEffect config renders over the
+     * resolved plate, render = the cut effect (or the take's
+     * effect when inheriting), and maskEffect null suppresses
+     * the take's effect on this cut. The builder enforces all
+     * of it itself (outlinePlateBackground for the orphan
+     * room) whether or not the resolver honours the third
+     * argument — backgroundRequestForTake does, so the wired
+     * path and the fallback agree.
      *
      * The segment's backgroundOpacity override and cloneTakeId
      * ride the same third argument, and the builder likewise
@@ -1762,7 +1946,9 @@ export function edlToCompositeRequest(
     // true renders masked — the take's plate when it has one,
     // else the default poster plate (the wired resolver adds the
     // take's dormant mask/effect stack; the builder fallback
-    // below guarantees a plate even unwired). Either way the
+    // below guarantees a plate even unwired — except with a cut
+    // effect, where the orphan room plate below is the plate,
+    // never an invented poster). Either way the
     // clip's background presence is what maskRequiredTakeIds
     // reads, so a forced cut's take is prepared/gated and a
     // suppressed cut's is not (a masked transition window still
@@ -1772,14 +1958,15 @@ export function edlToCompositeRequest(
     // Per-cut mask effect / outline flag (2026-12-26, decoupled
     // 2026-12-30): sanitised here like maskEnabled. maskEnabled
     // false suppresses ALL of it (original room, no plate, no
-    // effect). ONLY outlineOnly forces the exact original-room
-    // plate; a maskEffect config without it renders over the
-    // resolved plate, and a legacy orphan (config, no plate)
-    // keeps the room — enforced below even if the resolver
-    // ignored the forwarded CutMaskOverride or yielded no plate
-    // at all (a cut effect on a plate-less take still renders).
-    // maskEffect null is explicit none: the take's plate stays,
-    // its effect is stripped for this cut.
+    // effect). A resolved poster/ambient/user plate WINS over
+    // a legacy outlineOnly — backgrounds render over anything;
+    // only a legacy orphan (outline/effect, no plate to
+    // resolve) keeps the exact original room — enforced below
+    // even if the resolver ignored the forwarded
+    // CutMaskOverride or yielded no plate at all (a cut effect
+    // on a plate-less take still renders). maskEffect null is
+    // explicit none: the take's plate stays, its effect is
+    // stripped for this cut.
     const maskEffect = sanitizeMaskEffect(segment.maskEffect);
     const outlineOnly = sanitizeOutlineOnly(segment.outlineOnly);
     // Per-cut plate opacity override + clone source, sanitised
@@ -1801,29 +1988,50 @@ export function edlToCompositeRequest(
             ...(backgroundOpacity !== undefined ? { backgroundOpacity } : {}),
             ...(cloneTakeId ? { cloneTakeId } : {}),
           }) ??
-          (maskEnabled === true ? defaultMaskEnabledBackground() : undefined));
+          // Unwired fallback: maskEnabled true with NO cut
+          // effect forces the default poster plate. With a cut
+          // effect the resolver yielding none means orphan —
+          // leave resolvedBackground undefined so the orphan
+          // branch below returns the exact-room plate (outline
+          // over the untouched original), matching the wired
+          // path instead of inventing a poster behind it.
+          (maskEnabled === true && !maskEffect
+            ? defaultMaskEnabledBackground()
+            : undefined));
     const rawClipBackground = ((): CompositeClipBackground | undefined => {
       if (maskEnabled === false) return undefined;
-      if (maskEffect && !outlineOnly && resolvedBackground) {
-        // Decoupled: the cut effect renders OVER the resolved
-        // plate (poster/ambient/yours + its opacity/clone,
-        // re-resolved authoritatively below), replacing the
-        // take's effect stack for this cut only.
-        const { render: _takeRender, renderLayers: _takeLayers, ...plate } =
-          resolvedBackground;
-        return {
-          ...plate,
-          render: personRenderPayload(maskEffect) as CompositeClipBackground['render'],
-        };
+      if (resolvedBackground) {
+        // A resolved poster/ambient/user plate WINS over a
+        // legacy outlineOnly:true — backgrounds render over
+        // anything; the room plate below is only for cuts
+        // with no plate to resolve. The cut effect (or its
+        // explicit absence) still applies over that plate:
+        // a config replaces the take's effect stack for this
+        // cut only (opacity/clone re-resolved authoritatively
+        // below), null strips it, inherit keeps the plate —
+        // and its render stack — exactly as resolved.
+        if (maskEffect) {
+          const { render: _takeRender, renderLayers: _takeLayers, ...plate } =
+            resolvedBackground;
+          return {
+            ...plate,
+            render: personRenderPayload(maskEffect) as CompositeClipBackground['render'],
+          };
+        }
+        if (maskEffect === null) {
+          const { render: _render, renderLayers: _layers, ...plate } =
+            resolvedBackground;
+          return plate;
+        }
+        return resolvedBackground;
       }
       if (outlineOnly || maskEffect) {
-        // outlineOnly: exact original room. maskEffect reaching
-        // here has no resolved plate — legacy orphan, keeps the
-        // room so the effect still renders.
-        // Cut config wins over the take stack (single render,
-        // no renderLayers); inherit keeps the resolver's
-        // render/renderLayers (the take effect); explicit null
-        // with outlineOnly is the clean original room.
+        // No resolved plate — legacy orphan: exact original
+        // room, so the outline/effect still renders instead
+        // of vanishing or inventing a poster. A cut config
+        // stamps its render; inherit/null have no take stack
+        // to keep here (the resolver yielded no plate), so
+        // the room is clean.
         const effect: Pick<CompositeClipBackground, 'render' | 'renderLayers'> =
           maskEffect
             ? {
@@ -1832,24 +2040,10 @@ export function edlToCompositeRequest(
                 // mode string is already the native id.
                 render: personRenderPayload(maskEffect) as CompositeClipBackground['render'],
               }
-            : maskEffect === null
-              ? {}
-              : {
-                  ...(resolvedBackground?.render
-                    ? { render: resolvedBackground.render }
-                    : {}),
-                  ...(resolvedBackground?.renderLayers
-                    ? { renderLayers: resolvedBackground.renderLayers }
-                    : {}),
-                };
-        return outlinePlateBackground(resolvedBackground, effect);
+            : {};
+        return outlinePlateBackground(undefined, effect);
       }
-      if (maskEffect === null && resolvedBackground) {
-        const { render: _render, renderLayers: _layers, ...plate } =
-          resolvedBackground;
-        return plate;
-      }
-      return resolvedBackground;
+      return undefined;
     })();
     // Enforce plate opacity + clone source authoritatively (the
     // resolver folds the same values in the wired path; an

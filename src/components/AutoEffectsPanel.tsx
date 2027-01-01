@@ -13,14 +13,19 @@ import { SegmentedControl } from './SegmentedControl';
  * presets, placeable on a scope of the cut. A card applies a
  * transition combo (plus outline pattern where the preset carries
  * one) through the editor's normal commit path — one undo step
- * takes the whole placement back. Whole scope also applies the
- * preset's cut pace (raw look, never a grade); scoped placements
- * (cut / range / section) restyle only their frames and leave
- * pace, rhythm and everything outside untouched, so placements
- * stack field-by-field in apply order (src/lib/autoEffects.ts
- * placement core). The panel only renders the catalog and the
- * editor's placement stack and reports taps; the editor owns the
- * EDL, scope selection, history and preview rebuild.
+ * takes the whole placement back. Whole scope also sets the
+ * preset's cut pace for the NEXT shuffle (a rhythm preset
+ * re-cuts now; a pace-only preset restyles this cut without
+ * re-cutting it — raw look, never a grade) and REPLACES any
+ * preset already on the cut (the editor restores its captured
+ * base first); scoped placements (cut / range / section) restyle
+ * only their frames and leave pace, rhythm and everything
+ * outside untouched, so placements stack field-by-field in apply
+ * order (src/lib/autoEffects.ts placement core). The None card
+ * first in the grid clears presets back to the user's own cut.
+ * The panel only renders the catalog and the editor's placement
+ * stack and reports taps; the editor owns the EDL, scope
+ * selection, history and preview rebuild.
  *
  * Layout — five fixed elements in a fixed-height panel (the
  * EffectPicker contract): scope segmented, readout line, preset
@@ -37,7 +42,8 @@ import { SegmentedControl } from './SegmentedControl';
  */
 
 /** Where the next preset tap lands. `whole` is the original
- *  one-tap restyle (pace included); the rest are placements. */
+ *  one-tap restyle (pace set for next shuffle); the rest are
+ *  placements. */
 export type AutoEffectsScope = 'whole' | 'cut' | 'range' | 'section';
 
 /** One placed preset in the stack, as the editor labels it
@@ -59,6 +65,9 @@ export interface AutoEffectsPanelProps {
   appliedPresetId?: string | null;
   canUndo?: boolean;
   onApplyPreset: (presetId: string) => void;
+  /** None card: clear presets back to the user's own cut.
+   *  Absent hides the card (no dead control). */
+  onClearPresets?: () => void;
   onUndo?: () => void;
   /** Placement scope for the next tap. Defaults to `whole`;
    *  the segmented row only appears once the editor wires
@@ -160,7 +169,9 @@ function presetChips(preset: AutoPresetView, scoped: boolean): string[] {
   }
   const chips = ['Transitions every cut'];
   const pace = preset.shuffleFrequency ?? preset.frequency ?? preset.pace;
-  if (pace) chips.push(`${humanize(pace)} pace`);
+  // Pace lands on the next shuffle; only a rhythm preset
+  // re-cuts this cut now (repeat/stutter loop one cut).
+  if (pace) chips.push(`${humanize(pace)} pace · next shuffle`);
   chips.push('Raw look');
   const mode = preset.rhythmModeId ?? preset.rhythmMode;
   if (mode) chips.push(humanize(mode));
@@ -195,6 +206,18 @@ const PRESET_NAME_BY_ID: ReadonlyMap<string, string> = new Map(
   PRESET_CARDS.map((card) => [card.id, card.name]),
 );
 
+/** The None card, first in the grid: no preset — the user's own
+ *  transitions, pace and look. Same card shape as a preset so
+ *  the grid reads as one choice set. */
+const NONE_CARD: AutoPresetCardView = {
+  id: '__none__',
+  name: 'None',
+  blurb: 'Back to your cut — no preset.',
+  icon: 'ban-outline',
+  chips: ['Your transitions', 'Your pace'],
+  scopedChips: ['Clears every preset'],
+};
+
 /** One preset card, memoised: only the previously/newly applied
  *  cards change on a pick (a scope toggle re-chips every card,
  *  which is the point). `onApply` is the panel's stable handler
@@ -206,24 +229,32 @@ const AutoPresetCard = memo(function AutoPresetCard({
   disabled,
   scoped,
   onApply,
+  clearAction = false,
 }: {
   card: AutoPresetCardView;
   applied: boolean;
   disabled: boolean;
   scoped: boolean;
   onApply: (presetId: string) => void;
+  /** The None card: clears presets instead of applying one. */
+  clearAction?: boolean;
 }) {
   const chips = scoped ? card.scopedChips : card.chips;
   // Blurbs sell the whole vibe ("chill pace", "rapid cuts") — a
   // scoped placement applies neither, so scoped cards drop the
   // blurb rather than promise a re-cut that will not happen.
-  const blurb = scoped ? undefined : card.blurb;
+  // None's blurb is true at every scope, so it stays.
+  const blurb = scoped && !clearAction ? undefined : card.blurb;
   return (
     <Pressable
       disabled={disabled}
       onPress={() => onApply(card.id)}
       accessibilityRole="button"
-      accessibilityLabel={`Apply ${card.name} preset${blurb ? `. ${blurb}` : ''}. ${chips.join(', ')}`}
+      accessibilityLabel={
+        clearAction
+          ? `No preset — clear presets back to your cut. ${chips.join(', ')}`
+          : `Apply ${card.name} preset${blurb ? `. ${blurb}` : ''}. ${chips.join(', ')}`
+      }
       accessibilityState={{ disabled, selected: applied }}
       style={({ pressed }) => [
         styles.card,
@@ -307,7 +338,7 @@ function defaultReadout(scope: AutoEffectsScope, hasCut: boolean): string {
     case 'section':
       return 'Places on this section — pace stays as is.';
     default:
-      return 'Restyles the whole cut, pace included — raw look.';
+      return 'Restyles the whole cut — pace for next shuffle, raw look.';
   }
 }
 
@@ -316,6 +347,7 @@ export const AutoEffectsPanel = memo(function AutoEffectsPanel({
   appliedPresetId,
   canUndo,
   onApplyPreset,
+  onClearPresets,
   onUndo,
   scope: scopeProp,
   onScopeChange,
@@ -330,13 +362,29 @@ export const AutoEffectsPanel = memo(function AutoEffectsPanel({
   // Stable handlers: the editor may pass inline callbacks;
   // routing through latest-refs keeps every memoised card/chip
   // handler identical across panel re-renders.
-  const callbacksRef = useRef({ onApplyPreset, onUndo, onScopeChange, onPlacementTap });
+  const callbacksRef = useRef({
+    onApplyPreset,
+    onClearPresets,
+    onUndo,
+    onScopeChange,
+    onPlacementTap,
+  });
   useEffect(() => {
-    callbacksRef.current = { onApplyPreset, onUndo, onScopeChange, onPlacementTap };
-  }, [onApplyPreset, onUndo, onScopeChange, onPlacementTap]);
+    callbacksRef.current = {
+      onApplyPreset,
+      onClearPresets,
+      onUndo,
+      onScopeChange,
+      onPlacementTap,
+    };
+  }, [onApplyPreset, onClearPresets, onUndo, onScopeChange, onPlacementTap]);
   const handleApply = useCallback((presetId: string) => {
     hapticSelection();
     callbacksRef.current.onApplyPreset(presetId);
+  }, []);
+  const handleClear = useCallback(() => {
+    hapticSelection();
+    callbacksRef.current.onClearPresets?.();
   }, []);
   const handleScopeChange = useCallback((next: AutoEffectsScope) => {
     // SegmentedControl already fired the selection haptic.
@@ -351,12 +399,19 @@ export const AutoEffectsPanel = memo(function AutoEffectsPanel({
     callbacksRef.current.onUndo?.();
   }, []);
 
-  // The applied preset's most recent placement is the current
+  // Highlight: the editor's applied preset wins (a placement-chip
+  // tap re-selects an older placement); with none named — a
+  // reopened project — the last placement is what's on the cut.
+  // No placements and nothing applied highlights None.
+  const highlightedPresetId =
+    appliedPresetId ?? placements[placements.length - 1]?.presetId ?? null;
+  const noneApplied = highlightedPresetId === null && placements.length === 0;
+  // The highlighted preset's most recent placement is the current
   // one — earlier chips of the same preset stay unhighlighted.
   let appliedPlacementIndex = -1;
-  if (appliedPresetId) {
+  if (highlightedPresetId) {
     for (let i = placements.length - 1; i >= 0; i -= 1) {
-      if (placements[i].presetId === appliedPresetId) {
+      if (placements[i].presetId === highlightedPresetId) {
         appliedPlacementIndex = i;
         break;
       }
@@ -390,11 +445,21 @@ export const AutoEffectsPanel = memo(function AutoEffectsPanel({
         showsVerticalScrollIndicator={false}
         nestedScrollEnabled
         keyboardShouldPersistTaps="handled">
+        {onClearPresets ? (
+          <AutoPresetCard
+            card={NONE_CARD}
+            applied={noneApplied}
+            disabled={!hasCut}
+            scoped={scoped}
+            onApply={handleClear}
+            clearAction
+          />
+        ) : null}
         {PRESET_CARDS.map((card) => (
           <AutoPresetCard
             key={card.id}
             card={card}
-            applied={appliedPresetId === card.id}
+            applied={highlightedPresetId === card.id}
             disabled={!hasCut}
             scoped={scoped}
             onApply={handleApply}

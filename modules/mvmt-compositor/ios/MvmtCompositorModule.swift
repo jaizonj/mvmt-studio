@@ -2128,6 +2128,15 @@ private enum MvmtCompositorEngine {
     guard frameRate >= 1, frameRate <= 240 else {
       throw compositorError("Invalid frame rate \(frameRate).")
     }
+    // The EDL grid is NOT the render grid: request.frameRate is
+    // render cadence only (preview floors at 60, export 30 or
+    // 60), while every edit decision JS sends — transition
+    // halves, peak/jump-cut offsets — is counted in EDL frames
+    // at the fixed project rate (DEFAULT_FPS in src/lib/edl.ts;
+    // the request carries no separate EDL rate). Anything that
+    // must agree between a 60fps preview and a 30fps export in
+    // SECONDS quantises on this grid, never on frameRate.
+    let edlFrameRate = 30.0
 
     let timescale: CMTimeScale = 600
     let composition = AVMutableComposition()
@@ -2230,11 +2239,12 @@ private enum MvmtCompositorEngine {
     /// legacy ramp / hard cut. Plain dip/crossfade stays nil
     /// unless a background/continuity/jump-cut forces the GPU
     /// path for stage order (Transitions.swift header).
-    // Sanitised transition halves (finite, 0...5s): every
-    // consumer below — core routing, head insert, tail
-    // freeze-extension, instruction spans — reads these, never
-    // the raw bridge value (a huge half inflated the whole
-    // composition via the freeze extension).
+    // Sanitised transition halves (finite, 0...5s): the raw
+    // bridge value is never read directly (a huge half inflated
+    // the whole composition via the extension). Core routing
+    // reads these; the head/extension inserts and instruction
+    // spans read the body-reserve effectiveHalf derived from
+    // them after asset preload.
     let transitionHalves: [Double] = clips.map {
       let half = $0.transitionInHalfSeconds ?? 0
       return half.isFinite ? min(5, max(0, half)) : 0
@@ -2249,7 +2259,10 @@ private enum MvmtCompositorEngine {
       Array((clip.videoEffects ?? []).compactMap { $0.spec }.prefix(24))
     }
     let hasVideoEffects = clipVideoEffects.contains { !$0.isEmpty }
-    let coreKinds: [MvmtTransitionKind?] = clips.indices.map { index in
+    // Var: the body-reserve cap below (after asset preload)
+    // and the actual-footage shrink at instruction time can
+    // nil a boundary whose effective half reaches zero.
+    var coreKinds: [MvmtTransitionKind?] = clips.indices.map { index in
       guard index > 0, transitionHalves[index] > 0 else {
         return nil
       }
@@ -2278,7 +2291,9 @@ private enum MvmtCompositorEngine {
         outgoingHasVideoEffects: !clipVideoEffects[index - 1].isEmpty,
         incomingHasVideoEffects: !clipVideoEffects[index].isEmpty)
     }
-    let hasCoreTransition = coreKinds.contains { $0 != nil }
+    // Vars: recomputed once the body-reserve cap / footage
+    // shrink settles which core boundaries actually run.
+    var hasCoreTransition = coreKinds.contains { $0 != nil }
     let hasBackground = clips.contains { $0.background != nil }
     /// Custom compositor needed on preview AND the first export
     /// pass (both frames / mask stage / video effects live only
@@ -2286,7 +2301,7 @@ private enum MvmtCompositorEngine {
     /// background) still needs it: body spans stage through
     /// mvmtSingleClip below, and export must burn effects in the
     /// first pass (overlays/grade defer as for backgrounds).
-    let needsCustomCompositor =
+    var needsCustomCompositor =
       hasCoreTransition || hasBackground || hasVideoEffects
 
     // ---- Preload unique clip assets in parallel (perf) ----
@@ -2320,6 +2335,115 @@ private enum MvmtCompositorEngine {
       }
       for await metadata in group {
         clipMetadataByURI[metadata.uri] = metadata
+      }
+    }
+
+    // ---- Body reserve: effective transition halves ----
+    // Mirrors the JS window rule (transitionWindows in
+    // src/lib/edl.ts) ON THE EDL GRID: neighbour durations are
+    // rounded to whole EDL frames (JS segmentTimelineDuration-
+    // Frames rounds duration/speed the same way) and the half
+    // is capped at floor(minNeighbourFrames / 3), so every
+    // segment keeps a body span (a 15f segment caps each
+    // neighbouring half at 5f; a segment under 3f caps its
+    // halves to zero — hard cut). Quantising here on the
+    // RENDER grid instead made a sped segment's window narrow
+    // or vanish between 60fps preview and 30fps export.
+    // Computed BEFORE the head/extension overlay inserts
+    // below, from each segment's ACTUAL timeline duration
+    // (source-clamped range / speed, the same clamp the insert
+    // loop applies), so the inserts and the instruction spans
+    // all read this one effective half — never the raw
+    // transitionHalves.
+    let predictedSegmentDurations: [Double] = clips.map { clip in
+      let speed: Double = {
+        let s = clip.speed
+        return s.isFinite && s > 0 ? min(max(s, 0.25), 2.0) : 1.0
+      }()
+      guard let metadata = clipMetadataByURI[clip.uri] else {
+        return max(0, clip.durationSeconds) / speed
+      }
+      let assetDurationSeconds = CMTimeGetSeconds(metadata.assetDuration)
+      var sourceLimitSeconds = CMTimeGetSeconds(metadata.videoTimeRange.end)
+      if assetDurationSeconds.isFinite {
+        sourceLimitSeconds = min(sourceLimitSeconds, assetDurationSeconds)
+      }
+      let clampedStart = max(0, clip.startSeconds)
+      let clampedDuration = min(clip.durationSeconds, sourceLimitSeconds - clampedStart)
+      return max(0, clampedDuration) / speed
+    }
+    var effectiveHalf: [Double] = clips.indices.map { index in
+      guard index > 0, transitionHalves[index] > 0 else { return 0 }
+      let minNeighbour = min(
+        predictedSegmentDurations[index - 1], predictedSegmentDurations[index])
+      // EDL frame counts, exactly the JS arithmetic:
+      // floor(round(minNeighbourSeconds * 30) / 3) / 30.
+      let minNeighbourFrames = (minNeighbour * edlFrameRate).rounded()
+      let capFrames = floor(minNeighbourFrames / 3)
+      let halfFrames = (transitionHalves[index] * edlFrameRate).rounded()
+      return max(0, min(halfFrames, capFrames)) / edlFrameRate
+    }
+    for index in clips.indices where effectiveHalf[index] <= 0 {
+      coreKinds[index] = nil
+    }
+    hasCoreTransition = coreKinds.contains { $0 != nil }
+    needsCustomCompositor =
+      hasCoreTransition || hasBackground || hasVideoEffects
+    /// Actual overlay footage per boundary, recorded by the
+    /// insert loop (timeline seconds): the incoming head's
+    /// handle footage before its boundary and its span after
+    /// it, and the outgoing extension past it (indexed by the
+    /// OUTGOING clip). The instruction builder shrinks each
+    /// window to what was really inserted — the main track is
+    /// never substituted for a missing side.
+    var headHandleSeconds = [Double](repeating: 0, count: clips.count)
+    var headPostRollSeconds = [Double](repeating: 0, count: clips.count)
+    var extensionSeconds = [Double](repeating: 0, count: clips.count)
+
+    // Remove a failed head/extension overlay insert. The
+    // caller records the INTENDED range (start + the longer
+    // of source/retimed duration) and track BEFORE inserting:
+    // insertTimeRange can throw after partially landing, and
+    // recording only after a successful insert left that
+    // partial segment orphaned on the overlay track, where
+    // it occupies the range the NEXT boundary's head/
+    // extension needs and cascades. The removal is clamped
+    // to the track's actual duration — the end of its last
+    // segment, read from `segments` rather than timeRange
+    // so it is this overlay track's extent, not the whole
+    // composition's. The unclamped longer-of duration
+    // extends past that end whenever speed != 1 (and
+    // whenever the insert landed only partially),
+    // removeTimeRange past the end raises, and avTry would
+    // swallow that raise and leave the orphan in place.
+    // Clamped, every landing state removes exactly what is
+    // there: partial insert (track end is the partial end),
+    // full insert with a failed/partial retime (actual
+    // duration between source and retimed lengths), and
+    // nothing landed (track end is the previous boundary's
+    // segment, which ends before the intended start — the
+    // loop below is sequential, transition windows never
+    // overlap, and no later boundary's segment exists yet —
+    // so the clamped duration is <= 0 and this no-ops
+    // without touching the previous segment).
+    func removeOrphanedOverlayInsert(
+      _ track: AVMutableCompositionTrack, intendedRange: CMTimeRange
+    ) {
+      guard intendedRange.start.isNumeric, intendedRange.duration.isNumeric,
+        intendedRange.start >= .zero, intendedRange.duration > .zero,
+        let trackEnd = track.segments
+          .map({ $0.timeMapping.target.end })
+          .filter({ $0.isNumeric })
+          .max()
+      else { return }
+      let removalEnd = CMTimeMinimum(
+        CMTimeAdd(intendedRange.start, intendedRange.duration),
+        trackEnd)
+      let removalDuration = CMTimeSubtract(removalEnd, intendedRange.start)
+      guard removalDuration > .zero else { return }
+      _ = avTry {
+        track.removeTimeRange(
+          CMTimeRange(start: intendedRange.start, duration: removalDuration))
       }
     }
 
@@ -2395,46 +2519,83 @@ private enum MvmtCompositorEngine {
       // on the incoming clip when it ends. Source range
       // [start − h·speed, start + h·speed] over
       // [boundary − h, boundary + h] (cursor is the boundary
-      // here), clamped to what the source actually holds: a take
-      // with no pre-roll footage starts its head later (the
-      // dissolve's early part is dip-like), and a head that cannot
-      // be inserted at all degrades this boundary to a dip
-      // instead (see crossfadeActive — the failure is caught, it
-      // never fails the build).
+      // here), clamped to what the source actually holds. h is
+      // the body-reserve effective half, never the raw request.
+      // The actual handle footage inserted is recorded
+      // (headHandleSeconds/headPostRollSeconds): the
+      // instruction builder shrinks the window to that footage
+      // instead of substituting the main track for a missing
+      // side. A head that cannot be inserted at all degrades a
+      // legacy crossfade to a dip and a core boundary to a
+      // hard cut (see crossfadeActive — the failure is caught,
+      // it never fails the build).
       if index > 0,
         clip.transitionInKind == "crossfade" || coreKinds[index] != nil,
-        transitionHalves[index] > 0
+        effectiveHalf[index] > 0
       {
-        let halfSeconds = transitionHalves[index]
+        let halfSeconds = effectiveHalf[index]
         let headSourceStart = clampedStart - halfSeconds * speed
         let headSourceEnd = min(clampedStart + halfSeconds * speed, sourceLimitSeconds)
         let headStart = max(0, headSourceStart)
         let headDurationSeconds = headSourceEnd - headStart
-        if headDurationSeconds > 0.01 {
+        // Source gate is > 0, not > 0.01s: at speed 0.25 a
+        // one-EDL-frame half is only ~8ms of source on a side,
+        // and a 10ms source floor silently killed those heads.
+        // The timeline gate below is > 0 too; whether the
+        // inserted head is usable is decided by the
+        // actual-footage shrink (whole EDL frames) at
+        // instruction time, not by a duration floor here.
+        if headDurationSeconds > 0 {
           // Where the clamped head begins on the composition
           // timeline: the head is shifted later by exactly the
-          // source frames lost to the clamp, at the clip's rate.
+          // source handle lost to the clamp, at the clip's rate.
           let headCompStartSeconds =
             CMTimeGetSeconds(cursor) - halfSeconds + (headStart - headSourceStart) / speed
-          let headCompEndSeconds = CMTimeGetSeconds(cursor) + halfSeconds
+          // End from the clamped source end, not boundary + h:
+          // a short post-boundary span must not stretch to h.
+          let headCompEndSeconds =
+            CMTimeGetSeconds(cursor) + (headSourceEnd - clampedStart) / speed
           let headCompDurationSeconds = headCompEndSeconds - headCompStartSeconds
-          if headCompDurationSeconds > 0.01 {
+          // Timeline gate is > 0, same as the source gate
+          // above — no 10ms floor. A sub-EDL-frame head that
+          // does insert is killed by the actual-footage
+          // shrink at instruction time (quantised down to
+          // whole EDL frames, under one frame the window
+          // dies / degrades, main track never substituted),
+          // and one too small to insert throws into the
+          // catch below and degrades the same way.
+          if headCompDurationSeconds > 0 {
+            // Recorded BEFORE the insert (see
+            // removeOrphanedOverlayInsert): a partially
+            // landed insert that throws must still be
+            // removable, not only a retime failure after a
+            // successful insert.
+            var headInsertTrack: AVMutableCompositionTrack?
+            var headInsertRange: CMTimeRange?
             do {
               let track2 = try overlayVideoTrack()
               let headRange = CMTimeRange(
                 start: CMTime(seconds: headStart, preferredTimescale: timescale),
                 duration: CMTime(seconds: headDurationSeconds, preferredTimescale: timescale)
               )
+              let headCompStart = CMTime(
+                seconds: headCompStartSeconds, preferredTimescale: timescale)
+              headInsertTrack = track2
+              headInsertRange = CMTimeRange(
+                start: headCompStart,
+                duration: CMTime(
+                  seconds: max(headDurationSeconds, headCompDurationSeconds),
+                  preferredTimescale: timescale))
               try insertTimeRangeGuarded(
                 into: track2, headRange, of: sourceVideoTrack,
-                at: CMTime(seconds: headCompStartSeconds, preferredTimescale: timescale),
+                at: headCompStart,
                 "Clip \(index + 1)'s dissolve head could not be added to the composition"
               )
               if abs(speed - 1.0) > 0.001 {
                 try scaleTimeRangeGuarded(
                   track2,
                   CMTimeRange(
-                    start: CMTime(seconds: headCompStartSeconds, preferredTimescale: timescale),
+                    start: headCompStart,
                     duration: CMTime(seconds: headDurationSeconds, preferredTimescale: timescale)
                   ),
                   toDuration: CMTime(seconds: headCompDurationSeconds, preferredTimescale: timescale),
@@ -2442,8 +2603,18 @@ private enum MvmtCompositorEngine {
                 )
               }
               crossfadeActive[index] = true
+              headHandleSeconds[index] =
+                min(halfSeconds, max(0, (clampedStart - headStart) / speed))
+              headPostRollSeconds[index] =
+                min(halfSeconds, max(0, (headSourceEnd - clampedStart) / speed))
             } catch {
+              if let headInsertTrack, let headInsertRange {
+                removeOrphanedOverlayInsert(
+                  headInsertTrack, intendedRange: headInsertRange)
+              }
               crossfadeActive[index] = false
+              headHandleSeconds[index] = 0
+              headPostRollSeconds[index] = 0
             }
           }
         }
@@ -2453,25 +2624,44 @@ private enum MvmtCompositorEngine {
       // through a core GPU transition, this clip's footage
       // continues past the boundary on track 3 over [B, B+h], so
       // the effect has the outgoing frame for the whole window.
-      // Source [end, end + h*speed], clamped to what exists; a
-      // take that ends at the boundary freeze-pads its last slice
-      // (architecture §3 handles ladder: shrink/freeze before
-      // degrading kind). Any failure degrades to no extension —
-      // never a build failure, same discipline as the head.
+      // h is the body-reserve effective half. Source
+      // [end, end + h*speed], clamped to what exists: only
+      // actual handle footage is inserted (no freeze-pad),
+      // its timeline length is recorded in extensionSeconds,
+      // and the instruction builder shrinks the window to it —
+      // a take that ends at the boundary degrades the boundary
+      // to a hard cut rather than substituting the main track.
+      // Any failure degrades to no extension — never a build
+      // failure, same discipline as the head.
       if index + 1 < clips.count, coreKinds[index + 1] != nil,
-        transitionHalves[index + 1] > 0
+        effectiveHalf[index + 1] > 0
       {
-        let halfSeconds = transitionHalves[index + 1]
+        let halfSeconds = effectiveHalf[index + 1]
         let sourceEnd = clampedStart + clampedDuration
-        let neededSource = halfSeconds * speed
-        let availableSource = sourceLimitSeconds - sourceEnd
+        let availableSource = max(0, sourceLimitSeconds - sourceEnd)
+        let extensionTimelineSeconds = min(halfSeconds, availableSource / speed)
         let boundary = CMTimeAdd(cursor, scaledDuration)
-        do {
-          let track3 = try outgoingExtensionTrack()
-          if availableSource >= neededSource {
+        if extensionTimelineSeconds > 0 {
+          // Same orphan discipline as the head insert above:
+          // intended track/range recorded BEFORE the insert,
+          // removal clamped to the track's actual end.
+          var extensionInsertTrack: AVMutableCompositionTrack?
+          var extensionInsertRange: CMTimeRange?
+          do {
+            let track3 = try outgoingExtensionTrack()
             let extRange = CMTimeRange(
               start: CMTime(seconds: sourceEnd, preferredTimescale: timescale),
-              duration: CMTime(seconds: neededSource, preferredTimescale: timescale))
+              duration: CMTime(
+                seconds: extensionTimelineSeconds * speed,
+                preferredTimescale: timescale))
+            extensionInsertTrack = track3
+            extensionInsertRange = CMTimeRange(
+              start: boundary,
+              duration: CMTime(
+                seconds: max(
+                  extensionTimelineSeconds,
+                  extensionTimelineSeconds * speed),
+                preferredTimescale: timescale))
             try insertTimeRangeGuarded(
               into: track3, extRange, of: sourceVideoTrack, at: boundary,
               "Clip \(index + 1)'s transition extension could not be added to the composition")
@@ -2479,26 +2669,20 @@ private enum MvmtCompositorEngine {
               try scaleTimeRangeGuarded(
                 track3,
                 CMTimeRange(start: boundary, duration: extRange.duration),
-                toDuration: CMTime(seconds: halfSeconds, preferredTimescale: timescale),
+                toDuration: CMTime(
+                  seconds: extensionTimelineSeconds, preferredTimescale: timescale),
                 "Clip \(index + 1)'s transition extension could not be retimed")
             }
-          } else {
-            let slice = min(0.04, clampedDuration)
-            let extRange = CMTimeRange(
-              start: CMTime(seconds: sourceEnd - slice, preferredTimescale: timescale),
-              duration: CMTime(seconds: slice, preferredTimescale: timescale))
-            try insertTimeRangeGuarded(
-              into: track3, extRange, of: sourceVideoTrack, at: boundary,
-              "Clip \(index + 1)'s transition extension could not be added to the composition")
-            try scaleTimeRangeGuarded(
-              track3,
-              CMTimeRange(start: boundary, duration: extRange.duration),
-              toDuration: CMTime(seconds: halfSeconds, preferredTimescale: timescale),
-              "Clip \(index + 1)'s transition extension could not be retimed")
+            extensionActive[index] = true
+            extensionSeconds[index] = extensionTimelineSeconds
+          } catch {
+            if let extensionInsertTrack, let extensionInsertRange {
+              removeOrphanedOverlayInsert(
+                extensionInsertTrack, intendedRange: extensionInsertRange)
+            }
+            extensionActive[index] = false
+            extensionSeconds[index] = 0
           }
-          extensionActive[index] = true
-        } catch {
-          extensionActive[index] = false
         }
       }
 
@@ -2655,8 +2839,9 @@ private enum MvmtCompositorEngine {
     // transitions (opacity ramps on the boundary instructions).
     //
     // A transition lives on the boundary INTO segment i, with
-    // effective half-width h (seconds, from the request — the JS
-    // side clamped it so windows never overlap):
+    // effective half-width h (seconds — body-reserve capped
+    // before the overlay inserts above, then shrunk to the
+    // footage actually inserted, below):
     //  • dip: the outgoing instruction fades 1→0 over [B−h, B]
     //    and the incoming fades 0→1 over [B, B+h]. No time is
     //    added — the cut's total length and the song sync are
@@ -2673,32 +2858,79 @@ private enum MvmtCompositorEngine {
     //  • a boundary with no transition is a hard cut, exactly as
     //    before: one instruction per segment, one opaque layer.
     //
-    // Halves are re-clamped here, symmetrically, against the
-    // built segment durations (the JS side already did this —
-    // belt-and-braces for a stale or hand-built request, so a
-    // bad half can never split a span out of existence).
+    // The body-reserve cap was applied before the inserts; what
+    // remains here is shrinking each window to the overlay
+    // footage that actually exists. A core boundary needs BOTH
+    // sides (incoming head + outgoing extension): its half
+    // shrinks to the shortest actual side, quantised DOWN to
+    // whole EDL frames so the window is the same number of
+    // seconds at 60fps preview and 30fps export, and under
+    // one EDL frame the core window dies — the main track is
+    // never substituted for a missing side. A core-routed
+    // legacy dip/cross-dissolve (routed GPU only for its
+    // params/background/effects) then keeps its body-reserve
+    // half as a legacy ramp instead of hard-cutting: a dip
+    // needs no footage, and a cross-dissolve whose head alone
+    // covers the reserve half still dissolves. Any other core
+    // kind hard-cuts. A plain legacy crossfade shrinks to its
+    // head the same way, or degrades to a dip at the
+    // body-reserve half when no head frame exists. Dip
+    // boundaries need no overlay and keep their half.
     let videoComposition = AVMutableVideoComposition()
     videoComposition.renderSize = canvasSize
-    // The render grid is exactly the request's frame rate (the EDL's
-    // 30fps grid) — the verified composition shape. (Round 3 sampled
-    // at max(frameRate, 60); reverted with the Edit-screen crash fix.)
+    // The render grid is exactly the request's frame rate
+    // (preview 60 / export 30-60; the EDL grid above stays
+    // 30 either way) — the verified composition shape.
+    // (Round 3 sampled at max(frameRate, 60); reverted with
+    // the Edit-screen crash fix.)
     videoComposition.frameDuration = CMTime(seconds: 1.0 / frameRate, preferredTimescale: timescale)
-    var effectiveHalf = transitionHalves
-    for i in 1..<clips.count where effectiveHalf[i] > 0 {
-      let prevDur = segmentRanges[i - 1].duration.seconds
-      let nextDur = segmentRanges[i].duration.seconds
-      effectiveHalf[i] = min(effectiveHalf[i], prevDur, nextDur)
-    }
-    if clips.count > 2 {
-      for i in 1..<(clips.count - 1) where effectiveHalf[i] > 0 && effectiveHalf[i + 1] > 0 {
-        let gap = segmentRanges[i].duration.seconds
-        if effectiveHalf[i] + effectiveHalf[i + 1] > gap {
-          let cap = gap / 2
-          effectiveHalf[i] = min(effectiveHalf[i], cap)
-          effectiveHalf[i + 1] = min(effectiveHalf[i + 1], cap)
+    for i in clips.indices where i > 0 && effectiveHalf[i] > 0 {
+      if coreKinds[i] != nil {
+        let bodyReserveHalf = effectiveHalf[i]
+        let actual =
+          crossfadeActive[i] && extensionActive[i - 1]
+          && compositionVideoTrack2 != nil && compositionVideoTrack3 != nil
+          ? min(
+            effectiveHalf[i], headHandleSeconds[i],
+            headPostRollSeconds[i], extensionSeconds[i - 1])
+          : 0
+        effectiveHalf[i] = floor(actual * edlFrameRate + 1e-6) / edlFrameRate
+        if effectiveHalf[i] <= 0 {
+          coreKinds[i] = nil
+          // Legacy-ramp kinds keep the reserve half (see the
+          // shrink note above): dip ramps with no footage; a
+          // cross-dissolve dissolves if its head covers the
+          // reserve, else it dips — crossfadeActive cleared so
+          // inCross cannot claim a head that does not cover
+          // the restored window.
+          if clips[i].transitionInKind == "dip" {
+            effectiveHalf[i] = bodyReserveHalf
+          } else if clips[i].transitionInKind == "crossfade" {
+            effectiveHalf[i] = bodyReserveHalf
+            if !(crossfadeActive[i] && compositionVideoTrack2 != nil
+              && headHandleSeconds[i] >= bodyReserveHalf - 1e-6
+              && headPostRollSeconds[i] >= bodyReserveHalf - 1e-6)
+            {
+              crossfadeActive[i] = false
+            }
+          }
+        }
+      } else if clips[i].transitionInKind == "crossfade", crossfadeActive[i] {
+        let bodyReserveHalf = effectiveHalf[i]
+        let actual =
+          compositionVideoTrack2 != nil
+          ? min(effectiveHalf[i], headHandleSeconds[i], headPostRollSeconds[i])
+          : 0
+        effectiveHalf[i] = floor(actual * edlFrameRate + 1e-6) / edlFrameRate
+        if effectiveHalf[i] <= 0 {
+          crossfadeActive[i] = false
+          effectiveHalf[i] = bodyReserveHalf
         }
       }
     }
+    hasCoreTransition = coreKinds.contains { $0 != nil }
+    needsCustomCompositor =
+      hasCoreTransition || hasBackground || hasVideoEffects
     /// One layer of one instruction: a track, its canvas
     /// transform, and the opacity ramps over it (each a
     /// (start, end, range) triple; empty = fully opaque).
@@ -2823,8 +3055,11 @@ private enum MvmtCompositorEngine {
       }
       let jumpSeconds: Double? = {
         if clips[i].locationJumpCutOnBeat == true {
+          // Offset is counted in EDL frames (bridge contract),
+          // not render frames — dividing by frameRate halved
+          // it at 60fps preview/export.
           return boundarySeconds
-            + (clips[i].locationJumpCutOffsetFrames ?? 0) / frameRate
+            + (clips[i].locationJumpCutOffsetFrames ?? 0) / edlFrameRate
         }
         // background-cut / location-jump-cut: plate swaps on boundary.
         if mode == "background-cut" || kind == .locationJumpCut {
@@ -2846,7 +3081,7 @@ private enum MvmtCompositorEngine {
         // Clamp in Double first: Int() of a huge/NaN seed traps.
         seed: clips[i].transitionInSeed.flatMap {
           $0.isFinite ? Int(min(2_147_483_647, max(-2_147_483_648, $0))) : nil
-        } ?? (Int((boundarySeconds * frameRate).rounded()) ^ kind.seedHash),
+        } ?? (Int((boundarySeconds * edlFrameRate).rounded()) ^ kind.seedHash),
         backgroundContinuity: stable,
         locationJumpCutSeconds: jumpSeconds,
         outgoing: clipLayer(i - 1, track: outgoingTrack, stable: stable),
@@ -2859,7 +3094,8 @@ private enum MvmtCompositorEngine {
       descriptor.colorHex = clips[i].transitionInColorHex
       descriptor.backgroundMode = mode
       if let peakOffset = clips[i].transitionInPeakOffsetFrames, peakOffset != 0 {
-        descriptor.peakSeconds = boundarySeconds + peakOffset / frameRate
+        // EDL frames, like the jump-cut offset above.
+        descriptor.peakSeconds = boundarySeconds + peakOffset / edlFrameRate
       }
       return descriptor
     }
@@ -2893,28 +3129,23 @@ private enum MvmtCompositorEngine {
       let end = range.end
       // Head span — second half of the incoming core window:
       // [outgoing extension (track 3), incoming head (track 2)].
-      // A missing side falls back to the main track's frame (the
-      // incoming clip) — the effect still plays, degraded.
-      if inCore {
+      // The footage shrink above guarantees both overlay
+      // tracks exist whenever inCore is true (a missing side
+      // shrank the window or degraded the boundary to a hard
+      // cut) — the main track is never substituted for either.
+      if inCore, let track3 = compositionVideoTrack3,
+        let track2 = compositionVideoTrack2
+      {
         let headRange = CMTimeRange(start: start, duration: CMTime(seconds: hIn, preferredTimescale: timescale))
-        let outgoingTrack =
-          extensionActive[index - 1] ? (compositionVideoTrack3 ?? compositionVideoTrack)
-          : compositionVideoTrack
-        let incomingTrack =
-          crossfadeActive[index] ? (compositionVideoTrack2 ?? compositionVideoTrack)
-          : compositionVideoTrack
         instructions.append(try makeInstruction(
           range: headRange,
           layers: [
-            LayerSpec(
-              track: outgoingTrack,
-              transform: extensionActive[index - 1]
-                ? segmentTransforms[index - 1] : segmentTransforms[index]),
-            LayerSpec(track: incomingTrack, transform: segmentTransforms[index]),
+            LayerSpec(track: track3, transform: segmentTransforms[index - 1]),
+            LayerSpec(track: track2, transform: segmentTransforms[index]),
           ],
           coreTransition: coreDescriptor(
             into: index, boundary: start, half: hIn,
-            outgoingTrack: outgoingTrack, incomingTrack: incomingTrack),
+            outgoingTrack: track3, incomingTrack: track2),
           grade: clipGrades[index]))
       }
       // Head span — second half of the incoming crossfade: the
@@ -2991,25 +3222,21 @@ private enum MvmtCompositorEngine {
         ], grade: clipGrades[index]))
       }
       // Tail span — first half of the outgoing core window:
-      // [outgoing (main), incoming head (track 2)].
-      if outCore {
+      // [outgoing (main), incoming head (track 2)]. As with the
+      // head span, the shrink above guarantees track 2 holds
+      // the incoming head whenever outCore is true.
+      if outCore, let track2 = compositionVideoTrack2 {
         let tailRange = CMTimeRange(
           start: CMTimeSubtract(end, CMTime(seconds: hOut, preferredTimescale: timescale)), end: end)
-        let incomingTrack =
-          crossfadeActive[index + 1] ? (compositionVideoTrack2 ?? compositionVideoTrack)
-          : compositionVideoTrack
         instructions.append(try makeInstruction(
           range: tailRange,
           layers: [
             LayerSpec(track: compositionVideoTrack, transform: segmentTransforms[index]),
-            LayerSpec(
-              track: incomingTrack,
-              transform: crossfadeActive[index + 1]
-                ? segmentTransforms[index + 1] : segmentTransforms[index]),
+            LayerSpec(track: track2, transform: segmentTransforms[index + 1]),
           ],
           coreTransition: coreDescriptor(
             into: index + 1, boundary: end, half: hOut,
-            outgoingTrack: compositionVideoTrack, incomingTrack: incomingTrack),
+            outgoingTrack: compositionVideoTrack, incomingTrack: track2),
           grade: clipGrades[index]))
       }
     }
@@ -11256,6 +11483,10 @@ public class MvmtCompositorModule: Module {
 
     AsyncFunction("waveformPeaks") { (uri: String, buckets: Int) -> WaveformPeaksRecord? in
       await MvmtCompositorEngine.waveformPeaks(uri: uri, buckets: buckets)
+    }
+
+    AsyncFunction("analyzeDrumBands") { (uri: String) -> DrumBandPayloadRecord? in
+      await DrumOnsetAnalysis.analyze(uri: uri)
     }
 
     AsyncFunction("prepareEqSong") { (uri: String) -> String in

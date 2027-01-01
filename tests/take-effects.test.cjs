@@ -470,3 +470,320 @@ test('videoEffects + autoPlacements: persistence round-trip, junk drops, cap 24'
   assert.equal('autoPlacements' in legacyLoaded.projects[0].edl, false);
   assert.equal('videoEffects' in legacyLoaded.projects[0].edl.segments[0], false);
 });
+
+// ---- Background plate wins over legacy outlineOnly ----
+// A resolved plate (poster/ambient/user) must survive an
+// auto/mask effect carrying outlineOnly:true in EVERY effect
+// state — cut effect, inherit, explicit none — the effect (or
+// its absence) renders over the plate. Room plate only when
+// no plate resolves (orphan outline staging, incl. a cut
+// effect forced by maskEnabled:true with no plate chosen);
+// maskEnabled:false still suppresses everything.
+
+const posterTake = (over = {}) =>
+  take('a', {
+    background: {
+      kind: 'poster',
+      posterId: HQ_POSTER_BACKGROUNDS[0].id,
+      edge: 0.7,
+      lightMatch: 0.4,
+      backgroundOpacity: 0.8,
+      render: silhouette,
+      ...over,
+    },
+  });
+
+test('outlineOnly + poster plate: poster wins, cut effect renders over it', () => {
+  const payload = backgroundRequestForTake(posterTake(), undefined, {
+    maskEffect: { mode: 'hearts' },
+    outlineOnly: true,
+    cloneTakeId: 'b',
+    takes: [take('b')],
+  });
+  assert.equal(payload.kind, 'poster');
+  assert.equal(payload.catalogId, HQ_POSTER_BACKGROUNDS[0].id);
+  assert.equal(payload.render.mode, 'hearts', 'cut effect over the plate');
+  assert.equal(payload.backgroundOpacity, 0.8, 'plate opacity honoured');
+  assert.equal(payload.cloneTakeId, 'b', 'clone resolution preserved');
+  assert.equal(payload.cloneUri, 'file:///takes/b.mov');
+  // Inherit (no cut effect) + outlineOnly: plate stays, take
+  // effect inherited over it.
+  const inherit = backgroundRequestForTake(posterTake(), undefined, {
+    outlineOnly: true,
+  });
+  assert.equal(inherit.kind, 'poster');
+  assert.equal(inherit.render.mode, 'silhouette', 'take effect inherited');
+});
+
+test('outlineOnly + ambient plate: ambient wins over the room', () => {
+  const ambient = take('a', {
+    background: plate({ locationId: 'ambient-city-night', render: silhouette }),
+  });
+  const payload = backgroundRequestForTake(ambient, undefined, {
+    maskEffect: { mode: 'hearts' },
+    outlineOnly: true,
+  });
+  assert.equal(payload.kind, 'location');
+  assert.equal(payload.catalogId, 'ambient-city-night');
+  assert.equal(payload.render.mode, 'hearts');
+  // User plate likewise.
+  const user = take('a', {
+    background: {
+      kind: 'photo',
+      uri: 'file:///mine.jpg',
+      edge: 0,
+      lightMatch: 0.5,
+      render: silhouette,
+    },
+  });
+  const userPayload = backgroundRequestForTake(user, undefined, {
+    maskEffect: { mode: 'hearts' },
+    outlineOnly: true,
+  });
+  assert.equal(userPayload.kind, 'photo');
+  assert.equal(userPayload.uri, 'file:///mine.jpg');
+  assert.equal(userPayload.render.mode, 'hearts');
+});
+
+test('outlineOnly with no plate: original room (orphan staging)', () => {
+  const orphan = backgroundRequestForTake(take('bare'), undefined, {
+    maskEffect: { mode: 'hearts' },
+    outlineOnly: true,
+  });
+  assert.equal(orphan.kind, 'blurred');
+  assert.equal(orphan.blurAmount, 0);
+  assert.equal(orphan.dimAmount, 0);
+  assert.equal(orphan.render.mode, 'hearts');
+  // Orphan explicit none / inherit keep the clean room stage.
+  for (const maskEffect of [null, undefined]) {
+    const room = backgroundRequestForTake(take('bare'), undefined, {
+      ...(maskEffect === null ? { maskEffect } : {}),
+      outlineOnly: true,
+    });
+    assert.equal(room.kind, 'blurred');
+    assert.equal(room.blurAmount, 0);
+    assert.equal('render' in room, false);
+  }
+});
+
+test('legacy outlineOnly + plate + explicit none: plate wins, no render', () => {
+  // Explicit no-effect must not drop a chosen background —
+  // same plate-wins rule as a cut effect / inherit, with or
+  // without the legacy outlineOnly flag (latest intent wins).
+  for (const outlineOnly of [true, false, undefined]) {
+    const payload = backgroundRequestForTake(posterTake(), undefined, {
+      maskEffect: null,
+      ...(outlineOnly === undefined ? {} : { outlineOnly }),
+    });
+    assert.equal(payload.kind, 'poster', `outlineOnly=${outlineOnly}`);
+    assert.equal(payload.catalogId, HQ_POSTER_BACKGROUNDS[0].id);
+    assert.equal('render' in payload, false, 'take effect suppressed');
+    assert.equal('renderLayers' in payload, false);
+    assert.equal(payload.backgroundOpacity, 0.8, 'plate opacity honoured');
+  }
+  // Ambient plate likewise.
+  const ambient = take('a', {
+    background: plate({ locationId: 'ambient-city-night', render: silhouette }),
+  });
+  const ambientPayload = backgroundRequestForTake(ambient, undefined, {
+    maskEffect: null,
+    outlineOnly: true,
+  });
+  assert.equal(ambientPayload.kind, 'location');
+  assert.equal(ambientPayload.catalogId, 'ambient-city-night');
+  assert.equal('render' in ambientPayload, false);
+});
+
+test('maskEffect + plate + opacity: segment opacity wins over plate', () => {
+  const payload = backgroundRequestForTake(posterTake(), undefined, {
+    maskEffect: { mode: 'hearts' },
+    outlineOnly: true,
+    backgroundOpacity: 0.4,
+  });
+  assert.equal(payload.kind, 'poster');
+  assert.equal(payload.render.mode, 'hearts');
+  assert.equal(payload.backgroundOpacity, 0.4, 'segment override > plate 0.8');
+});
+
+test('maskEnabled:false suppresses plate + effect + outlineOnly', () => {
+  assert.equal(
+    backgroundRequestForTake(posterTake(), undefined, {
+      maskEnabled: false,
+      maskEffect: { mode: 'hearts' },
+      outlineOnly: true,
+    }),
+    undefined,
+  );
+  // Explicit none does not resurrect the plate either:
+  // maskEnabled:false is the one suppressor that wins.
+  assert.equal(
+    backgroundRequestForTake(posterTake(), undefined, {
+      maskEnabled: false,
+      maskEffect: null,
+      outlineOnly: true,
+    }),
+    undefined,
+  );
+});
+
+test('cut effect + maskEnabled:true + no plate: original room, no invented poster', () => {
+  // Outline over the untouched original is the main thing:
+  // forcing the mask stage must not invent the default poster
+  // when a cut effect is present and no background was chosen
+  // (with or without legacy outlineOnly). Opacity/clone ride
+  // the room plate.
+  for (const outlineOnly of [true, undefined]) {
+    const payload = backgroundRequestForTake(take('bare'), undefined, {
+      maskEnabled: true,
+      maskEffect: { mode: 'hearts' },
+      ...(outlineOnly ? { outlineOnly } : {}),
+      backgroundOpacity: 0.4,
+      cloneTakeId: 'b',
+      takes: [take('b')],
+    });
+    assert.equal(payload.kind, 'blurred', `outlineOnly=${outlineOnly}`);
+    assert.equal(payload.blurAmount, 0);
+    assert.equal(payload.dimAmount, 0);
+    assert.equal('catalogId' in payload, false, 'no invented poster');
+    assert.equal('posterTitle' in payload, false);
+    assert.equal(payload.render.mode, 'hearts');
+    assert.equal(payload.backgroundOpacity, 0.4);
+    assert.equal(payload.cloneTakeId, 'b');
+    assert.equal(payload.cloneUri, 'file:///takes/b.mov');
+  }
+  // Dormant take effect does not change it: the cut effect
+  // stages over the room, not the default poster.
+  const dormant = applyTakeEffectsToTake(
+    applyTakeEffectsToTake(take('a'), {
+      background: plate(),
+      personEffect: silhouette,
+    }),
+    { background: null },
+  );
+  const dormantPayload = backgroundRequestForTake(dormant, undefined, {
+    maskEnabled: true,
+    maskEffect: { mode: 'hearts' },
+  });
+  assert.equal(dormantPayload.kind, 'blurred');
+  assert.equal(dormantPayload.render.mode, 'hearts');
+  // Forced mask with NO cut effect still wakes the dormant
+  // stack over the default poster (inherit), and explicit
+  // none keeps that plate with no render.
+  const forced = backgroundRequestForTake(dormant, undefined, {
+    maskEnabled: true,
+  });
+  assert.equal(forced.kind, 'poster');
+  assert.equal(forced.catalogId, DEFAULT_MASK_POSTER.posterId);
+  assert.equal(forced.render.mode, 'silhouette');
+  const forcedNone = backgroundRequestForTake(dormant, undefined, {
+    maskEnabled: true,
+    maskEffect: null,
+  });
+  assert.equal(forcedNone.kind, 'poster');
+  assert.equal('render' in forcedNone, false);
+  // Explicit plate + forced mask + cut effect: chosen plate
+  // renders with the effect over it (never the default).
+  const plated = backgroundRequestForTake(posterTake(), undefined, {
+    maskEnabled: true,
+    maskEffect: { mode: 'hearts' },
+    outlineOnly: true,
+  });
+  assert.equal(plated.kind, 'poster');
+  assert.equal(plated.catalogId, HQ_POSTER_BACKGROUNDS[0].id);
+  assert.equal(plated.render.mode, 'hearts');
+});
+
+test('explicit background after effect / effect after background: plate kept both ways', () => {
+  const cut = { maskEffect: { mode: 'hearts' }, outlineOnly: true };
+  // Effect first (dormant stack, no plate), background picked
+  // after: plate + cut effect.
+  const effectFirst = applyTakeEffectsToTake(
+    applyTakeEffectsToTake(take('a'), { personEffect: silhouette }),
+    { background: posterTake().background },
+  );
+  const afterBackground = backgroundRequestForTake(effectFirst, undefined, cut);
+  assert.equal(afterBackground.kind, 'poster');
+  assert.equal(afterBackground.render.mode, 'hearts');
+  // Background first, effect applied after (cut override on a
+  // plated take): same plate + effect. Explicit none after
+  // the background likewise keeps the plate.
+  const effectAfter = backgroundRequestForTake(posterTake(), undefined, cut);
+  assert.equal(effectAfter.kind, 'poster');
+  assert.equal(effectAfter.catalogId, afterBackground.catalogId);
+  assert.equal(effectAfter.render.mode, 'hearts');
+  const noneAfter = backgroundRequestForTake(posterTake(), undefined, {
+    maskEffect: null,
+    outlineOnly: true,
+  });
+  assert.equal(noneAfter.kind, 'poster');
+  assert.equal('render' in noneAfter, false);
+});
+
+test('builder compose: background + outline + Auto cut fields + personTransform', () => {
+  // Wired path (edlToCompositeRequest + backgroundRequestForTake,
+  // the one preview=export builder): chosen plate stays behind
+  // person+outline, segment opacity/clone/personTransform are
+  // enforced authoritatively, and a forced cut effect with no
+  // plate stays on the original room (no default poster).
+  const {
+    emptyEdl,
+    layoutSegments,
+    edlToCompositeRequest,
+  } = require('./.build-take-effects/src/lib/edl.js');
+  const takes = [posterTake(), take('b'), take('bare')];
+  const edl = layoutSegments(
+    [
+      {
+        id: 's1', takeId: 'a', timelineStartFrame: 0, sourceStartFrame: 0,
+        durationFrames: 60, maskEffect: { mode: 'hearts' }, outlineOnly: true,
+        backgroundOpacity: 0.4, cloneTakeId: 'b',
+        personTransform: { scale: 1.4, offsetX: 0.1, offsetY: -0.05 },
+      },
+      {
+        id: 's2', takeId: 'a', timelineStartFrame: 60, sourceStartFrame: 60,
+        durationFrames: 60, maskEffect: null, outlineOnly: true,
+      },
+      {
+        id: 's3', takeId: 'bare', timelineStartFrame: 120, sourceStartFrame: 0,
+        durationFrames: 60, maskEnabled: true, maskEffect: { mode: 'hearts' },
+      },
+      {
+        id: 's4', takeId: 'a', timelineStartFrame: 180, sourceStartFrame: 120,
+        durationFrames: 60, maskEnabled: false, maskEffect: { mode: 'hearts' },
+        outlineOnly: true,
+      },
+    ],
+    {
+      ...emptyEdl(30),
+      audio: { uri: 'file:///song.mp3', regionStartFrame: 0, volume: 1 },
+    },
+  );
+  const req = edlToCompositeRequest(
+    edl,
+    (id) => takes.find((t) => t.id === id)?.uri,
+    {
+      takeBackground: (takeId, maskEnabled, cutMask) =>
+        backgroundRequestForTake(
+          takes.find((t) => t.id === takeId),
+          undefined,
+          { takes, maskEnabled, ...cutMask },
+        ),
+    },
+  );
+  const [plated, none, room, suppressed] = req.clips.map((c) => c.background);
+  assert.equal(plated.kind, 'poster', 'plate behind person+outline');
+  assert.equal(plated.catalogId, HQ_POSTER_BACKGROUNDS[0].id);
+  assert.equal(plated.render.mode, 'hearts');
+  assert.equal(plated.backgroundOpacity, 0.4, 'segment opacity enforced');
+  assert.equal(plated.cloneTakeId, 'b', 'clone enforced');
+  assert.equal(plated.cloneUri, 'file:///takes/b.mov');
+  assert.equal(plated.personScale, 1.4, 'personTransform enforced');
+  assert.equal(plated.personOffsetX, 0.1);
+  assert.equal(plated.personOffsetY, -0.05);
+  assert.equal(none.kind, 'poster', 'explicit none + outlineOnly keeps plate');
+  assert.equal('render' in none, false);
+  assert.equal(room.kind, 'blurred', 'forced cut effect, no plate: room');
+  assert.equal(room.blurAmount, 0);
+  assert.equal(room.render.mode, 'hearts');
+  assert.equal(suppressed, undefined, 'maskEnabled:false suppresses plate');
+});

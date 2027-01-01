@@ -1060,6 +1060,29 @@ export interface WaveformPeaks {
   durationSeconds: number;
 }
 
+/** Result of `analyzeDrumBands` — per-hop drum band energies. */
+export interface DrumBandPayload {
+  /**
+   * Seconds between successive hops (~0.01; the exact native
+   * value — use it, never a hardcoded 0.01). Hop i covers song
+   * time [i × hopSeconds, (i + 1) × hopSeconds), from the audio
+   * track's start.
+   */
+  hopSeconds: number;
+  /** Per-hop RMS of the ~60–150 Hz band (kick fundamental). */
+  low: number[];
+  /** Per-hop RMS of the ~180–500 Hz band (snare body). */
+  mid: number[];
+  /** Per-hop RMS of the ~2–8 kHz band (snare snap / hats). */
+  high: number[];
+  /**
+   * Span the arrays cover, in seconds: the track duration,
+   * capped natively at 15 minutes (longer files are analyzed
+   * over their first 15 minutes only).
+   */
+  durationSeconds: number;
+}
+
 /** Arguments for `startCapture` (the native song-synced recorder). */
 export interface CaptureStartArgs {
   /**
@@ -1246,6 +1269,8 @@ interface NativeMvmtCompositorModule {
     searchWindowSeconds: number,
   ): Promise<TakeSyncMeasurement>;
   waveformPeaks(uri: string, buckets: number): Promise<WaveformPeaks | null>;
+  // Optional: builds predating drum band analysis don't link it.
+  analyzeDrumBands?(uri: string): Promise<DrumBandPayload | null>;
   prepareEqSong(uri: string): Promise<string>;
   prepareMixMasterSong(
     uri: string,
@@ -1439,6 +1464,41 @@ export async function waveformPeaks(uri: string, buckets: number): Promise<Wavef
   try {
     const result = await nativeModule.waveformPeaks(uri, Math.round(buckets));
     if (!result || !Array.isArray(result.peaks) || result.peaks.length === 0) return null;
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Extract per-hop drum band energies for kick/snare cutting:
+ * the song is streamed natively through AVAssetReader at
+ * 22050 Hz mono and three RBJ bandpass biquads (low ~60–150 Hz,
+ * mid ~180–500 Hz, high ~2–8 kHz), returning each band's RMS
+ * per ~10 ms hop. The three arrays are equal-length; values are
+ * RAW RMS (input scaled to ±1.0, 0 dB peak-gain filters), not
+ * normalised per band, so relative band levels survive — a
+ * detector that wants per-band normalisation does it here in JS.
+ * Only the first 15 minutes are analyzed.
+ *
+ * Like `waveformPeaks` this NEVER throws: every failure — the
+ * module not being linked (Expo Go), an older build without the
+ * function, or an unreadable/undecodable file — resolves to
+ * null, and callers fall back to cutting without drum bands.
+ *
+ * @param uri The audio file (`file://` URI or absolute path).
+ */
+export async function analyzeDrumBands(uri: string): Promise<DrumBandPayload | null> {
+  if (!nativeModule || typeof nativeModule.analyzeDrumBands !== 'function') return null;
+  if (typeof uri !== 'string' || uri.length === 0) return null;
+  try {
+    const result = await nativeModule.analyzeDrumBands(uri);
+    if (!result) return null;
+    const { hopSeconds, low, mid, high, durationSeconds } = result;
+    if (!Number.isFinite(hopSeconds) || hopSeconds <= 0) return null;
+    if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) return null;
+    if (!Array.isArray(low) || !Array.isArray(mid) || !Array.isArray(high)) return null;
+    if (low.length === 0 || mid.length !== low.length || high.length !== low.length) return null;
     return result;
   } catch {
     return null;

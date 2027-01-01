@@ -63,6 +63,8 @@ const {
 const {
   emptyEdl,
   layoutSegments,
+  validateEdl,
+  edlWithKeyframeSpeeds,
   transitionWindows,
   sanitizeTransitionIn,
   resolvedTransitionKind,
@@ -1573,5 +1575,324 @@ test('preview parity: every catalog kind reaches the preview request + native ro
     assert.ok(last > 0.5 && last < 1, `${entry.id} last window frame ${last}`);
     const mid = transitionProgressAtFrame(180, 180, half);
     assert.ok(mid > 0 && mid < 1, `${entry.id} mid-window progress ${mid}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Fast/rapid + mask: transition windows reserve a masked body
+// (half <= floor(shorter neighbour timeline length / 3))
+// ---------------------------------------------------------------------------
+
+test('body reserve: uniform fast cuts cap the half at a third of the cut', () => {
+  // 15f transitions (requested half 7) on uniform cuts: the
+  // window shrinks so each cut keeps a body outside its
+  // transitions; a 30f cut is unchanged. Windows are never
+  // dropped for shrinking and never overlap.
+  const table = [
+    [7, 2],
+    [8, 2],
+    [9, 3],
+    [15, 5],
+    [30, 7],
+  ];
+  for (const [segmentFrames, half] of table) {
+    const edl = makeEdl(
+      Array.from({ length: 4 }, (_, i) => ({
+        id: `seg-${i}`,
+        takeId: i % 2 === 0 ? 'calm' : 'wild',
+        sourceStartFrame: i * segmentFrames,
+        durationFrames: segmentFrames,
+        ...(i > 0
+          ? { transitionIn: { kind: 'cross-dissolve', durationFrames: 15 } }
+          : {}),
+      })),
+    );
+    assert.equal(edl.totalFrames, segmentFrames * 4, `${segmentFrames}f total unchanged`);
+    const windows = transitionWindows(edl);
+    assert.equal(windows.length, 3, `${segmentFrames}f: no window dropped`);
+    for (const [i, w] of windows.entries()) {
+      assert.equal(w.halfFrames, half, `${segmentFrames}f cut -> ${half}f half`);
+      assert.equal(w.boundaryFrame, segmentFrames * (i + 1));
+      if (i > 0) {
+        assert.ok(
+          windows[i - 1].boundaryFrame + windows[i - 1].halfFrames <=
+            w.boundaryFrame - w.halfFrames,
+          `${segmentFrames}f: windows never overlap`,
+        );
+        // The shared cut's body between its two windows.
+        const body =
+          w.boundaryFrame - w.halfFrames -
+          (windows[i - 1].boundaryFrame + windows[i - 1].halfFrames);
+        assert.equal(body, segmentFrames - 2 * half, `${segmentFrames}f body`);
+        assert.ok(body >= Math.floor(segmentFrames / 3), `${segmentFrames}f body reserved`);
+      }
+    }
+    // Preview = export: the one request builder carries the
+    // same reserved half the windows resolved.
+    const req = edlToCompositeRequest(edl, () => 'file:///take.mp4');
+    for (let i = 1; i < 4; i += 1) {
+      assert.equal(req.clips[i].transitionInHalfSeconds, half / FPS, `${segmentFrames}f request half`);
+    }
+  }
+});
+
+test('body reserve: below catalog min still renders; under 3f hard-cuts; speed uses timeline length', () => {
+  // morph-warp's catalog minimum is 8f; on 7f cuts the
+  // effective window is 4f — below the minimum, but present.
+  assert.equal(getTransition('morph-warp').minDurationFrames, 8);
+  const belowMin = makeEdl(
+    Array.from({ length: 3 }, (_, i) => ({
+      id: `seg-${i}`,
+      takeId: 'calm',
+      sourceStartFrame: i * 7,
+      durationFrames: 7,
+      ...(i > 0 ? { transitionIn: { kind: 'morph-warp', durationFrames: 15 } } : {}),
+    })),
+  );
+  const belowWindows = transitionWindows(belowMin);
+  assert.equal(belowWindows.length, 2, 'shrunk below catalog min, not dropped');
+  assert.ok(belowWindows.every((w) => w.halfFrames === 2 && w.halfFrames * 2 < 8));
+
+  // Shorter neighbour under 3 frames: cap is 0, hard cut.
+  for (const durations of [[2, 2, 2], [90, 2, 90], [2, 90, 90], [90, 90, 2]]) {
+    const edl = makeEdl(
+      durations.map((durationFrames, i) => ({
+        id: `seg-${i}`,
+        takeId: 'calm',
+        sourceStartFrame: durations.slice(0, i).reduce((a, b) => a + b, 0),
+        durationFrames,
+        ...(i > 0
+          ? { transitionIn: { kind: 'cross-dissolve', durationFrames: 15 } }
+          : {}),
+      })),
+    );
+    for (const w of transitionWindows(edl)) {
+      const shorter = Math.min(durations[w.outIndex], durations[w.inIndex]);
+      assert.ok(shorter >= 3, `window beside a ${shorter}f cut must hard-cut`);
+    }
+  }
+  const sliver = makeEdl([
+    { id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 2 },
+    { id: 'b', takeId: 'wild', sourceStartFrame: 2, durationFrames: 2, transitionIn: { kind: 'cross-dissolve', durationFrames: 15 } },
+  ]);
+  assert.deepEqual(transitionWindows(sliver), [], '2f neighbours hard-cut');
+  const sliverReq = edlToCompositeRequest(sliver, () => 'file:///take.mp4');
+  assert.equal(sliverReq.clips[1].transitionInKind, undefined, 'hard cut in the request too');
+  // Exactly 3f hosts a 1f half.
+  const three = makeEdl([
+    { id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 3 },
+    { id: 'b', takeId: 'wild', sourceStartFrame: 3, durationFrames: 3, transitionIn: { kind: 'cross-dissolve', durationFrames: 15 } },
+  ]);
+  assert.equal(transitionWindows(three)[0].halfFrames, 1);
+
+  // The neighbour length is its TIMELINE length: 30 source
+  // frames at 2x occupy 15 timeline frames, so the cap is 5.
+  const sped = makeEdl([
+    { id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 90 },
+    { id: 'b', takeId: 'wild', sourceStartFrame: 90, durationFrames: 30, speed: 2, transitionIn: { kind: 'cross-dissolve', durationFrames: 15 } },
+    { id: 'c', takeId: 'calm', sourceStartFrame: 120, durationFrames: 90, transitionIn: { kind: 'cross-dissolve', durationFrames: 15 } },
+  ]);
+  assert.deepEqual(transitionWindows(sped).map((w) => w.halfFrames), [5, 5]);
+});
+
+// ---------------------------------------------------------------------------
+// Backgrounds over anything: a resolved plate wins over legacy
+// outlineOnly; the room plate is only for orphans.
+// ---------------------------------------------------------------------------
+
+test('plate wins over outlineOnly in the request; orphan keeps the room; maskEnabled false suppresses', () => {
+  const plateFor = (takeId) => {
+    if (takeId === 'orphan') return undefined;
+    if (takeId === 'ambient') {
+      return {
+        kind: 'location', catalogId: 'rooftop',
+        gradientTop: '#F2994A', gradientBottom: '#2D1B4E',
+        edge: 0.7, lightMatch: 0.4, render: { mode: 'silhouette' },
+      };
+    }
+    if (takeId === 'yours') {
+      return {
+        kind: 'photo', uri: 'file:///mine.jpg',
+        edge: 0.7, lightMatch: 0.4, render: { mode: 'silhouette' },
+      };
+    }
+    return {
+      kind: 'poster', catalogId: 'poster-x', uri: 'file:///poster.jpg',
+      gradientTop: '#111111', gradientBottom: '#222222', posterTitle: 'Poster',
+      edge: 0.7, lightMatch: 0.4, render: { mode: 'silhouette' },
+    };
+  };
+  const edl = makeEdl([
+    // Cut effect + legacy outlineOnly over a poster plate.
+    { id: 'a', takeId: 'poster', sourceStartFrame: 0, durationFrames: 60, maskEffect: { mode: 'hearts' }, outlineOnly: true, backgroundOpacity: 0.5 },
+    // Inherit + outlineOnly over an ambient plate.
+    { id: 'b', takeId: 'ambient', sourceStartFrame: 60, durationFrames: 60, outlineOnly: true },
+    // Explicit none + outlineOnly over a user plate.
+    { id: 'c', takeId: 'yours', sourceStartFrame: 120, durationFrames: 60, maskEffect: null, outlineOnly: true },
+    // maskEnabled false suppresses plate and effect alike.
+    { id: 'd', takeId: 'poster', sourceStartFrame: 180, durationFrames: 60, maskEffect: { mode: 'hearts' }, outlineOnly: true, maskEnabled: false },
+    // Orphans: no plate resolves, the room plate renders.
+    { id: 'e', takeId: 'orphan', sourceStartFrame: 240, durationFrames: 60, outlineOnly: true },
+    { id: 'f', takeId: 'orphan', sourceStartFrame: 300, durationFrames: 60, maskEffect: { mode: 'doodle' }, outlineOnly: true },
+  ]);
+  const req = edlToCompositeRequest(edl, () => 'file:///take.mp4', {
+    takeBackground: plateFor,
+  });
+  const [a, b, c, d, e, f] = req.clips.map((clip) => clip.background);
+  // Poster wins: identity + opacity survive, cut effect over it.
+  assert.equal(a.kind, 'poster', 'poster plate wins over outlineOnly');
+  assert.equal(a.catalogId, 'poster-x');
+  assert.equal(a.uri, 'file:///poster.jpg');
+  assert.equal(a.posterTitle, 'Poster');
+  assert.equal(a.render.mode, 'hearts', 'cut effect renders over the plate');
+  assert.equal(a.backgroundOpacity, 0.5);
+  // Ambient wins, take effect inherited over it.
+  assert.equal(b.kind, 'location', 'ambient plate wins over outlineOnly');
+  assert.equal(b.catalogId, 'rooftop');
+  assert.equal(b.render.mode, 'silhouette');
+  // User plate wins, explicit none strips the effect only.
+  assert.equal(c.kind, 'photo', 'user plate wins over outlineOnly');
+  assert.equal(c.uri, 'file:///mine.jpg');
+  assert.equal('render' in c, false, 'explicit none still strips the take effect');
+  // Suppression is untouched by the plate-wins rule.
+  assert.equal(d, undefined, 'maskEnabled false suppresses everything');
+  // Orphans keep the exact original room.
+  assert.equal(e.kind, 'blurred', 'orphan outlineOnly keeps the room');
+  assert.equal(e.blurAmount, 0);
+  assert.equal(e.dimAmount, 0);
+  assert.equal('render' in e, false);
+  assert.equal(f.kind, 'blurred', 'orphan cut effect keeps the room');
+  assert.equal(f.blurAmount, 0);
+  assert.equal(f.render.mode, 'doodle');
+});
+
+// ---------------------------------------------------------------------------
+// Auto provenance (maskAutoPresetId / transition autoPresetId)
+// + autoBase snapshot carry
+// ---------------------------------------------------------------------------
+
+test('provenance: mask/transition auto preset ids carry through layout, validate, keyframe speeds', () => {
+  const edl = makeEdl([
+    { id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 60, maskAutoPresetId: 'hype' },
+    {
+      id: 'b', takeId: 'wild', sourceStartFrame: 60, durationFrames: 60,
+      maskAutoPresetId: '  hype  ',
+      transitionIn: { kind: 'whip-pan', durationFrames: 12, auto: true, autoPresetId: 'hype' },
+    },
+    {
+      id: 'c', takeId: 'calm', sourceStartFrame: 120, durationFrames: 60,
+      maskAutoPresetId: '',
+      transitionIn: { kind: 'dip', durationFrames: 12, autoPresetId: 42 },
+    },
+    {
+      id: 'd', takeId: 'wild', sourceStartFrame: 180, durationFrames: 60,
+      maskAutoPresetId: null,
+      transitionIn: { kind: 'none', durationFrames: 12, autoPresetId: 'calm' },
+    },
+  ]);
+  assert.equal(edl.segments[0].maskAutoPresetId, 'hype');
+  assert.equal(edl.segments[1].maskAutoPresetId, 'hype', 'sane string trimmed');
+  assert.equal(edl.segments[1].transitionIn.autoPresetId, 'hype');
+  assert.equal('maskAutoPresetId' in edl.segments[2], false, 'empty drops to absent');
+  assert.equal('autoPresetId' in edl.segments[2].transitionIn, false, 'junk drops to absent');
+  assert.equal('maskAutoPresetId' in edl.segments[3], false, 'null drops to absent');
+  assert.equal(edl.segments[3].transitionIn.autoPresetId, 'calm', 'hard-cut provenance kept');
+
+  // Sanitiser directly: legacy objects stay byte-identical.
+  assert.deepEqual(sanitizeTransitionIn({ kind: 'dip', durationFrames: 12 }), {
+    kind: 'dip', durationFrames: 12,
+  });
+  assert.deepEqual(
+    sanitizeTransitionIn({ kind: 'dip', durationFrames: 12, autoPresetId: 'hype' }),
+    { kind: 'dip', durationFrames: 12, autoPresetId: 'hype' },
+  );
+
+  const validated = validateEdl(edl, [
+    { takeId: 'calm', durationFrames: 450 },
+    { takeId: 'wild', durationFrames: 450 },
+  ]).edl;
+  assert.deepEqual(
+    validated.segments.map((s) => [s.maskAutoPresetId, s.transitionIn?.autoPresetId]),
+    [['hype', undefined], ['hype', 'hype'], [undefined, undefined], [undefined, 'calm']],
+    'validate carries provenance',
+  );
+
+  // Segment copy path: baking speed keyframes re-layouts.
+  const baked = edlWithKeyframeSpeeds(edl, {
+    speed: [{ frame: 300, value: 0.5 }],
+  });
+  assert.deepEqual(
+    baked.segments.map((s) => [s.maskAutoPresetId, s.transitionIn?.autoPresetId]),
+    [['hype', undefined], ['hype', 'hype'], [undefined, undefined], [undefined, 'calm']],
+    'keyframe-speed copy carries provenance',
+  );
+
+  // Legacy EDL: no provenance keys appear anywhere.
+  const legacy = makeEdl([
+    { id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 60 },
+    { id: 'b', takeId: 'wild', sourceStartFrame: 60, durationFrames: 60, transitionIn: { kind: 'dip', durationFrames: 12 } },
+  ]);
+  assert.equal(JSON.stringify(legacy).includes('AutoPresetId'), false);
+  assert.equal('autoBase' in legacy, false);
+});
+
+test('autoBase: carried through layout/validate copied, sane strings only, legacy absent', () => {
+  const baseSegments = makeEdl([
+    { id: 'a', takeId: 'calm', sourceStartFrame: 0, durationFrames: 60, maskEffect: { mode: 'hearts' }, maskAutoPresetId: 'hype' },
+    {
+      id: 'b', takeId: 'wild', sourceStartFrame: 60, durationFrames: 60,
+      transitionIn: { kind: 'whip-pan', durationFrames: 12, params: { blur: 1 }, autoPresetId: 'hype' },
+    },
+  ]).segments;
+  const withBase = {
+    ...makeEdl([{ id: 'x', takeId: 'calm', sourceStartFrame: 0, durationFrames: 60 }]),
+    autoBase: { segments: baseSegments, shuffleFrequency: 'fast', lookId: 'warm' },
+  };
+  const relaid = layoutSegments(
+    [{ id: 'y', takeId: 'wild', sourceStartFrame: 0, durationFrames: 90 }],
+    withBase,
+  );
+  assert.deepEqual(relaid.autoBase, withBase.autoBase, 'autoBase carried');
+  assert.notEqual(relaid.autoBase, withBase.autoBase, 'snapshot copied');
+  assert.notEqual(relaid.autoBase.segments, baseSegments, 'segments array copied');
+  assert.notEqual(relaid.autoBase.segments[0], baseSegments[0], 'segment copied');
+  assert.notEqual(
+    relaid.autoBase.segments[0].maskEffect,
+    baseSegments[0].maskEffect,
+    'nested mask effect copied',
+  );
+  assert.notEqual(
+    relaid.autoBase.segments[1].transitionIn,
+    baseSegments[1].transitionIn,
+    'nested transition copied',
+  );
+  assert.notEqual(
+    relaid.autoBase.segments[1].transitionIn.params,
+    baseSegments[1].transitionIn.params,
+    'nested transition params copied',
+  );
+  // Mutating the copy never reaches the snapshot it came from.
+  relaid.autoBase.segments[0].maskAutoPresetId = 'mutated';
+  relaid.autoBase.segments[1].transitionIn.autoPresetId = 'mutated';
+  assert.equal(baseSegments[0].maskAutoPresetId, 'hype');
+  assert.equal(baseSegments[1].transitionIn.autoPresetId, 'hype');
+
+  const validated = validateEdl(withBase, [{ takeId: 'calm', durationFrames: 450 }]).edl;
+  assert.deepEqual(validated.autoBase, withBase.autoBase, 'validate carries autoBase');
+
+  // Junk shuffleFrequency/lookId drop independently; the
+  // snapshot itself survives.
+  const junkFields = layoutSegments(
+    [{ id: 'y', takeId: 'wild', sourceStartFrame: 0, durationFrames: 90 }],
+    { ...withBase, autoBase: { segments: baseSegments, shuffleFrequency: 42, lookId: '' } },
+  );
+  assert.deepEqual(junkFields.autoBase, { segments: baseSegments });
+  // Empty/malformed snapshots stay absent (legacy shape).
+  for (const autoBase of [{ segments: [] }, { segments: 'junk' }, 'junk', null]) {
+    const out = layoutSegments(
+      [{ id: 'y', takeId: 'wild', sourceStartFrame: 0, durationFrames: 90 }],
+      { ...withBase, autoBase },
+    );
+    assert.equal('autoBase' in out, false, `autoBase ${JSON.stringify(autoBase)} dropped`);
   }
 });

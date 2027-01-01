@@ -43,7 +43,15 @@ import type { VideoEffectInstance } from './videoEffects';
  *   take keep it, and a fast-cut piece keeps it only when the
  *   round-robin leaves it on its original take — a piece handed
  *   to a different take inherits that take's plate state, since
- *   the override was chosen against the original take's.
+ *   the override was chosen against the original take's. The
+ *   rest of the per-cut layer — `maskEffect`/`outlineOnly`,
+ *   its Auto provenance stamp `maskAutoPresetId`,
+ *   `backgroundOpacity` and `cloneTakeId` — renders on any
+ *   take, so every piece/loop copy carries it via `partialOf`
+ *   (dropping the stamp would make an Auto layer look manual
+ *   and survive a later whole-preset replace). `personTransform`
+ *   and `speed` ride the same way (the one deliberate speed
+ *   override is Fast–Slow–Fast's 0.5x middle stretch).
  * - Per-cut video effects (`videoEffects`, whole-frame) likewise
  *   survive every re-cut: each piece/loop copy gets its own copy
  *   of the stack (they render on any take, so fast-cut pieces
@@ -147,6 +155,7 @@ type Partial = {
   maskEnabled?: boolean;
   maskEffect?: EdlSegment['maskEffect'];
   outlineOnly?: boolean;
+  maskAutoPresetId?: string;
   backgroundOpacity?: number;
   cloneTakeId?: string;
   videoEffects?: VideoEffectInstance[];
@@ -197,6 +206,8 @@ function partialOf(s: EdlSegment): Partial {
     ...(typeof s.maskEnabled === 'boolean' ? { maskEnabled: s.maskEnabled } : {}),
     ...(s.maskEffect !== undefined ? { maskEffect: s.maskEffect } : {}),
     ...(s.outlineOnly ? { outlineOnly: true } : {}),
+    // Auto provenance rides with the mask layer it stamped.
+    ...(s.maskAutoPresetId ? { maskAutoPresetId: s.maskAutoPresetId } : {}),
     ...(s.backgroundOpacity !== undefined ? { backgroundOpacity: s.backgroundOpacity } : {}),
     ...(s.cloneTakeId ? { cloneTakeId: s.cloneTakeId } : {}),
     // Per-cut video effects copy (fresh instances/params — a
@@ -381,30 +392,22 @@ function fastCutPartials(
     for (const piece of splitSegmentAt(segment, points)) {
       const takeId = takeIds[counter % takeIds.length];
       counter += 1;
-      partials.push({
-        id: piece.id,
-        takeId,
-        sourceStartFrame: piece.sourceStartFrame,
-        durationFrames: piece.durationFrames,
-        ...(piece.speed !== undefined ? { speed: piece.speed } : {}),
-        ...(piece.fixedSource && takeId === segment.takeId ? { fixedSource: true } : {}),
-        // Mask override only where the piece keeps its take (see
-        // the header) — a reassigned piece inherits its new
-        // take's plate state.
-        ...(piece.maskEnabled !== undefined && takeId === segment.takeId
-          ? { maskEnabled: piece.maskEnabled }
-          : {}),
-        // Per-cut outline effect renders over the original room
-        // on ANY take, so it rides every piece (unlike the
-        // plate-specific maskEnabled above); dropping it here
-        // erased Mask/Auto outlines on a Fast Cuts tap.
-        ...(piece.maskEffect !== undefined ? { maskEffect: piece.maskEffect } : {}),
-        ...(piece.outlineOnly ? { outlineOnly: true } : {}),
-        ...(piece.personTransform ? { personTransform: piece.personTransform } : {}),
-        // Whole-frame video effects ride every piece too (the
-        // split already shifted/clamped their offsets per piece).
-        ...(piece.videoEffects ? { videoEffects: piece.videoEffects } : {}),
-      });
+      // Spread the split piece (partialOf output) so the whole
+      // per-cut layer rides every piece — maskEffect/outlineOnly
+      // and its maskAutoPresetId stamp, backgroundOpacity,
+      // cloneTakeId, personTransform, videoEffects (offsets
+      // already shifted/clamped per piece by the split). Only
+      // the take-specific fields adjust on reassignment: a
+      // pinned source and the plate-specific maskEnabled belong
+      // to the original take (see the header), so a piece handed
+      // to a different take drops both and inherits that take's
+      // plate state.
+      const next: Partial = { ...piece, takeId };
+      if (takeId !== segment.takeId) {
+        delete next.fixedSource;
+        delete next.maskEnabled;
+      }
+      partials.push(next);
     }
   }
   return { partials, counter };
@@ -529,16 +532,11 @@ export function applyRepeat(edl: Edl, segmentId: string, regionFrames: number, o
   const partials: Partial[] = [];
   for (let i = 0; i < index; i += 1) partials.push(partialOf(edl.segments[i]));
   // Loop copies and the remainder are the same cut on the same
-  // take, so the per-cut mask override rides every piece.
-  const maskOverride = {
-    ...(typeof segment.maskEnabled === 'boolean'
-      ? { maskEnabled: segment.maskEnabled }
-      : {}),
-    // Loop copies keep the cut's outline effect too — they are
-    // the same cut replayed, not a new styling decision.
-    ...(segment.maskEffect !== undefined ? { maskEffect: segment.maskEffect } : {}),
-    ...(segment.outlineOnly ? { outlineOnly: true } : {}),
-  };
+  // take, so the whole per-cut layer rides every piece via
+  // partialOf — maskEnabled, maskEffect/outlineOnly with its
+  // maskAutoPresetId stamp, backgroundOpacity, cloneTakeId and
+  // personTransform. They are the same cut replayed, not a new
+  // styling decision.
   // Video effects copy onto every loop play (replaying with the
   // slice) and the remainder, offsets clamped into each piece;
   // the remainder's offsets shift past the slice it follows.
@@ -552,16 +550,15 @@ export function applyRepeat(edl: Edl, segmentId: string, regionFrames: number, o
       0,
       sliceTimeline,
     );
-    partials.push({
+    const piece: Partial = {
+      ...partialOf(segment),
       id: play === 0 ? segment.id : `${segment.id}-r${play + 1}`,
-      takeId: segment.takeId,
-      sourceStartFrame: segment.sourceStartFrame,
       durationFrames: sliceFrames,
-      ...(segment.speed !== undefined ? { speed: segment.speed } : {}),
-      ...maskOverride,
-      ...(videoEffects ? { videoEffects } : {}),
       fixedSource: true,
-    });
+    };
+    if (videoEffects) piece.videoEffects = videoEffects;
+    else delete piece.videoEffects;
+    partials.push(piece);
   }
   const restFrames = segment.durationFrames - sliceFrames;
   if (restFrames > 0) {
@@ -570,19 +567,55 @@ export function applyRepeat(edl: Edl, segmentId: string, regionFrames: number, o
       sliceTimeline,
       segmentTimelineDurationFrames({ ...segment, durationFrames: restFrames }),
     );
-    partials.push({
+    const piece: Partial = {
+      ...partialOf(segment),
       id: `${segment.id}-rest`,
-      takeId: segment.takeId,
       sourceStartFrame: segment.sourceStartFrame + sliceFrames,
       durationFrames: restFrames,
-      ...(segment.speed !== undefined ? { speed: segment.speed } : {}),
-      ...maskOverride,
-      ...(videoEffects ? { videoEffects } : {}),
       fixedSource: true,
-    });
+    };
+    if (videoEffects) piece.videoEffects = videoEffects;
+    else delete piece.videoEffects;
+    partials.push(piece);
   }
   for (let i = index + 1; i < edl.segments.length; i += 1) partials.push(partialOf(edl.segments[i]));
   return clipEdlToFrames(layoutSegments(uniqueIds(partials), edl), regionFrames);
+}
+
+/**
+ * Which segment Repeat / Stutter should loop when the cut has
+ * been REBUILT since the selection was made — the whole-preset
+ * path restores the pre-Auto base (pre-rhythm ids) and then
+ * re-applies rhythm, so the selected segment may be a rhythm
+ * piece (`-r2`, `-s1`, …) whose id does not exist in the
+ * restored list. Mapping by id alone silently fell back to
+ * the first cut and looped the wrong shot. Timeline frames
+ * are stable across the restore (same region length), so:
+ * exact id first, else the segment containing the selection's
+ * timeline start frame, else the nearest end segment when the
+ * frame sits past the rebuilt cut. No selection = the first
+ * segment (the historical fallback); an empty list = undefined.
+ */
+export function repeatTargetSegmentId(
+  segments: readonly EdlSegment[],
+  selected: Pick<EdlSegment, 'id' | 'timelineStartFrame'> | null | undefined,
+): string | undefined {
+  if (segments.length === 0) return undefined;
+  if (!selected) return segments[0].id;
+  const exact = segments.find((s) => s.id === selected.id);
+  if (exact) return exact.id;
+  const frame = selected.timelineStartFrame;
+  for (const segment of segments) {
+    if (
+      frame >= segment.timelineStartFrame &&
+      frame < segment.timelineStartFrame + segmentTimelineDurationFrames(segment)
+    ) {
+      return segment.id;
+    }
+  }
+  return frame < segments[0].timelineStartFrame
+    ? segments[0].id
+    : segments[segments.length - 1].id;
 }
 
 /**

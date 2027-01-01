@@ -36,10 +36,22 @@ const {
   AUTO_EFFECT_PRESETS,
   appendAutoPlacement,
   applyAutoEffectPreset,
+  autoBaseForWholeApply,
+  autoStampPresetIds,
+  captureAutoBaseSnapshot,
   getAutoEffectPreset,
+  hasAutoStampedFields,
+  hasSameSegmentStructure,
   isAutoEffectPresetId,
+  maintainAutoBaseOnManualCommit,
+  mergeManualOntoBase,
   placementForScope,
+  rebaseAutoBaseSegments,
+  restoreAutoBaseSegments,
+  stripAutoPresetFields,
+  trimAutoPlacementsForRange,
 } = require(`${BUILD}/autoEffects.js`);
+const { applyFastCuts, applyFastSlowFast } = require(`${BUILD}/editModes.js`);
 const {
   emptyEdl,
   layoutSegments,
@@ -51,6 +63,7 @@ const {
   sanitizeCloneTakeId,
   maskRequiredTakeIds,
   outlinePlateBackground,
+  transitionWindows,
 } = require(`${BUILD}/edl.js`);
 const { backgroundRequestForTake, sanitizeTakeBackground } = require(`${BUILD}/backgrounds.js`);
 const { sanitizePersistedProjects } = require(`${BUILD}/persistence.js`);
@@ -184,28 +197,41 @@ test('apply: deterministic, transition on every cut except first, timing untouch
   assert.throws(() => applyAutoEffectPreset(input, 'nope'), /Unknown auto effect/);
 });
 
-test('apply: outline pattern cycles per cut incl. first, null = clean room cut', () => {
+test('apply: outline pattern cycles per cut incl. first, null = explicit none over plate', () => {
   const { segments: out } = applyAutoEffectPreset(segments(8), 'poster-pop');
   const pattern = getAutoEffectPreset('poster-pop').outlinePattern;
   out.forEach((s, i) => {
     const mode = pattern[i % pattern.length];
-    assert.equal(s.outlineOnly, true, `cut ${i}`);
+    // maskEffect only: outlineOnly is never stamped, so the
+    // effect renders over the resolved plate.
+    assert.equal('outlineOnly' in s, false, `cut ${i}`);
+    assert.equal(s.maskAutoPresetId, 'poster-pop', `cut ${i} stamp`);
+    if (i > 0) assert.equal(s.transitionIn.autoPresetId, 'poster-pop');
     if (mode === null) assert.equal(s.maskEffect, null, `cut ${i}`);
     else assert.deepEqual(s.maskEffect, PERSON_RENDER_DEFAULTS[mode], `cut ${i}`);
   });
-  // Hype pattern has clean-room nulls.
+  // Hype pattern has explicit-none nulls (maskEffect only).
   const hype = applyAutoEffectPreset(segments(4), 'hype').segments;
   assert.equal(hype[0].maskEffect.mode, 'outline-pulse');
   assert.equal(hype[1].maskEffect, null);
-  assert.equal(hype[1].outlineOnly, true);
-  // A preset without an outline pattern leaves mask fields alone.
+  assert.equal('outlineOnly' in hype[1], false);
+  assert.equal(hype[1].maskAutoPresetId, 'hype');
+  // A no-pattern WHOLE preset clears only the STAMPED mask
+  // layer (explicit null + no outlineOnly, stamped, plate
+  // kept): an unstamped MANUAL outline survives Smooth/Raw,
+  // while a previous vibe's stamped outline leaves nothing.
   const withMask = segments(3);
   withMask[1].maskEffect = { ...PERSON_RENDER_DEFAULTS.hearts };
   withMask[1].outlineOnly = true;
   const smooth = applyAutoEffectPreset(withMask, 'smooth').segments;
-  assert.equal(smooth[1].maskEffect.mode, 'hearts');
-  assert.equal(smooth[1].outlineOnly, true);
-  assert.equal('maskEffect' in smooth[0], false);
+  assert.equal(smooth[1].maskEffect.mode, 'hearts', 'manual mask preserved');
+  assert.equal(smooth[1].outlineOnly, true, 'manual outlineOnly preserved');
+  assert.equal('maskAutoPresetId' in smooth[1], false, 'manual unstamped');
+  // No layer ever existed on cut 0: inherit (absent, unstamped)
+  // so the take effect shows — explicit null is only for
+  // clearing a stamped layer (hype -> smooth, below).
+  assert.equal('maskEffect' in smooth[0], false, 'no layer = inherit');
+  assert.equal('maskAutoPresetId' in smooth[0], false, 'inherit unstamped');
 });
 
 test('apply: inset-flash cycles flash/split transitions + inset/halftone/duotone cuts', () => {
@@ -224,7 +250,8 @@ test('apply: inset-flash cycles flash/split transitions + inset/halftone/duotone
     const mode = preset.outlinePattern[i % preset.outlinePattern.length];
     assert.equal(seg.maskEffect.mode, mode, `cut ${i} person mode`);
     assert.deepEqual(seg.maskEffect, PERSON_RENDER_DEFAULTS[mode], `cut ${i} defaults`);
-    assert.equal(seg.outlineOnly, true, `cut ${i} original room`);
+    assert.equal('outlineOnly' in seg, false, `cut ${i} over resolved plate`);
+    assert.equal(seg.maskAutoPresetId, 'inset-flash', `cut ${i} stamp`);
     if (i > 0) {
       const step = preset.transitionPattern[(i - 1) % preset.transitionPattern.length];
       assert.equal(seg.transitionIn.kind, step.kind, `cut ${i} transition`);
@@ -246,14 +273,20 @@ test('apply: locked always respected, preserveOverrides keeps user cuts', () => 
   assert.equal(overwritten[1].transitionIn.kind, 'dip', 'locked kept');
   assert.equal(overwritten[1].transitionIn.locked, true);
   assert.notEqual(overwritten[2].transitionIn.kind, 'wipe', 'unlocked overwritten');
-  assert.notEqual(overwritten[2].maskEffect.mode, 'doodle', 'mask overwritten');
+  assert.equal(overwritten[2].transitionIn.autoPresetId, 'hype');
+  assert.notEqual(overwritten[2].maskEffect?.mode, 'doodle', 'mask overwritten');
+  assert.equal('outlineOnly' in overwritten[2], false, 'manual outlineOnly cleared');
+  assert.equal(overwritten[2].maskAutoPresetId, 'hype');
 
   const preserved = applyAutoEffectPreset(input, 'hype', {
     preserveOverrides: true,
   }).segments;
   assert.equal(preserved[1].transitionIn.kind, 'dip');
   assert.equal(preserved[2].transitionIn.kind, 'wipe', 'existing boundary kept');
+  assert.equal('autoPresetId' in preserved[2].transitionIn, false, 'manual unstamped');
   assert.equal(preserved[2].maskEffect.mode, 'doodle', 'existing mask kept');
+  assert.equal(preserved[2].outlineOnly, true, 'manual outlineOnly kept');
+  assert.equal('maskAutoPresetId' in preserved[2], false, 'manual unstamped');
   assert.equal(preserved[3].maskEffect, null, 'explicit none kept');
   assert.equal('outlineOnly' in preserved[3], false);
   // Untouched cuts still get the preset under preserveOverrides.
@@ -316,7 +349,7 @@ const plate = () => ({
   render: { mode: 'silhouette' },
 });
 
-test('request: cut effect / outlineOnly force blurred 0/0 original plate', () => {
+test('request: cut effect renders over resolved plate, legacy outlineOnly ignored', () => {
   const seen = [];
   const req = requestFor(
     [
@@ -333,22 +366,18 @@ test('request: cut effect / outlineOnly force blurred 0/0 original plate', () =>
     },
   );
   const [a, b, c, d, e, f] = req.clips.map((clip) => clip.background);
-  // Cut effect over the exact original room; plate identity gone.
-  assert.equal(a.kind, 'blurred');
-  assert.equal(a.blurAmount, 0);
-  assert.equal(a.dimAmount, 0);
+  // Cut effect over the resolved plate; legacy outlineOnly no
+  // longer discards the plate (backgrounds render over anything).
+  assert.equal(a.kind, 'poster');
+  assert.equal(a.catalogId, 'poster-x');
+  assert.equal(a.uri, 'file:///poster.jpg');
   assert.equal(a.render.mode, 'hearts');
   assert.equal(a.edge, 0.7, 'mask settings carry from resolver plate');
-  for (const key of ['catalogId', 'uri', 'posterTitle', 'gradientTop', 'poster']) {
-    assert.equal(key in a, false, key);
-  }
-  // outlineOnly + inherit: take effect over original room.
-  assert.equal(b.kind, 'blurred');
-  assert.equal(b.blurAmount, 0);
-  assert.equal(b.dimAmount, 0);
+  // outlineOnly + inherit: take effect over the plate.
+  assert.equal(b.kind, 'poster');
   assert.equal(b.render.mode, 'silhouette');
-  // Explicit none + outlineOnly: clean original room, no render.
-  assert.equal(c.kind, 'blurred');
+  // Explicit none + outlineOnly: plate stays, no render.
+  assert.equal(c.kind, 'poster');
   assert.equal('render' in c, false);
   assert.equal('renderLayers' in c, false);
   // Explicit none alone: take plate stays, effect stripped.
@@ -398,17 +427,14 @@ test('backgroundRequestForTake: outline plate, inherit, explicit none, suppress'
     maskEffect: { mode: 'hearts' },
     outlineOnly: true,
   });
-  assert.equal(cut.kind, 'blurred');
-  assert.equal(cut.blurAmount, 0);
-  assert.equal(cut.dimAmount, 0);
+  // Resolved plate wins over legacy outlineOnly.
+  assert.equal(cut.kind, 'location');
   assert.equal(cut.render.mode, 'hearts');
   assert.equal(cut.edge, 0.7);
   assert.equal(cut.lightMatch, 0.4);
-  assert.equal('catalogId' in cut, false);
-  assert.equal('uri' in cut, false);
 
   const inherit = backgroundRequestForTake(plated, undefined, { outlineOnly: true });
-  assert.equal(inherit.kind, 'blurred');
+  assert.equal(inherit.kind, 'location');
   assert.equal(inherit.render.mode, 'silhouette', 'take effect inherited');
 
   const none = backgroundRequestForTake(plated, undefined, { maskEffect: null });
@@ -419,7 +445,7 @@ test('backgroundRequestForTake: outline plate, inherit, explicit none, suppress'
     maskEffect: null,
     outlineOnly: true,
   });
-  assert.equal(clean.kind, 'blurred');
+  assert.equal(clean.kind, 'location', 'explicit none + outlineOnly: plate wins');
   assert.equal('render' in clean, false);
 
   assert.equal(
@@ -465,8 +491,8 @@ test('decoupling: maskEffect without outlineOnly renders over the resolved plate
   assert.equal(over.render.mode, 'hearts', 'cut effect over plate');
   assert.equal('renderLayers' in over, false);
   assert.equal(over.backgroundOpacity, 0.5, 'opacity applies to the plate');
-  assert.equal(room.kind, 'blurred', 'outlineOnly still forces the room');
-  assert.equal(room.blurAmount, 0);
+  assert.equal(room.kind, 'poster', 'resolved plate wins over legacy outlineOnly');
+  assert.equal(room.catalogId, 'poster-x');
   assert.equal(room.render.mode, 'hearts');
 
   // Resolver (backgrounds.ts): ambient plate + cut effect, and
@@ -499,8 +525,9 @@ test('decoupling: maskEffect without outlineOnly renders over the resolved plate
 
   // Legacy orphan: cut effect, no plate, no outlineOnly keeps
   // the room in BOTH resolver and builder (never vanishes,
-  // never invents a poster). Forced-mask orphan gets the
-  // default poster with the effect over it.
+  // never invents a poster). Forced-mask orphan with a cut
+  // effect also keeps the room — the effect renders over the
+  // original footage, no invented poster.
   const orphan = backgroundRequestForTake(take('bare'), undefined, {
     maskEffect: { mode: 'doodle' },
   });
@@ -511,13 +538,13 @@ test('decoupling: maskEffect without outlineOnly renders over the resolved plate
     maskEnabled: true,
     maskEffect: { mode: 'doodle' },
   });
-  assert.equal(forced.kind, 'poster', 'forced mask = default poster');
+  assert.equal(forced.kind, 'blurred', 'forced mask + cut effect = room plate');
   assert.equal(forced.render.mode, 'doodle');
   const forcedReq = requestFor(
     [{ id: 'a', takeId: 'a', sourceStartFrame: 0, durationFrames: 60, maskEffect: { mode: 'doodle' }, maskEnabled: true }],
     () => undefined,
   );
-  assert.equal(forcedReq.clips[0].background.kind, 'poster');
+  assert.equal(forcedReq.clips[0].background.kind, 'blurred');
   assert.equal(forcedReq.clips[0].background.render.mode, 'doodle');
 });
 
@@ -628,7 +655,8 @@ test('clone-pop preset: twin/triple/mirror/echo pattern per cut', () => {
     const mode = preset.outlinePattern[i % preset.outlinePattern.length];
     assert.equal(seg.maskEffect.mode, mode, `cut ${i}`);
     assert.deepEqual(seg.maskEffect, PERSON_RENDER_DEFAULTS[mode], `cut ${i}`);
-    assert.equal(seg.outlineOnly, true, `cut ${i}`);
+    assert.equal('outlineOnly' in seg, false, `cut ${i} over resolved plate`);
+    assert.equal(seg.maskAutoPresetId, 'clone-pop', `cut ${i} stamp`);
   });
   // Deterministic + idempotent like every preset.
   assert.deepEqual(applyAutoEffectPreset(out, 'clone-pop').segments, out);
@@ -694,12 +722,13 @@ test('background opacity: sanitize, take plate, segment override, payload absent
     false,
     'untouched plate payload byte-identical',
   );
-  // Outline/clone plate fades the original room too.
+  // Clone effect renders over the resolved plate (legacy
+  // outlineOnly ignored) and the plate fade still applies.
   const cloneCut = backgroundRequestForTake(faded, undefined, {
     maskEffect: { mode: 'twin-clone' },
     outlineOnly: true,
   });
-  assert.equal(cloneCut.kind, 'blurred');
+  assert.equal(cloneCut.kind, 'solid');
   assert.equal(cloneCut.render.mode, 'twin-clone');
   assert.equal(cloneCut.backgroundOpacity, 0.4);
 
@@ -717,7 +746,7 @@ test('background opacity: sanitize, take plate, segment override, payload absent
   assert.equal(req.clips[0].background.backgroundOpacity, 0.25, 'segment wins');
   assert.equal('backgroundOpacity' in req.clips[1].background, false, 'explicit 1 omits');
   assert.equal(req.clips[2].background.backgroundOpacity, 0.4, 'take plate inherits');
-  assert.equal(req.clips[3].background.kind, 'blurred');
+  assert.equal(req.clips[3].background.kind, 'poster');
   assert.equal(req.clips[3].background.render.mode, 'mirror-clone');
   assert.equal(req.clips[3].background.backgroundOpacity, 0.6);
 });
@@ -942,7 +971,9 @@ test('scoped: local phase restart — entry takes pattern[0], interior cycles fr
     assert.equal(out[3 + local].transitionIn.kind, step.kind, `local ${local}`);
     assert.equal(out[3 + local].transitionIn.durationFrames, step.durationFrames);
     const mode = preset.outlinePattern[local % preset.outlinePattern.length];
-    assert.equal(out[3 + local].outlineOnly, true, `local ${local} outline`);
+    assert.equal('outlineOnly' in out[3 + local], false, `local ${local} no outlineOnly`);
+    assert.equal(out[3 + local].maskAutoPresetId, 'hype', `local ${local} stamp`);
+    assert.equal(out[3 + local].transitionIn.autoPresetId, 'hype');
     if (mode === null) assert.equal(out[3 + local].maskEffect, null);
     else assert.equal(out[3 + local].maskEffect.mode, mode, `local ${local} mode`);
   }
@@ -1076,15 +1107,18 @@ test('scoped stack: field merge — no-outline preset leaves outline layer, idem
       `overlap local ${local} transition`,
     );
     assert.deepEqual(seg.maskEffect, layer1.segments[3 + local].maskEffect);
-    assert.equal(seg.outlineOnly, true);
+    assert.equal('outlineOnly' in seg, false, 'scoped stack: no outlineOnly');
+    assert.equal(seg.maskAutoPresetId, 'hype', 'scoped no-pattern keeps mask stamp');
+    assert.equal(seg.transitionIn.autoPresetId, 'smooth', 'transition re-stamped');
   }
   // Segment 2 keeps layer 1 untouched (outside layer 2, verbatim).
   assert.strictEqual(out[2], layer1.segments[2]);
   assert.equal(out[2].transitionIn.kind, 'beat-drop-zoom');
   // Segment 6: smooth transition, no outline invented.
   assert.equal(out[6].transitionIn.kind, smooth.transitionPattern[3].kind);
-  assert.equal('maskEffect' in out[6], false);
+  assert.equal('maskEffect' in out[6], false, 'scoped no-pattern invents no mask');
   assert.equal('outlineOnly' in out[6], false);
+  assert.equal('maskAutoPresetId' in out[6], false);
   // Idempotent: re-applying either layer over its own result
   // (same range) returns identical segments.
   assert.deepEqual(
@@ -1149,4 +1183,848 @@ test('placementForScope + appendAutoPlacement: frames from segments, dedupe iden
     appendAutoPlacement(stack, { presetId: 'nope', startFrame: 0, endFrame: 60 }),
     stack,
   );
+});
+
+// ---- Provenance / replace semantics (2026-12-31) -----------
+
+test('replace: hype -> smooth/raw leaves no hype mask, outline or stamps', () => {
+  for (const nextId of ['smooth', 'raw']) {
+    const hype = applyAutoEffectPreset(segments(8), 'hype').segments;
+    assert.ok(hype.some((s) => s.maskEffect?.mode), 'hype outlines present');
+    const out = applyAutoEffectPreset(hype, nextId).segments;
+    const preset = getAutoEffectPreset(nextId);
+    out.forEach((s, i) => {
+      assert.equal(s.maskEffect, null, `${nextId} cut ${i} explicit none`);
+      assert.equal('outlineOnly' in s, false, `${nextId} cut ${i}`);
+      assert.equal(s.maskAutoPresetId, nextId, `${nextId} cut ${i} B stamp only`);
+      if (i > 0) {
+        const step = preset.transitionPattern[(i - 1) % preset.transitionPattern.length];
+        assert.equal(s.transitionIn.kind, step.kind, `${nextId} cut ${i} transition`);
+        assert.equal(s.transitionIn.autoPresetId, nextId, `${nextId} cut ${i} stamp`);
+      }
+    });
+    assert.ok(
+      !JSON.stringify(out).includes('hype'),
+      `${nextId}: no hype provenance anywhere`,
+    );
+    // Idempotent re-apply of B over B.
+    assert.deepEqual(applyAutoEffectPreset(out, nextId).segments, out);
+  }
+});
+
+test('replace: outline -> outline is exactly B pattern; preserve keeps manual only', () => {
+  const hype = applyAutoEffectPreset(segments(8), 'hype').segments;
+  const out = applyAutoEffectPreset(hype, 'poster-pop').segments;
+  const pattern = getAutoEffectPreset('poster-pop').outlinePattern;
+  out.forEach((s, i) => {
+    const mode = pattern[i % pattern.length];
+    if (mode === null) assert.equal(s.maskEffect, null, `cut ${i}`);
+    else assert.deepEqual(s.maskEffect, PERSON_RENDER_DEFAULTS[mode], `cut ${i}`);
+    assert.equal('outlineOnly' in s, false, `cut ${i}`);
+    assert.equal(s.maskAutoPresetId, 'poster-pop', `cut ${i}`);
+    if (i > 0) assert.equal(s.transitionIn.autoPresetId, 'poster-pop');
+  });
+  // preserveOverrides: auto-stamped A fields still replaced,
+  // manual fields (unstamped) + locked transitions kept.
+  const mixed = applyAutoEffectPreset(segments(6), 'hype').segments;
+  mixed[1].maskEffect = { ...PERSON_RENDER_DEFAULTS.hearts };
+  mixed[1].outlineOnly = true;
+  delete mixed[1].maskAutoPresetId; // hand-picked = manual
+  mixed[2].transitionIn = { kind: 'dip', durationFrames: 12, locked: true };
+  mixed[3].transitionIn = { kind: 'wipe', durationFrames: 15 }; // manual
+  const preserved = applyAutoEffectPreset(mixed, 'smooth', {
+    preserveOverrides: true,
+  }).segments;
+  assert.equal(preserved[0].maskEffect, null, 'auto mask replaced despite preserve');
+  assert.equal(preserved[0].maskAutoPresetId, 'smooth');
+  assert.equal(preserved[1].maskEffect.mode, 'hearts', 'manual mask kept');
+  assert.equal(preserved[1].outlineOnly, true);
+  assert.equal('maskAutoPresetId' in preserved[1], false);
+  assert.equal(preserved[2].transitionIn.kind, 'dip', 'locked kept');
+  assert.equal(preserved[3].transitionIn.kind, 'wipe', 'manual transition kept');
+  assert.equal(preserved[4].transitionIn.autoPresetId, 'smooth', 'auto transition replaced');
+});
+
+test('stripAutoPresetFields: auto cleared to explicit null, manual/locked/extras preserved', () => {
+  const input = applyAutoEffectPreset(segments(5), 'hype').segments;
+  input[1].videoEffects = [{ id: 'fx1', kind: 'shake' }];
+  input[1].backgroundOpacity = 0.5;
+  input[1].cloneTakeId = 'b';
+  input[1].personTransform = { scale: 1.4, offsetX: 0.1, offsetY: -0.05 };
+  input[2].maskEffect = { ...PERSON_RENDER_DEFAULTS.hearts };
+  input[2].outlineOnly = true;
+  delete input[2].maskAutoPresetId; // manual mask
+  input[3].transitionIn = {
+    kind: 'dip', durationFrames: 12, locked: true, autoPresetId: 'hype',
+  }; // locked auto transition: kept verbatim
+  input[4].transitionIn = { kind: 'wipe', durationFrames: 15 }; // manual
+  const snapshot = JSON.stringify(input);
+  const out = stripAutoPresetFields(input);
+  assert.equal(JSON.stringify(input), snapshot, 'input not mutated');
+  // Auto mask -> explicit null (no take-effect re-inherit), stamp gone.
+  assert.equal(out[0].maskEffect, null);
+  assert.equal('outlineOnly' in out[0], false);
+  assert.equal('maskAutoPresetId' in out[0], false);
+  assert.equal('transitionIn' in out[1], false, 'auto transition deleted');
+  // Per-cut extras preserved on the stripped segment.
+  assert.deepEqual(out[1].videoEffects, input[1].videoEffects);
+  assert.equal(out[1].backgroundOpacity, 0.5);
+  assert.equal(out[1].cloneTakeId, 'b');
+  assert.deepEqual(out[1].personTransform, input[1].personTransform);
+  // Manual mask + locked/manual transitions preserved.
+  assert.equal(out[2].maskEffect.mode, 'hearts');
+  assert.equal(out[2].outlineOnly, true);
+  // Locked = manual adoption: boundary kept, Auto stamp gone
+  // so it cannot survive Clear as Auto's.
+  assert.deepEqual(
+    out[3].transitionIn,
+    { kind: 'dip', durationFrames: 12, locked: true },
+    'locked kept, stamp deleted',
+  );
+  assert.equal(out[3].maskEffect, null, 'its auto mask still stripped');
+  assert.deepEqual(out[4].transitionIn, input[4].transitionIn, 'manual kept');
+  // Range-scoped strip: outside verbatim (same objects).
+  const scoped = stripAutoPresetFields(input, { startFrame: 60, endFrame: 180 });
+  assert.strictEqual(scoped[0], input[0]);
+  assert.strictEqual(scoped[3], input[3]);
+  assert.equal(scoped[1].maskEffect, null);
+  assert.equal('transitionIn' in scoped[1], false);
+  assert.equal(scoped[2].maskEffect.mode, 'hearts', 'manual inside range kept');
+  // Invalid range strips nothing.
+  const invalid = stripAutoPresetFields(input, { startFrame: 10, endFrame: 10 });
+  invalid.forEach((s, i) => assert.strictEqual(s, input[i]));
+});
+
+test('mergeManualOntoBase/rebase: current structure + manual fields win, stamped fall back to base', () => {
+  // Base = pre-Auto cut with a manual transition + manual mask.
+  const base = segments(4);
+  base[1].transitionIn = { kind: 'wipe', durationFrames: 15 };
+  base[1].maskEffect = { ...PERSON_RENDER_DEFAULTS.hearts };
+  base[2].maskEnabled = false;
+  // Current = Hype applied, then manual edits: trim + speed +
+  // take swap on cut 1, locked transition, extras, manual mask
+  // on cut 3, cut 4 deleted, order kept.
+  const current = applyAutoEffectPreset(segments(4), 'hype').segments;
+  current[1].durationFrames = 45;
+  current[1].speed = 0.5;
+  current[1].takeId = 'b';
+  current[1].transitionIn = {
+    kind: 'dip', durationFrames: 12, locked: true, autoPresetId: 'hype',
+  };
+  current[1].videoEffects = [{ id: 'fx1', kind: 'shake' }];
+  current[1].backgroundOpacity = 0.5;
+  current[1].cloneTakeId = 'b';
+  current[1].personTransform = { scale: 1.4, offsetX: 0.1, offsetY: -0.05 };
+  current[3].maskEffect = { ...PERSON_RENDER_DEFAULTS.doodle };
+  delete current[3].maskAutoPresetId; // hand-picked = manual
+  current[3].transitionIn = { kind: 'slide', durationFrames: 9 }; // manual unlocked
+  const trimmed = current.slice(0, 3).concat(current[3]);
+  trimmed.splice(2, 1); // delete cut index 2 (maskEnabled:false in base)
+  const out = mergeManualOntoBase(base, trimmed);
+  assert.equal(out.length, 3, 'deletion preserved, no base resurrection');
+  assert.equal(out[1].durationFrames, 45, 'trim preserved');
+  assert.equal(out[1].speed, 0.5, 'speed preserved');
+  assert.equal(out[1].takeId, 'b', 'take swap preserved');
+  assert.deepEqual(
+    out[1].transitionIn,
+    { kind: 'dip', durationFrames: 12, locked: true },
+    'locked manual transition wins, stamp deleted',
+  );
+  assert.equal(out[1].videoEffects[0].kind, 'shake');
+  assert.equal(out[1].backgroundOpacity, 0.5);
+  assert.equal(out[1].cloneTakeId, 'b');
+  assert.deepEqual(out[1].personTransform, current[1].personTransform);
+  // Stamped mask on cut 1 falls back to the base manual mask.
+  assert.equal(out[1].maskEffect.mode, 'hearts', 'base mask restored');
+  assert.equal('maskAutoPresetId' in out[1], false);
+  // Manual mask + unlocked transition on the last cut win.
+  assert.equal(out[2].maskEffect.mode, 'doodle', 'manual mask wins');
+  assert.equal(out[2].transitionIn.kind, 'slide', 'manual transition wins');
+  // Stamped fields with no base match strip to absence/inherit.
+  const noBase = rebaseAutoBaseSegments([], current);
+  assert.equal('maskEffect' in noBase[0], false, 'stamped mask -> inherit');
+  assert.equal('transitionIn' in noBase[2], false, 'stamped transition -> hard cut');
+  assert.equal(hasAutoStampedFields(noBase), false, 'no stamps in base');
+  // maskEnabled: explicit current boolean wins (pair split);
+  // absent + stamped mask falls back to base suppression.
+  const pair = applyAutoEffectPreset(segments(3), 'hype').segments;
+  pair[1].maskEnabled = false;
+  pair[2].maskEnabled = true;
+  const pairBase = rebaseAutoBaseSegments(base, pair);
+  assert.equal(pairBase[1].maskEnabled, false, 'pair part state preserved');
+  assert.equal(pairBase[2].maskEnabled, true, 'pair part state preserved');
+  const lifted = applyAutoEffectPreset(
+    segments(3).map((seg, i) => (i === 2 ? { ...seg, maskEnabled: false } : seg)),
+    'hype',
+  ).segments;
+  assert.equal('maskEnabled' in lifted[2], false, 'whole apply lifts suppression');
+  assert.equal(
+    rebaseAutoBaseSegments(base, lifted)[2].maskEnabled,
+    false,
+    'base remembers suppression',
+  );
+});
+
+test('audit: all presets on 15f plated cuts keep poster plate, half-body reserve', () => {
+  assert.equal(AUTO_EFFECT_PRESETS.length, 46, 'all-46 audit');
+  const posterTake = (id) =>
+    take(id, {
+      background: {
+        kind: 'poster',
+        posterId: 'hq-1',
+        uri: 'file:///poster.jpg',
+        edge: 0.7,
+        lightMatch: 0.4,
+        backgroundOpacity: 0.8,
+        render: { mode: 'silhouette', color: '#FF2E88' },
+      },
+    });
+  const takes = { a: posterTake('a'), b: posterTake('b') };
+  const resolver = (takeId, maskEnabled, cutMask) =>
+    backgroundRequestForTake(takes[takeId] ?? takes.a, maskEnabled, {
+      ...cutMask,
+      takes: Object.values(takes),
+    });
+  const shortCuts = () =>
+    Array.from({ length: 8 }, (_, i) =>
+      seg(`s${i}`, {
+        takeId: i % 2 ? 'b' : 'a',
+        timelineStartFrame: i * 15,
+        sourceStartFrame: i * 15,
+        durationFrames: 15,
+      }),
+    );
+  for (const preset of AUTO_EFFECT_PRESETS) {
+    const { segments: applied } = applyAutoEffectPreset(shortCuts(), preset.id);
+    applied.forEach((s, i) => {
+      assert.equal('outlineOnly' in s, false, `${preset.id} cut ${i} outlineOnly`);
+      if (i > 0) assert.equal(s.transitionIn.autoPresetId, preset.id);
+      if (preset.outlinePattern) {
+        assert.equal(s.maskAutoPresetId, preset.id, `${preset.id} cut ${i} mask stamp`);
+        const mode = preset.outlinePattern[i % preset.outlinePattern.length];
+        if (mode === null) assert.equal(s.maskEffect, null, `${preset.id} cut ${i}`);
+        else assert.equal(s.maskEffect.mode, mode, `${preset.id} cut ${i}`);
+      } else {
+        // No pattern over a raw cut: no layer existed, so the
+        // cut stays inheriting (absent, unstamped) — the take
+        // effect is not suppressed by a Smooth/Raw tap.
+        assert.equal('maskEffect' in s, false, `${preset.id} cut ${i} inherit`);
+        assert.equal('maskAutoPresetId' in s, false, `${preset.id} cut ${i} unstamped`);
+      }
+    });
+    // Request clips: poster plate survives every preset (mask
+    // effect renders over it; explicit none strips only render).
+    const req = requestFor(applied, resolver);
+    assert.equal(req.clips.length, 8, preset.id);
+    req.clips.forEach((clip, i) => {
+      assert.ok(clip.background, `${preset.id} clip ${i} background`);
+      assert.equal(clip.background.kind, 'poster', `${preset.id} clip ${i} plate kind`);
+      assert.equal(clip.background.uri, 'file:///poster.jpg', `${preset.id} clip ${i}`);
+      const mode = preset.outlinePattern?.[i % preset.outlinePattern.length];
+      // Render payload mode names may map (neon-outline -> neon);
+      // exact pattern mode is asserted on the segment above.
+      // A pattern null step is explicit none (no render); a
+      // no-pattern preset leaves the cut inheriting, so the
+      // take's own render shows over the plate.
+      if (mode || !preset.outlinePattern) {
+        assert.equal(typeof clip.background.render.mode, 'string', `${preset.id} clip ${i}`);
+      } else {
+        assert.equal('render' in clip.background, false, `${preset.id} clip ${i} none`);
+      }
+    });
+    // Body-reserve half check: no transition half eats more
+    // than half a 15f cut, and every boundary still windows.
+    const edl = layoutSegments(applied, emptyEdl(FPS));
+    const windows = transitionWindows(edl);
+    assert.equal(windows.length, 7, `${preset.id} windows`);
+    for (const w of windows) {
+      assert.ok(w.halfFrames >= 1, `${preset.id} half >= 1`);
+      // Body reserve: a 15f cut keeps at least 5f of body on
+      // each side, so the half is at most 5 — not floor(15/2).
+      assert.ok(
+        w.halfFrames <= 5,
+        `${preset.id} half ${w.halfFrames} <= 5 (body reserve)`,
+      );
+    }
+    // Real rhythm re-cut + re-apply (the editor's whole-tap
+    // path): fast-cuts / fast-slow-fast rebuild the timeline,
+    // then the preset re-applies onto the new cuts. Plate and
+    // stamps must hold on every rebuilt cut.
+    if (
+      preset.rhythmModeId === 'fast-cuts' ||
+      preset.rhythmModeId === 'fast-slow-fast'
+    ) {
+      const appliedEdl = layoutSegments(applied, emptyEdl(FPS));
+      const recutEdl =
+        preset.rhythmModeId === 'fast-cuts'
+          ? applyFastCuts(appliedEdl, ['a', 'b'])
+          : applyFastSlowFast(appliedEdl, ['a', 'b'], appliedEdl.totalFrames);
+      assert.ok(recutEdl && recutEdl.segments.length > 0, `${preset.id} recut`);
+      const reapplied = applyAutoEffectPreset(recutEdl.segments, preset.id).segments;
+      reapplied.forEach((seg, i) => {
+        if (preset.outlinePattern) {
+          assert.equal(seg.maskAutoPresetId, preset.id, `${preset.id} recut cut ${i} stamp`);
+        }
+        if (i > 0) assert.equal(seg.transitionIn.autoPresetId, preset.id);
+      });
+      const recut = requestFor(reapplied, resolver);
+      assert.equal(recut.clips.length, reapplied.length, `${preset.id} recut clips`);
+      recut.clips.forEach((clip, i) => {
+        assert.equal(
+          clip.background?.kind,
+          'poster',
+          `${preset.id} recut clip ${i} plate kind`,
+        );
+      });
+    }
+  }
+});
+
+// ---- Fix-wave regressions (2026-12-31) ---------------------
+
+test('regression: apply A then B leaves no A-only field; apply then None returns raw', () => {
+  const raw = segments(8);
+  raw[2].maskEffect = { ...PERSON_RENDER_DEFAULTS.hearts }; // manual
+  raw[3].transitionIn = { kind: 'wipe', durationFrames: 15 }; // manual
+  // Capture base the way the editor does (clean rebase), apply
+  // A, swap to B from the rebased start, then None.
+  const base = rebaseAutoBaseSegments([], raw);
+  const a = applyAutoEffectPreset(base, 'hype').segments;
+  const bStart = mergeManualOntoBase(base, a);
+  const b = applyAutoEffectPreset(bStart, 'poster-pop').segments;
+  assert.ok(!JSON.stringify(b).includes('hype'), 'no A provenance after swap');
+  const pattern = getAutoEffectPreset('poster-pop').outlinePattern;
+  b.forEach((seg, i) => {
+    const mode = pattern[i % pattern.length];
+    if (mode === null) assert.equal(seg.maskEffect, null, `cut ${i}`);
+    else assert.equal(seg.maskEffect.mode, mode, `cut ${i} exactly B`);
+  });
+  const none = mergeManualOntoBase(base, b);
+  assert.equal(hasAutoStampedFields(none), false, 'None: no stamps');
+  assert.equal(none[2].maskEffect.mode, 'hearts', 'None: manual mask back');
+  assert.equal(none[3].transitionIn.kind, 'wipe', 'None: manual transition back');
+  assert.equal('maskEffect' in none[0], false, 'None: inherit, no outline');
+  assert.equal('transitionIn' in none[1], false, 'None: hard cut back');
+});
+
+test('regression: manual mask preserved by Smooth/Raw, stamped outline cleared', () => {
+  for (const id of ['smooth', 'raw']) {
+    const input = segments(4);
+    input[1].maskEffect = { ...PERSON_RENDER_DEFAULTS.hearts };
+    const out = applyAutoEffectPreset(input, id).segments;
+    assert.equal(out[1].maskEffect.mode, 'hearts', `${id} keeps manual mask`);
+    assert.equal('maskAutoPresetId' in out[1], false, `${id} manual unstamped`);
+    const hype = applyAutoEffectPreset(segments(4), 'hype').segments;
+    const cleared = applyAutoEffectPreset(hype, id).segments;
+    assert.ok(
+      cleared.every((seg) => seg.maskEffect === null),
+      `${id} clears stamped outline`,
+    );
+  }
+});
+
+test('regression: base capture strips scoped/legacy fields (no poisoning)', () => {
+  // Scoped Hype on cuts 2-3, manual mask elsewhere: capturing
+  // the base for a first whole tap must not bake Hype in.
+  const scoped = applyAutoEffectPreset(segments(6), 'hype', {
+    range: { startFrame: 120, endFrame: 240 },
+  }).segments;
+  scoped[0].maskEffect = { ...PERSON_RENDER_DEFAULTS.hearts };
+  const base = rebaseAutoBaseSegments([], scoped, {
+    legacyPlacements: [{ presetId: 'hype', startFrame: 120, endFrame: 240 }],
+  });
+  assert.equal(hasAutoStampedFields(base), false, 'base has no stamps');
+  assert.equal('maskEffect' in base[2], false, 'scoped outline not in base');
+  assert.equal('transitionIn' in base[2], false, 'scoped transition not in base');
+  assert.equal(base[0].maskEffect.mode, 'hearts', 'manual mask in base');
+  // Legacy placement without stamps: unstamped fields inside
+  // the placed range are Auto-owned and strip on capture and
+  // on Clear; manual fields outside survive.
+  const legacy = segments(6);
+  legacy[2].maskEffect = { ...PERSON_RENDER_DEFAULTS['neon-outline'] };
+  legacy[2].transitionIn = { kind: 'glitch', durationFrames: 8 };
+  legacy[3].maskEffect = null;
+  legacy[0].maskEffect = { ...PERSON_RENDER_DEFAULTS.hearts };
+  legacy[5].transitionIn = { kind: 'wipe', durationFrames: 15 };
+  const placements = [{ presetId: 'hype', startFrame: 120, endFrame: 240 }];
+  const legacyBase = rebaseAutoBaseSegments([], legacy, {
+    legacyPlacements: placements,
+  });
+  assert.equal('maskEffect' in legacyBase[2], false, 'legacy outline stripped');
+  assert.equal('transitionIn' in legacyBase[2], false, 'legacy transition stripped');
+  assert.equal('maskEffect' in legacyBase[3], false, 'legacy explicit none stripped');
+  assert.equal(legacyBase[0].maskEffect.mode, 'hearts', 'manual outside kept');
+  assert.equal(legacyBase[5].transitionIn.kind, 'wipe', 'manual outside kept');
+  const cleared = stripAutoPresetFields(legacy, undefined, {
+    legacyPlacements: placements,
+  });
+  assert.equal(cleared[2].maskEffect, null, 'legacy Clear strips outline');
+  assert.equal('transitionIn' in cleared[2], false, 'legacy Clear strips transition');
+  assert.equal(cleared[0].maskEffect.mode, 'hearts', 'legacy Clear keeps manual');
+  // A modern placement (stamps present) does not legacy-strip
+  // manual fields inside its range.
+  const modern = stripAutoPresetFields(scoped, undefined, {
+    legacyPlacements: placements,
+  });
+  assert.equal(modern[2].maskEffect, null, 'stamped scoped mask strips to none');
+});
+
+test('regression: scoped replace trims overlapped placements, strip in target', () => {
+  const placements = [
+    { presetId: 'hype', startFrame: 0, endFrame: 360 },
+    { presetId: 'dreamy', startFrame: 360, endFrame: 480 },
+  ];
+  const trimmed = trimAutoPlacementsForRange(placements, {
+    startFrame: 120,
+    endFrame: 240,
+  });
+  assert.deepEqual(trimmed, [
+    { presetId: 'hype', startFrame: 0, endFrame: 120 },
+    { presetId: 'hype', startFrame: 240, endFrame: 360 },
+    { presetId: 'dreamy', startFrame: 360, endFrame: 480 },
+  ]);
+  assert.deepEqual(
+    trimAutoPlacementsForRange(placements, { startFrame: 0, endFrame: 480 }),
+    [],
+    'full overlap drops all',
+  );
+  // Strip stamped fields in the target range only.
+  const hype = applyAutoEffectPreset(segments(6), 'hype').segments;
+  const stripped = stripAutoPresetFields(hype, { startFrame: 120, endFrame: 240 });
+  assert.equal(stripped[2].maskEffect, null, 'in-range outline stripped');
+  assert.equal('transitionIn' in stripped[2], false, 'in-range transition stripped');
+  assert.ok(stripped[0].maskEffect?.mode, 'outside outline untouched');
+  assert.ok(stripped[4].transitionIn, 'outside transition untouched');
+  // Stamp detection for Clear/highlight without placements.
+  assert.equal(hasAutoStampedFields(hype), true);
+  assert.ok(autoStampPresetIds(hype).includes('hype'));
+  assert.equal(hasAutoStampedFields(segments(3)), false);
+});
+
+test('regression: stamp survives commit-path partialOf + split carries stamp/videoEffects', () => {
+  // No RN harness: pin the editor wiring in source (same
+  // pattern as the decoupling wiring test above).
+  const fs = require('node:fs');
+  const editor = fs.readFileSync('src/app/project/editor.tsx', 'utf8');
+  const partialOf = editor.slice(
+    editor.indexOf('function partialOf'),
+    editor.indexOf('function transitionSummary'),
+  );
+  assert.match(partialOf, /maskAutoPresetId/, 'partialOf carries mask stamp');
+  const split = editor.slice(
+    editor.indexOf('const splitSelectedCut'),
+    editor.indexOf('const handleMaskPair'),
+  );
+  assert.match(split, /videoEffects/, 'split carries videoEffects');
+  assert.match(
+    split,
+    /masked\.maskAutoPresetId = selected\.maskAutoPresetId/,
+    'split re-stamps both parts',
+  );
+  // Manual adoption deletes stamps.
+  assert.match(editor, /function withOutline[\s\S]{0,900}delete next\.maskAutoPresetId;/);
+  assert.match(editor, /function withMaskEnabled[\s\S]{0,600}delete next\.maskAutoPresetId;/);
+  // Base maintenance in commitEdl + Auto commits flagged;
+  // scoped captures pre-apply, whole/Clear restore the base.
+  assert.match(editor, /maintainAutoBaseOnManualCommit\(/);
+  assert.match(editor, /captureAutoBaseSnapshot\(edl\.segments/);
+  assert.match(editor, /restoreAutoBaseSegments\(/);
+  assert.match(editor, /autoBaseForWholeApply\(/);
+  assert.match(editor, /fromAutoPreset: true/);
+  assert.match(editor, /keepAutoBase: true/);
+  // Clear triggers on stamps alone; scoped replace trims.
+  assert.match(editor, /hasAutoStampedFields\(edl\.segments\)/);
+  assert.match(editor, /trimAutoPlacementsForRange\(placements, range\)/);
+  // Kick: gated warm-up, awaited load, combined notes.
+  assert.match(editor, /cutOn === 'beat'\) return;/);
+  // Shuffle tap forces drum analysis only when it has not
+  // already failed (forcing re-decodes an undecodable file
+  // on every tap).
+  assert.match(
+    editor,
+    /loadDrumOnsets\(trackUri, \{ force: drumStatus !== 'failed' \}\)/,
+  );
+  assert.doesNotMatch(editor, /loadDrumOnsets\(trackUri, \{ force: true \}\)/);
+  assert.match(editor, /drumOnsetsStatus\(trackUri\)/);
+  assert.match(editor, /const dropped = commitEdl\(built\);/);
+});
+
+// ---- Fix wave 2 regressions (2026-12-31) -------------------
+// Editor sequences simulated with the same helpers the editor
+// wires: whole apply = restore base -> apply -> rhythm re-cut
+// -> re-apply, base committed pre-rhythm; None = restore base;
+// manual commit = maintainAutoBaseOnManualCommit.
+
+const wholeApply = (base, current, presetId, placements = [], paceLook = {}) => {
+  const start = restoreAutoBaseSegments(base?.segments ?? [], current, {
+    legacyPlacements: placements,
+  });
+  const autoBase = autoBaseForWholeApply(
+    base,
+    start,
+    { shuffleFrequency: 'normal', lookId: 'warm', lookIntensity: 0.7, ...paceLook },
+    { refreshPaceLook: placements.length === 0 },
+  );
+  const applied = applyAutoEffectPreset(start, presetId).segments;
+  const preset = getAutoEffectPreset(presetId);
+  let nextSegments = applied;
+  if (preset.rhythmModeId === 'fast-cuts' || preset.rhythmModeId === 'fast-slow-fast') {
+    const edl = layoutSegments(applied, emptyEdl(FPS));
+    const recut =
+      preset.rhythmModeId === 'fast-cuts'
+        ? applyFastCuts(edl, ['a', 'b'])
+        : applyFastSlowFast(edl, ['a', 'b'], edl.totalFrames);
+    nextSegments = applyAutoEffectPreset(recut.segments, presetId).segments;
+  }
+  return {
+    segments: nextSegments,
+    autoBase,
+    placements: [placementForScope(presetId, nextSegments)],
+  };
+};
+
+test('wave2 rhythm: A->None restores pre-rhythm, A->A no compound, A->B from base', () => {
+  const raw = segments(6);
+  raw[2].maskEffect = { ...PERSON_RENDER_DEFAULTS.hearts }; // manual
+  const a = wholeApply(undefined, raw, 'hype'); // fast-cuts rhythm
+  assert.equal(a.segments.length, 24, 'rhythm re-cut 6 -> 24');
+  assert.equal(a.autoBase.segments.length, 6, 'base stays pre-rhythm');
+  assert.deepEqual(
+    a.autoBase.segments.map((s) => s.id),
+    raw.map((s) => s.id),
+  );
+  // A -> None: pre-rhythm segment count/ids back, manual mask
+  // back, no stamps or Auto transitions left.
+  const none = restoreAutoBaseSegments(a.autoBase.segments, a.segments, {
+    legacyPlacements: a.placements,
+  });
+  assert.deepEqual(none.map((s) => s.id), raw.map((s) => s.id), 'None ids');
+  assert.equal(none[2].maskEffect.mode, 'hearts', 'None manual mask');
+  assert.equal(hasAutoStampedFields(none), false, 'None no stamps');
+  assert.ok(none.every((s) => !s.transitionIn), 'None hard cuts back');
+  // A -> A: re-cuts from the restored base, same count (the
+  // old merge compounded 24 -> 96).
+  const again = wholeApply(a.autoBase, a.segments, 'hype', a.placements);
+  assert.equal(again.segments.length, 24, 'A->A idempotent count');
+  assert.deepEqual(
+    again.segments.map((s) => s.id),
+    a.segments.map((s) => s.id),
+    'A->A same pieces',
+  );
+  // A -> B (fast-slow-fast): rhythm runs from the 6-cut base,
+  // not from A's 24 pieces.
+  const b = wholeApply(a.autoBase, a.segments, 'neon-nights', a.placements);
+  const bFromRaw = wholeApply(undefined, raw, 'neon-nights');
+  assert.equal(b.segments.length, bFromRaw.segments.length, 'A->B from base');
+  assert.ok(b.segments.length < 24, 'B not compounded off A pieces');
+  assert.ok(!JSON.stringify(b.segments).includes('hype'), 'no A provenance');
+  // B -> None still returns the original cut.
+  const bNone = restoreAutoBaseSegments(b.autoBase.segments, b.segments, {
+    legacyPlacements: b.placements,
+  });
+  assert.deepEqual(bNone.map((s) => s.id), raw.map((s) => s.id));
+});
+
+test('wave2 rhythm: manual trim adopts, mask tweak keeps restore, new-boundary transition adopts', () => {
+  const raw = segments(6);
+  const a = wholeApply(undefined, raw, 'hype');
+  // Manual trim after rhythm: lengthen one piece, followers
+  // shift (layout). Structure adopts into the base; None
+  // keeps the adopted re-cut minus Auto fields.
+  const trimmed = a.segments.map((s, i) => ({
+    ...s,
+    ...(i === 2 ? { durationFrames: 30 } : {}),
+    ...(i > 2 ? { timelineStartFrame: s.timelineStartFrame + 15 } : {}),
+  }));
+  const afterTrim = maintainAutoBaseOnManualCommit(a.autoBase, a.segments, trimmed, {
+    legacyPlacements: a.placements,
+  });
+  assert.equal(afterTrim.autoBase.segments.length, 24, 'trim adopts structure');
+  const trimNone = restoreAutoBaseSegments(
+    afterTrim.autoBase.segments,
+    afterTrim.segments,
+    { legacyPlacements: a.placements },
+  );
+  assert.equal(trimNone.length, 24, 'None keeps adopted structure');
+  assert.equal(trimNone[2].durationFrames, 30, 'None keeps the trim');
+  assert.equal(hasAutoStampedFields(trimNone), false, 'None strips Auto');
+  // Non-structural mask tweak on a rhythm piece: overlays onto
+  // the parent base cut; None restores pre-rhythm + the tweak.
+  const tweaked = a.segments.map((s, i) =>
+    i === 5
+      ? { ...s, maskEffect: { ...PERSON_RENDER_DEFAULTS.hearts }, maskAutoPresetId: undefined }
+      : s,
+  );
+  delete tweaked[5].maskAutoPresetId;
+  const afterTweak = maintainAutoBaseOnManualCommit(a.autoBase, a.segments, tweaked, {
+    legacyPlacements: a.placements,
+  });
+  assert.equal(afterTweak.autoBase.segments.length, 6, 'mask tweak does not adopt');
+  assert.equal(
+    hasSameSegmentStructure(afterTweak.autoBase.segments, raw),
+    true,
+    'base structure still pre-rhythm',
+  );
+  const tweakNone = restoreAutoBaseSegments(
+    afterTweak.autoBase.segments,
+    afterTweak.segments,
+    { legacyPlacements: a.placements },
+  );
+  assert.deepEqual(tweakNone.map((s) => s.id), raw.map((s) => s.id));
+  assert.equal(tweakNone[1].maskEffect.mode, 'hearts', 'tweak lands on parent cut');
+  // Transition edit on a rhythm-only boundary adopts (keeping
+  // the boundary means keeping the structure).
+  const retimed = a.segments.map((s, i) =>
+    i === 5 ? { ...s, transitionIn: { kind: 'wipe', durationFrames: 15 } } : s,
+  );
+  const afterTransition = maintainAutoBaseOnManualCommit(
+    a.autoBase,
+    a.segments,
+    retimed,
+    { legacyPlacements: a.placements },
+  );
+  assert.equal(afterTransition.autoBase.segments.length, 24, 'new boundary adopts');
+  const transitionNone = restoreAutoBaseSegments(
+    afterTransition.autoBase.segments,
+    afterTransition.segments,
+    { legacyPlacements: a.placements },
+  );
+  assert.equal(transitionNone[5].transitionIn.kind, 'wipe', 'manual boundary kept');
+  assert.equal(hasAutoStampedFields(transitionNone), false);
+});
+
+test('wave2 legacy: manual edit then Clear/Smooth still strips legacy fields', () => {
+  const legacy = segments(6);
+  legacy[0].maskEffect = { ...PERSON_RENDER_DEFAULTS.hearts }; // manual, outside
+  legacy[2].maskEffect = { ...PERSON_RENDER_DEFAULTS['neon-outline'] }; // legacy Auto
+  legacy[2].transitionIn = { kind: 'glitch', durationFrames: 8 }; // legacy Auto
+  legacy[3].maskEffect = { ...PERSON_RENDER_DEFAULTS['neon-outline'] };
+  const placements = [{ presetId: 'hype', startFrame: 120, endFrame: 240 }];
+  // One manual trim (last cut) captures the base stripped, but
+  // the current cut keeps showing the legacy fields.
+  const trimmed = legacy.map((s, i) =>
+    i === 5 ? { ...s, durationFrames: 45 } : s,
+  );
+  const maintained = maintainAutoBaseOnManualCommit(undefined, legacy, trimmed, {
+    legacyPlacements: placements,
+    captureIfMissing: true,
+  });
+  assert.ok(maintained.autoBase, 'base captured on first manual edit');
+  assert.equal('maskEffect' in maintained.autoBase.segments[2], false, 'base stripped');
+  assert.equal(
+    maintained.segments[2].maskEffect.mode,
+    'neon-outline',
+    'current still shows legacy until swap/None',
+  );
+  // Clear: legacy neon+glitch gone (the reproduced bug kept
+  // them), manual hearts + trim kept.
+  const cleared = restoreAutoBaseSegments(
+    maintained.autoBase.segments,
+    maintained.segments,
+    { legacyPlacements: placements },
+  );
+  assert.equal('maskEffect' in cleared[2], false, 'Clear strips legacy neon');
+  assert.equal('maskEffect' in cleared[3], false, 'Clear strips legacy neon 2');
+  assert.equal('transitionIn' in cleared[2], false, 'Clear strips legacy glitch');
+  assert.equal(cleared[0].maskEffect.mode, 'hearts', 'manual kept');
+  assert.equal(cleared[5].durationFrames, 45, 'trim kept');
+  // Whole Smooth from the same state: no legacy residue.
+  const smooth = wholeApply(
+    maintained.autoBase,
+    maintained.segments,
+    'smooth',
+    placements,
+  );
+  assert.ok(
+    smooth.segments.every((s) => s.maskEffect?.mode !== 'neon-outline'),
+    'Smooth strips legacy neon',
+  );
+  assert.ok(
+    smooth.segments.every((s) => s.transitionIn?.kind !== 'glitch'),
+    'Smooth strips legacy glitch',
+  );
+  assert.equal(smooth.segments[0].maskEffect.mode, 'hearts', 'manual kept through Smooth');
+  // Adopting a legacy field by editing it protects the edit:
+  // Clear keeps the edited hearts, still strips the glitch.
+  const adopted = legacy.map((s, i) =>
+    i === 2 ? { ...s, maskEffect: { ...PERSON_RENDER_DEFAULTS.hearts } } : s,
+  );
+  const adoptedMaintained = maintainAutoBaseOnManualCommit(undefined, legacy, adopted, {
+    legacyPlacements: placements,
+    captureIfMissing: true,
+  });
+  const adoptedClear = restoreAutoBaseSegments(
+    adoptedMaintained.autoBase.segments,
+    adoptedMaintained.segments,
+    { legacyPlacements: placements },
+  );
+  assert.equal(adoptedClear[2].maskEffect.mode, 'hearts', 'adopted legacy edit kept');
+  assert.equal('transitionIn' in adoptedClear[2], false, 'unadopted legacy stripped');
+});
+
+test('wave2 scoped-first: pre-apply base restores manual; scoped->whole->Clear pace/look', () => {
+  const raw = segments(6);
+  raw[2].maskEffect = { ...PERSON_RENDER_DEFAULTS.hearts }; // manual in scope
+  raw[3].transitionIn = { kind: 'wipe', durationFrames: 15 }; // manual in scope
+  // Scoped-first tap captures the base BEFORE applying, with
+  // pace/look snapshot.
+  const base = captureAutoBaseSnapshot(raw, {
+    shuffleFrequency: 'normal',
+    lookId: 'warm',
+    lookIntensity: 0.7,
+  });
+  assert.equal(base.shuffleFrequency, 'normal');
+  assert.equal(base.lookId, 'warm');
+  const scoped = applyAutoEffectPreset(raw, 'hype', {
+    range: { startFrame: 120, endFrame: 240 },
+  });
+  assert.notEqual(scoped.segments[2].maskEffect?.mode, 'hearts', 'scoped overwrote manual');
+  const placements = [scoped.placement];
+  // Clear restores the manual fields the scoped tap overwrote.
+  const cleared = restoreAutoBaseSegments(base.segments, scoped.segments, {
+    legacyPlacements: placements,
+  });
+  assert.equal(cleared[2].maskEffect.mode, 'hearts', 'Clear restores manual mask');
+  assert.equal(cleared[3].transitionIn.kind, 'wipe', 'Clear restores manual transition');
+  assert.equal(hasAutoStampedFields(cleared), false, 'Clear no stamps');
+  // Scoped -> whole -> Clear: whole refreshes pace/look from
+  // current (scoped never changed them; a manual pace/look
+  // change since the scoped capture is the restore target),
+  // and the base segments restore the pre-scoped manual cut.
+  const whole = wholeApply(base, scoped.segments, 'hype', [], {
+    shuffleFrequency: 'chill',
+    lookId: 'cool',
+    lookIntensity: 0.4,
+  });
+  assert.equal(whole.autoBase.shuffleFrequency, 'chill', 'whole refreshes pace');
+  assert.equal(whole.autoBase.lookId, 'cool', 'whole refreshes look');
+  assert.equal(whole.autoBase.lookIntensity, 0.4);
+  const wholeNone = restoreAutoBaseSegments(whole.autoBase.segments, whole.segments, {
+    legacyPlacements: whole.placements,
+  });
+  assert.deepEqual(wholeNone.map((s) => s.id), raw.map((s) => s.id));
+  assert.equal(wholeNone[2].maskEffect.mode, 'hearts', 'manual survives scoped->whole->None');
+  // Old base without pace/look: whole fills the missing fields;
+  // a captured pace/look rides through a whole->whole swap.
+  const filled = autoBaseForWholeApply({ segments: raw }, raw, {
+    shuffleFrequency: 'normal',
+    lookId: 'warm',
+    lookIntensity: 0.7,
+  });
+  assert.equal(filled.shuffleFrequency, 'normal', 'missing pace filled');
+  assert.equal(filled.lookId, 'warm', 'missing look filled');
+  const kept = autoBaseForWholeApply(base, raw, {
+    shuffleFrequency: 'rapid',
+    lookId: 'original',
+    lookIntensity: 1,
+  });
+  assert.equal(kept.shuffleFrequency, 'normal', 'captured pace kept on swap');
+  assert.equal(kept.lookId, 'warm', 'captured look kept on swap');
+});
+
+test('wave2 bulk adoption: only changed segments unstamp', () => {
+  const hype = applyAutoEffectPreset(segments(6), 'hype').segments;
+  // Apply-to-all: every boundary becomes dip except the source
+  // cut, whose stamped transition is unchanged.
+  const appliedAll = hype.map((s, i) =>
+    i === 0 || i === 2
+      ? s
+      : { ...s, transitionIn: { kind: 'dip', durationFrames: 12 } },
+  );
+  const maintained = maintainAutoBaseOnManualCommit(undefined, hype, appliedAll, {});
+  assert.equal(
+    maintained.segments[2].transitionIn.autoPresetId,
+    'hype',
+    'unchanged source stays Auto',
+  );
+  assert.ok(
+    maintained.segments.every(
+      (s, i) => i === 2 || !s.transitionIn?.autoPresetId,
+    ),
+    'changed boundaries adopted',
+  );
+  assert.ok(
+    maintained.segments.every((s) => s.maskAutoPresetId === 'hype'),
+    'mask stamps untouched by transition bulk',
+  );
+  // Edit-mode re-cut stripping transitions: masks must not
+  // adopt wholesale.
+  const stripped = hype.map((s) => {
+    const next = { ...s };
+    delete next.transitionIn;
+    return next;
+  });
+  const afterRecut = maintainAutoBaseOnManualCommit(undefined, hype, stripped, {});
+  assert.ok(
+    afterRecut.segments.every((s) => s.maskAutoPresetId === 'hype'),
+    're-cut does not adopt every mask',
+  );
+});
+
+test('wave2 no-pattern whole: inherit where no layer, explicit null only over stamped', () => {
+  for (const id of ['smooth', 'raw']) {
+    const out = applyAutoEffectPreset(segments(4), id).segments;
+    assert.ok(
+      out.every((s) => !('maskEffect' in s) && !('maskAutoPresetId' in s)),
+      `${id} over raw cut leaves take effect inheriting`,
+    );
+    assert.ok(
+      out.slice(1).every((s) => s.transitionIn.autoPresetId === id),
+      `${id} transitions still stamped`,
+    );
+    const hype = applyAutoEffectPreset(segments(4), 'hype').segments;
+    const cleared = applyAutoEffectPreset(hype, id).segments;
+    assert.ok(
+      cleared.every((s) => s.maskEffect === null && s.maskAutoPresetId === id),
+      `${id} over stamped layer clears to explicit null`,
+    );
+  }
+});
+
+test('wave2 strip residue: scoped replace null does not poison base restore', () => {
+  // Manual hearts under a scoped Hype, then scoped Smooth
+  // replaces the same range: strip leaves unstamped null,
+  // Smooth (no pattern) leaves it. Clear must restore hearts
+  // from the base, not the residue null.
+  const raw = segments(6);
+  raw[2].maskEffect = { ...PERSON_RENDER_DEFAULTS.hearts };
+  const base = captureAutoBaseSnapshot(raw, {
+    shuffleFrequency: 'normal',
+    lookId: 'warm',
+    lookIntensity: 0.7,
+  });
+  const range = { startFrame: 120, endFrame: 240 };
+  const hype = applyAutoEffectPreset(raw, 'hype', { range });
+  const stripped = stripAutoPresetFields(hype.segments, range, {
+    legacyPlacements: [hype.placement],
+  });
+  assert.equal(stripped[2].maskEffect, null, 'strip residue null');
+  const smooth = applyAutoEffectPreset(stripped, 'smooth', { range });
+  assert.equal(smooth.segments[2].maskEffect, null, 'scoped smooth leaves residue');
+  const placements = appendAutoPlacement(
+    trimAutoPlacementsForRange([hype.placement], range),
+    smooth.placement,
+  );
+  const cleared = restoreAutoBaseSegments(base.segments, smooth.segments, {
+    legacyPlacements: placements,
+  });
+  assert.equal(cleared[2].maskEffect.mode, 'hearts', 'Clear restores base hearts');
+  assert.equal(hasAutoStampedFields(cleared), false);
+  // Extras tweak on a rhythm piece overlays to the parent base
+  // cut and survives None on the restored structure.
+  const a = wholeApply(undefined, segments(6), 'hype');
+  const withFx = a.segments.map((s, i) =>
+    i === 5 ? { ...s, videoEffects: [{ id: 'fx1', kind: 'shake' }] } : s,
+  );
+  const maintained = maintainAutoBaseOnManualCommit(a.autoBase, a.segments, withFx, {
+    legacyPlacements: a.placements,
+  });
+  assert.equal(maintained.autoBase.segments.length, 6, 'extras do not adopt');
+  const none = restoreAutoBaseSegments(
+    maintained.autoBase.segments,
+    maintained.segments,
+    { legacyPlacements: a.placements },
+  );
+  assert.equal(none.length, 6);
+  assert.equal(none[1].videoEffects[0].kind, 'shake', 'extras on parent cut');
 });

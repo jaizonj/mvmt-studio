@@ -3,6 +3,7 @@ import { Directory, File, Paths } from 'expo-file-system';
 import { sanitizeTakeBackground, sanitizeTakeEffectsFields } from './backgrounds';
 import { ASPECT_OPTIONS, sanitizeFraming, sanitizePersonTransform } from './framing';
 import {
+  sanitizeAutoPresetId,
   sanitizeBackgroundOpacity,
   sanitizeCloneTakeId,
   sanitizeMaskEffect,
@@ -378,6 +379,162 @@ function sanitizeAutoPlacements(raw: unknown): AutoPlacement[] | undefined {
   return placements.slice(-MAX_AUTO_PLACEMENTS);
 }
 
+/**
+ * One stored EDL segment -> clean segment, or null when
+ * structurally invalid (no usable id/takeId, negative or
+ * non-finite frames). Shared by the EDL's own segments (one
+ * bad segment drops the whole EDL — see sanitizeEdl) and the
+ * autoBase snapshot's segments (junk entries drop individually
+ * — see sanitizeAutoBase). `index` is the segment's ORIGINAL
+ * position in the stored array, never its position among the
+ * survivors: index 0 has no entry boundary, so its
+ * transitionIn is stripped, and a junk entry ahead of a real
+ * segment must not shift that segment into index 0 and strip
+ * a boundary it legitimately had (when a snapshot is restored
+ * through layoutSegments, a surviving first segment's
+ * transition is stripped there anyway).
+ */
+function sanitizeEdlSegment(raw: unknown, index: number): Obj | null {
+  if (!isObj(raw) || !isStr(raw.id) || !isStr(raw.takeId)) return null;
+  if (!isNum(raw.timelineStartFrame) || raw.timelineStartFrame < 0) return null;
+  if (!isNum(raw.sourceStartFrame) || raw.sourceStartFrame < 0) return null;
+  if (!isNum(raw.durationFrames) || raw.durationFrames <= 0) return null;
+  // speed is sanitised at read time by edl.ts (segmentSpeed).
+  // transitionIn is sanitised HERE, at hydration: legacy
+  // dip/crossfade objects pass through unchanged, catalog kinds
+  // and boundary settings (intensity / direction / auto /
+  // background continuity / location jump-cut) are clamped to
+  // known values, unknown kinds drop to a hard cut, and the
+  // first segment's (boundary-less) transition is stripped —
+  // a malformed stored transition can never reach the editor,
+  // the inspector or the render.
+  const segment: Obj = { ...raw };
+  const transitionIn =
+    index === 0
+      ? undefined
+      : sanitizeTransitionIn(raw.transitionIn as Parameters<typeof sanitizeTransitionIn>[0]);
+  if (transitionIn) {
+    segment.transitionIn = transitionIn;
+    // Auto-preset provenance on the boundary: keep only a sane
+    // string (sanitizeAutoPresetId, edl.ts — deliberately no
+    // catalog check, so provenance survives a preset rename);
+    // junk drops to absent, the transition still renders.
+    const autoPresetId = isObj(raw.transitionIn)
+      ? sanitizeAutoPresetId(raw.transitionIn.autoPresetId)
+      : undefined;
+    if (autoPresetId) (segment.transitionIn as Obj).autoPresetId = autoPresetId;
+    else delete (segment.transitionIn as Obj).autoPresetId;
+  } else {
+    delete segment.transitionIn;
+  }
+  // Per-clip person placement: malformed = dropped (take /
+  // project framing applies), numbers clamped.
+  const personTransform = sanitizePersonTransform(raw.personTransform);
+  if (personTransform) segment.personTransform = personTransform;
+  else delete segment.personTransform;
+  // Per-cut mask override: only a literal boolean survives
+  // (true forces masked, false forces the original room);
+  // anything else drops to absent = inherit the take, so a
+  // junk value can never be re-saved or force a plate. A
+  // valid override round-trips untouched, and a segment
+  // without one hydrates byte-identically.
+  keepBool(segment, 'maskEnabled');
+  // Per-cut mask effect: absent/junk drops to absent
+  // (inherit the take), explicit null round-trips (explicit
+  // none this cut), a config resolves fully clamped via
+  // sanitizeMaskEffect — junk can never be re-saved or force
+  // an effect. outlineOnly only ever stores literal true.
+  const maskEffect = sanitizeMaskEffect(raw.maskEffect);
+  if (maskEffect !== undefined) segment.maskEffect = maskEffect;
+  else delete segment.maskEffect;
+  if (sanitizeOutlineOnly(raw.outlineOnly)) segment.outlineOnly = true;
+  else delete segment.outlineOnly;
+  // Auto-preset provenance for the mask effect: the segment
+  // spread above would carry any stored value through
+  // unchecked, so keep only a sane string (sanitizeAutoPresetId
+  // — no catalog check, provenance survives a preset rename);
+  // junk/absent drops to absent (legacy byte-identical).
+  const maskAutoPresetId = sanitizeAutoPresetId(raw.maskAutoPresetId);
+  if (maskAutoPresetId) segment.maskAutoPresetId = maskAutoPresetId;
+  else delete segment.maskAutoPresetId;
+  // Per-cut plate opacity override: finite clamps 0..1 and
+  // round-trips (explicit 1 forces opaque over a faded take
+  // plate); junk/absent drops to absent = inherit the take.
+  // Clone source take id: non-empty string round-trips, junk
+  // drops to absent = own-person clones.
+  const backgroundOpacity = sanitizeBackgroundOpacity(raw.backgroundOpacity);
+  if (backgroundOpacity !== undefined) segment.backgroundOpacity = backgroundOpacity;
+  else delete segment.backgroundOpacity;
+  const cloneTakeId = sanitizeCloneTakeId(raw.cloneTakeId);
+  if (cloneTakeId) segment.cloneTakeId = cloneTakeId;
+  else delete segment.cloneTakeId;
+  // Per-cut video effects: the catalog sanitiser drops unknown
+  // kinds, clamps intensity/params/windows and caps the stack;
+  // absent/junk/empty drops to absent (legacy segments hydrate
+  // byte-identically, an empty stack is never re-saved).
+  // Explicit window offsets clamp into the cut at the next
+  // layout (layoutSegments knows the timeline length).
+  const videoEffects = sanitizeVideoEffects(raw.videoEffects);
+  if (videoEffects.length > 0) segment.videoEffects = videoEffects;
+  else delete segment.videoEffects;
+  return segment;
+}
+
+/** autoBase snapshot cap at hydration (see sanitizeAutoBase). */
+const MAX_AUTO_BASE_SEGMENTS = 2048;
+
+/**
+ * Untrusted stored autoBase (the pre-Auto base edit snapshot:
+ * { segments, shuffleFrequency?, lookId?, lookIntensity? }) ->
+ * clean snapshot, or undefined when nothing valid survives
+ * (absent = no base recorded, legacy EDLs hydrate
+ * byte-identically). Unlike the EDL's own segments — where
+ * one bad segment drops the whole edit — junk snapshot
+ * entries drop individually (the live edit is untouched
+ * either way; a partial base still restores what it can) and
+ * duplicate ids keep the first. Segments sanitise at their
+ * ORIGINAL index, so a junk entry cannot shift a real segment
+ * into index 0 and strip its entry transition.
+ *
+ * The MAX_AUTO_BASE_SEGMENTS cap is all-or-nothing: a stored
+ * snapshot over the cap drops WHOLE, never truncated. A
+ * silently shortened base would restore as a shorter edit
+ * than the user captured — losing the tail of their cut on
+ * the next whole-preset tap or None — while no base at all
+ * just means the next whole tap captures a fresh one.
+ *
+ * shuffleFrequency / lookId keep only sane strings
+ * (sanitizeAutoPresetId, matching the Edl.autoBase string
+ * fields); lookIntensity (the ProjectLook intensity in effect
+ * when the base was captured, so restoring the base restores
+ * the look exactly, not at whatever intensity is current)
+ * keeps only a finite number, clamped 0..1 — an explicit 0
+ * survives, junk drops the field, never the snapshot.
+ * Unknown extra keys drop.
+ */
+function sanitizeAutoBase(raw: unknown): Obj | undefined {
+  if (!isObj(raw) || !Array.isArray(raw.segments)) return undefined;
+  if (raw.segments.length > MAX_AUTO_BASE_SEGMENTS) return undefined;
+  const segments: Obj[] = [];
+  const seenSegmentIds = new Set<string>();
+  raw.segments.forEach((entry, index) => {
+    const segment = sanitizeEdlSegment(entry, index);
+    if (!segment || seenSegmentIds.has(segment.id as string)) return;
+    seenSegmentIds.add(segment.id as string);
+    segments.push(segment);
+  });
+  if (segments.length === 0) return undefined;
+  const autoBase: Obj = { segments };
+  const shuffleFrequency = sanitizeAutoPresetId(raw.shuffleFrequency);
+  if (shuffleFrequency) autoBase.shuffleFrequency = shuffleFrequency;
+  const lookId = sanitizeAutoPresetId(raw.lookId);
+  if (lookId) autoBase.lookId = lookId;
+  if (isNum(raw.lookIntensity)) {
+    autoBase.lookIntensity = Math.min(1, Math.max(0, raw.lookIntensity));
+  }
+  return autoBase;
+}
+
 function sanitizeEdl(raw: unknown): Edl | null {
   if (!isObj(raw) || raw.version !== 1) return null;
   if (!isNum(raw.fps) || raw.fps <= 0) return null;
@@ -395,74 +552,17 @@ function sanitizeEdl(raw: unknown): Edl | null {
   if (raw.audio.uri !== null && !isStr(raw.audio.uri)) return null;
   const segments: Obj[] = [];
   const seenSegmentIds = new Set<string>();
-  for (const [index, seg] of raw.segments.entries()) {
-    if (!isObj(seg) || !isStr(seg.id) || !isStr(seg.takeId)) return null;
+  for (let index = 0; index < raw.segments.length; index += 1) {
+    // Original index, as in sanitizeAutoBase (a junk entry drops
+    // the whole EDL here, so this only keeps the two call sites
+    // reading the same contract).
+    const segment = sanitizeEdlSegment(raw.segments[index], index);
+    if (!segment) return null;
     // Duplicate segment ids break timeline keys/selection — a
     // structurally ambiguous EDL is dropped whole, like any other
     // bad EDL (takes/track survive, re-shuffle rebuilds).
-    if (seenSegmentIds.has(seg.id)) return null;
-    seenSegmentIds.add(seg.id);
-    if (!isNum(seg.timelineStartFrame) || seg.timelineStartFrame < 0) return null;
-    if (!isNum(seg.sourceStartFrame) || seg.sourceStartFrame < 0) return null;
-    if (!isNum(seg.durationFrames) || seg.durationFrames <= 0) return null;
-    // speed is sanitised at read time by edl.ts (segmentSpeed).
-    // transitionIn is sanitised HERE, at hydration: legacy
-    // dip/crossfade objects pass through unchanged, catalog kinds
-    // and boundary settings (intensity / direction / auto /
-    // background continuity / location jump-cut) are clamped to
-    // known values, unknown kinds drop to a hard cut, and the
-    // first segment's (boundary-less) transition is stripped —
-    // a malformed stored transition can never reach the editor,
-    // the inspector or the render.
-    const segment: Obj = { ...seg };
-    const transitionIn =
-      index === 0
-        ? undefined
-        : sanitizeTransitionIn(seg.transitionIn as Parameters<typeof sanitizeTransitionIn>[0]);
-    if (transitionIn) segment.transitionIn = transitionIn;
-    else delete segment.transitionIn;
-    // Per-clip person placement: malformed = dropped (take /
-    // project framing applies), numbers clamped.
-    const personTransform = sanitizePersonTransform(seg.personTransform);
-    if (personTransform) segment.personTransform = personTransform;
-    else delete segment.personTransform;
-    // Per-cut mask override: only a literal boolean survives
-    // (true forces masked, false forces the original room);
-    // anything else drops to absent = inherit the take, so a
-    // junk value can never be re-saved or force a plate. A
-    // valid override round-trips untouched, and a segment
-    // without one hydrates byte-identically.
-    keepBool(segment, 'maskEnabled');
-    // Per-cut mask effect: absent/junk drops to absent
-    // (inherit the take), explicit null round-trips (explicit
-    // none this cut), a config resolves fully clamped via
-    // sanitizeMaskEffect — junk can never be re-saved or force
-    // an effect. outlineOnly only ever stores literal true.
-    const maskEffect = sanitizeMaskEffect(seg.maskEffect);
-    if (maskEffect !== undefined) segment.maskEffect = maskEffect;
-    else delete segment.maskEffect;
-    if (sanitizeOutlineOnly(seg.outlineOnly)) segment.outlineOnly = true;
-    else delete segment.outlineOnly;
-    // Per-cut plate opacity override: finite clamps 0..1 and
-    // round-trips (explicit 1 forces opaque over a faded take
-    // plate); junk/absent drops to absent = inherit the take.
-    // Clone source take id: non-empty string round-trips, junk
-    // drops to absent = own-person clones.
-    const backgroundOpacity = sanitizeBackgroundOpacity(seg.backgroundOpacity);
-    if (backgroundOpacity !== undefined) segment.backgroundOpacity = backgroundOpacity;
-    else delete segment.backgroundOpacity;
-    const cloneTakeId = sanitizeCloneTakeId(seg.cloneTakeId);
-    if (cloneTakeId) segment.cloneTakeId = cloneTakeId;
-    else delete segment.cloneTakeId;
-    // Per-cut video effects: the catalog sanitiser drops unknown
-    // kinds, clamps intensity/params/windows and caps the stack;
-    // absent/junk/empty drops to absent (legacy segments hydrate
-    // byte-identically, an empty stack is never re-saved).
-    // Explicit window offsets clamp into the cut at the next
-    // layout (layoutSegments knows the timeline length).
-    const videoEffects = sanitizeVideoEffects(seg.videoEffects);
-    if (videoEffects.length > 0) segment.videoEffects = videoEffects;
-    else delete segment.videoEffects;
+    if (seenSegmentIds.has(segment.id as string)) return null;
+    seenSegmentIds.add(segment.id as string);
     segments.push(segment);
   }
   const edl: Obj = { ...raw, segments };
@@ -475,6 +575,27 @@ function sanitizeEdl(raw: unknown): Edl | null {
   const autoPlacements = sanitizeAutoPlacements(raw.autoPlacements);
   if (autoPlacements) edl.autoPlacements = autoPlacements;
   else delete edl.autoPlacements;
+  // Pre-Auto base snapshot: segments sanitised like the EDL's
+  // own (junk entries dropped at their original index, over
+  // the cap dropped whole), shuffleFrequency / lookId sane
+  // strings, lookIntensity clamped 0..1 — absent/junk drops
+  // to absent, so a legacy EDL hydrates byte-identically. The
+  // raw spread above would otherwise carry it through
+  // unchecked.
+  //
+  // Placement frames and the base snapshot are NOT remapped
+  // when validateEdl (edl.ts) later drops/clamps a live
+  // segment and re-lays-out the timeline: placements are
+  // bookkeeping recorded against the timeline at apply time
+  // (their effects already live on the segments, which is
+  // what renders), and the base is an independent pre-Auto
+  // timeline — shifting either by a live-timeline drop would
+  // corrupt the restore it exists for. A whole-preset
+  // re-apply re-derives placements from the base, which is
+  // the point where the frames become exact again.
+  const autoBase = sanitizeAutoBase(raw.autoBase);
+  if (autoBase) edl.autoBase = autoBase;
+  else delete edl.autoBase;
   // Aspect mode: unknown = dropped (reads as 9:16, the historical
   // canvas behaviour); a known mode passes through and the
   // request builder pins the canvas to its export resolution.
@@ -586,6 +707,19 @@ function sanitizeProject(raw: unknown): Project | null {
     raw.shuffleFrequency === 'rapid'
       ? raw.shuffleFrequency
       : 'normal';
+  // Cut-on mode: a known mode round-trips; absent (legacy
+  // projects) or junk drops to absent, which the store reads
+  // as 'beat' — the historical assumed-grid shuffle.
+  if (
+    raw.cutOn === 'beat' ||
+    raw.cutOn === 'kick' ||
+    raw.cutOn === 'snare' ||
+    raw.cutOn === 'both'
+  ) {
+    project.cutOn = raw.cutOn;
+  } else {
+    delete project.cutOn;
+  }
   for (const key of [
     'watermarkEnabled',
     'lyricsEnabled',

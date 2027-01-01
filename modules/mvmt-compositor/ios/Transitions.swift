@@ -1244,6 +1244,35 @@ final class MvmtTransitionRenderer {
     if plateMisses.count > 512 { plateMisses.removeAll() }
     plateMisses[key] = Date()
   }
+  /// Render-time mask failures already surfaced, by
+  /// take|reason, so a per-frame failure reports once per
+  /// renderer instead of logging at frame rate. Guarded by
+  /// cacheLock; cleared with the caches on memory pressure.
+  private var reportedMaskFailures: Set<String> = []
+  /// Surface a render-time mask failure through the existing
+  /// mask status channel: PersonMaskEngine.recordFailure is
+  /// what statusJSON reports as failureReason when the take's
+  /// cache is missing (the JS retry/detail path reads it), and
+  /// it NSLogs. The record is cleared once the take's cache
+  /// reports ready, so a transient interim live-miss does not
+  /// stick as a prep failure after a successful bake; until
+  /// then it keeps surfacing. Proven nobody-there never
+  /// reaches here — only failures do — so plate-only pixels
+  /// are never a quiet fallback. Throttled to once per
+  /// take+reason per renderer.
+  private func noteMaskFailure(takeId: String, reason: String) {
+    let key = "\(takeId)|\(reason)"
+    cacheLock.lock()
+    if reportedMaskFailures.count > 512 { reportedMaskFailures.removeAll() }
+    let firstReport = reportedMaskFailures.insert(key).inserted
+    cacheLock.unlock()
+    guard firstReport else { return }
+    if takeId.isEmpty {
+      NSLog("[MVMT] person mask render failure reason=%@", reason)
+    } else {
+      PersonMaskEngine.recordFailure(takeId: takeId, reason: reason)
+    }
+  }
   /// Clone-take asset metadata (duration + natural size +
   /// preferred transform) by URI: sandbox take files are
   /// immutable, so this never invalidates; capped like the
@@ -1311,6 +1340,7 @@ final class MvmtTransitionRenderer {
     // otherwise stay unmasked until coverage cleared the
     // higher recover threshold on some later frame.
     liveMaskTrustedByTake.removeAll()
+    reportedMaskFailures.removeAll()
     cloneMetaCache.removeAll()
     // Dropping the references is enough: a generator / pool
     // buffer a render is holding right now stays alive on its
@@ -1677,6 +1707,47 @@ final class MvmtTransitionRenderer {
     return staged
   }
 
+  /// Plate-only stage with NO source frame (the degenerate
+  /// metadata bail in stageClipMaskBackground): the same keyframed/morphed plate
+  /// construction the mask stage runs — keyframes, morph,
+  /// plate clock — with sourceFrame nil (a blurred plate
+  /// degrades to its dim neutral, backgroundImage's no-frame
+  /// spelling). backgroundOpacity is NOT applied: it is a
+  /// plate-over-room blend and there is no trustworthy room
+  /// frame to blend over, so the plate stands opaque rather
+  /// than ghosting a broken frame through. Foreground empty,
+  /// mask nil, original = plate (compare has no honest raw
+  /// frame to show for this clip).
+  private func plateOnlyStage(
+    _ clip: MvmtClipLayerDescriptor,
+    seconds: Double,
+    extent: CGRect,
+    slot: String,
+    forExport: Bool,
+    tier: PreviewQualityTier,
+    morph: MvmtPosterMorphSnapshot
+  ) -> StagedClip? {
+    guard var background = clip.background else { return nil }
+    _ = background.applyKeyframes(
+      clipStartSeconds: clip.clipStartSeconds, compositionSeconds: seconds)
+    if morph.applies(toTakeId: clip.takeId), background.poster != nil {
+      background.poster?.animationAmount = morph.amount
+    }
+    let posterAnimateMode = background.poster?.animate != nil
+      || background.poster?.animationAmount != nil
+    let clock = posterAnimateMode
+      ? max(0, seconds - clip.posterRunStartSeconds)
+      : clip.backgroundClockContinuous || (background.loopSeconds ?? 0) > 0
+        ? seconds : max(0, seconds - clip.clipStartSeconds)
+    let plate = backgroundImage(
+      background, clockSeconds: clock, extent: extent, slotSide: slot,
+      sourceFrame: nil, forExport: forExport, tier: tier)
+    return StagedClip(
+      foreground: CIImage(color: .clear).cropped(to: extent),
+      background: plate, composited: plate, mask: nil,
+      original: plate)
+  }
+
   /// The mask/background stage proper (stageClip above wraps it
   /// with video effects). `side` is 0 for the outgoing/single
   /// clip, 1 for the incoming clip of a transition. It selects
@@ -1705,9 +1776,13 @@ final class MvmtTransitionRenderer {
       return nil
     }
     // Degenerate source/transform (corrupt take metadata, a
-    // hand-built payload): bail to the legacy composite —
-    // unmasked foreground — instead of building a graph with
-    // infinite/NaN extents for the render to choke on.
+    // hand-built payload): never build a graph with
+    // infinite/NaN extents for the render to choke on. With a
+    // background set the plate does not depend on the broken
+    // frame, so stage plate-only (below) instead of returning
+    // nil — nil dropped the plate entirely and the legacy
+    // composite flashed the raw room. Without a background
+    // there is no plate to save: nil, legacy composite.
     let bufferWidth = CVPixelBufferGetWidth(buffer)
     let bufferHeight = CVPixelBufferGetHeight(buffer)
     let av = clip.avTransform
@@ -1715,7 +1790,17 @@ final class MvmtTransitionRenderer {
       bufferWidth <= 8192, bufferHeight <= 8192,
       av.a.isFinite, av.b.isFinite, av.c.isFinite, av.d.isFinite,
       av.tx.isFinite, av.ty.isFinite
-    else { return nil }
+    else {
+      guard clip.background != nil,
+        extent.width.isFinite, extent.height.isFinite,
+        extent.width > 0, extent.height > 0,
+        extent.width <= 8192, extent.height <= 8192
+      else { return nil }
+      noteMaskFailure(takeId: clip.takeId, reason: "render-degenerate-metadata")
+      return plateOnlyStage(
+        clip, seconds: seconds, extent: extent, slot: slot,
+        forExport: forExport, tier: tier, morph: morph)
+    }
     let source = CIImage(cvPixelBuffer: buffer)
     let ciTransform = Self.ciTransform(
       avTransform: clip.avTransform,
@@ -1760,8 +1845,9 @@ final class MvmtTransitionRenderer {
     /// True only for a VALID precomputed matte whose coverage
     /// guard tripped: the bake decoded fine and found nobody
     /// there (sustained near-zero). Distinct from every failure
-    /// spelling (no cache / decode failure / live miss), which
-    /// keeps the historical raw-frame fallback below. A nobody
+    /// spelling (no cache / decode failure / live miss) in how
+    /// it is reached, though both stage plate-only when a
+    /// background is set (below). A nobody
     /// frame stages as plate-only (background set) or an empty
     /// split foreground over the raw frame (no background) —
     /// never the raw room behind a replacement background, and
@@ -1834,19 +1920,19 @@ final class MvmtTransitionRenderer {
         matte: compareMatte(mask, compare: compare, extent: extent, slot: slot))
     }
 
-    // Background set but no person mask from a FAILURE (no
-    // cache and live Vision failed/missed, or a decode failure
-    // whose live fallback also missed): show the raw frame
-    // rather than cutting a hole in a subject who may well be
-    // there. maskNobodyThere is the opposite case — a valid
-    // matte proved nobody is there — so it falls through to
-    // plate construction and returns plate-only below: the
+    // Background set but no person mask — a FAILURE (no cache
+    // and live Vision failed/missed, or a decode failure whose
+    // live fallback also missed) exactly like maskNobodyThere
+    // (a valid matte proved nobody is there): fall through to
+    // plate construction and return plate-only below. The
     // replacement background stays up with nobody in front of
-    // it instead of the raw room flashing back.
+    // it instead of the raw room flashing back for the frames
+    // the matte could not be read. The pixels match the
+    // nobody-there stage, but the failure is NOT silent: it
+    // surfaces through the mask status channel (once per take
+    // per renderer), where proven nobody-there never reports.
     if mask == nil, !maskNobodyThere {
-      return StagedClip(
-        foreground: frame, background: frame, composited: frame, mask: nil,
-        original: frame)
+      noteMaskFailure(takeId: clip.takeId, reason: "render-mask-unavailable")
     }
 
     // Keyframe automation: resolve this frame's values into the
@@ -1892,18 +1978,25 @@ final class MvmtTransitionRenderer {
     // no graph node, untouched clips render byte-identically.
     // On the exact-original outline plate this is the identity
     // (plate == frame), so outline/clone cuts are unaffected.
+    // EXCEPTION: mask FAILURE (mask nil, not proven
+    // nobody-there) skips the blend — plate-over-frame at
+    // opacity < 1 ghosted the unmasked person/room through
+    // the plate-only stage. The plate stands opaque until a
+    // matte (or a proven-empty one, whose room blend is the
+    // intended translucency) exists again.
     let backgroundOpacity = background.resolvedBackgroundOpacity
-    if backgroundOpacity < 0.999 {
+    if backgroundOpacity < 0.999, mask != nil || maskNobodyThere {
       plate = alphaScaled(
         plate, factor: backgroundOpacity, slot: "bgOpacity|\(slot)")
         .composited(over: frame).cropped(to: extent)
     }
-    if maskNobodyThere {
+    if maskNobodyThere || mask == nil {
       // Plate-only stage: foreground empty, background and
       // composited are the plate exactly as built above
-      // (keyframed poster values, morph, plate clock and
-      // backgroundOpacity-over-frame all applied — the same
-      // background a present person would stand in front of).
+      // (keyframed poster values, morph and plate clock
+      // applied; backgroundOpacity-over-frame only for proven
+      // nobody-there — a mask failure's plate is opaque, see
+      // the opacity note above).
       // No subject colour match, contact shadow, refiner or
       // person-effect/outline decor runs on a near-zero matte:
       // levels/dilation would amplify a sliver into a ghost.
@@ -2010,12 +2103,16 @@ final class MvmtTransitionRenderer {
     } else {
       subject = subject.cropped(to: extent)
     }
-    // Placement / counter-parallax could not produce a matte
-    // (mask lost to a degenerate transform): raw frame, never
-    // a hole / black.
+    // Defensive unwrap only: mask is non-nil by here (the
+    // plate-only return above took every nil) and the
+    // placement/parallax transforms preserve non-nil, so this
+    // guard is unreachable in practice. If it ever trips,
+    // plate-only — a set background never flashes the raw
+    // room back.
     guard let finalMask = placedMask else {
       return StagedClip(
-        foreground: frame, background: frame, composited: frame, mask: nil,
+        foreground: CIImage(color: .clear).cropped(to: extent),
+        background: plate, composited: plate, mask: nil,
         original: frame)
     }
     // Contact + ambient shadow over the plate, under the
@@ -3578,7 +3675,7 @@ final class MvmtTransitionRenderer {
       needsMask: boundaryNeedsMask || transition.incoming.background != nil, side: 1,
       forExport: forExport, tier: tier, compare: compare, morph: morph,
       applyVideoEffects: !continuity)
-    // A missing side (no pre/post-roll footage) degrades to the
+    // A missing side (no handle footage) degrades to the
     // side that exists — the boundary reads as a cut at the
     // window edge instead of a hole. A continuity pair staged
     // uneffected above, so the surviving side's effects land
@@ -3671,8 +3768,16 @@ final class MvmtTransitionRenderer {
         // Same run-local poster clock + live morph override the
         // body spans read, so the shared plate agrees with both
         // sides at the window edges (no bloom restart, no morph
-        // drop inside the window).
+        // drop inside the window). Keyframes resolve on the
+        // outgoing anchor like its body span (stageClip order:
+        // keyframes, then morph) — the song-frame clock
+        // extrapolates across the window, so a keyframed
+        // glow/depth does not pop to its static value inside
+        // the transition and back out at the edges.
         var sharedBg = outBg
+        _ = sharedBg.applyKeyframes(
+          clipStartSeconds: transition.outgoing.clipStartSeconds,
+          compositionSeconds: seconds)
         if morph.applies(toTakeId: transition.outgoing.takeId),
           sharedBg.poster != nil
         {

@@ -74,11 +74,26 @@ import { effectiveRegion, estimateTakeEnergies } from '../../lib/analysis';
 import {
   appendAutoPlacement,
   applyAutoEffectPreset,
+  autoBaseForWholeApply,
+  autoStampPresetIds,
+  captureAutoBaseSnapshot,
   getAutoEffectPreset,
+  hasAutoStampedFields,
+  maintainAutoBaseOnManualCommit,
   placementForScope,
+  restoreAutoBaseSegments,
+  stripAutoPresetFields,
+  trimAutoPlacementsForRange,
   type AutoEffectPresetId,
   type AutoEffectRange,
 } from '../../lib/autoEffects';
+import {
+  drumOnsetsStatus,
+  drumSectionsForRegion,
+  loadDrumOnsets,
+  peekDrumOnsets,
+  warmUpDrumOnsets,
+} from '../../lib/drumOnsets';
 import {
   MAX_VIDEO_EFFECTS_PER_CUT,
   applyVideoEffectToSegment,
@@ -160,6 +175,7 @@ import {
   applyFastSlowFast,
   applyRepeat,
   repeatClippedFrames,
+  repeatTargetSegmentId,
   type RhythmModeId,
 } from '../../lib/editModes';
 import { lookPresetById, resolveLookParams } from '../../lib/looks';
@@ -168,7 +184,7 @@ import { getCachedThumbnail, loadThumbnails } from '../../lib/thumbnails';
 import { buildEdlFromShuffle, buildEdlFromSingleTake, validateAgainstAssets } from '../../lib/shuffleEdl';
 import { useStudio } from '../../store/StudioContext';
 import { TickStore, useTickValue } from '../../lib/tickStore';
-import type { ProjectLook, ShuffleFrequency, Take } from '../../types';
+import type { CutOnMode, ProjectLook, ShuffleFrequency, Take } from '../../types';
 import { colors, formatTime, radius, spacing, type as typeScale } from '../../theme';
 
 /**
@@ -250,6 +266,15 @@ const SHUFFLE_FREQUENCY_OPTIONS: { value: ShuffleFrequency; label: string }[] = 
   { value: 'fast', label: 'Fast' },
   { value: 'rapid', label: 'Rapid' },
 ];
+/** Cut-on: which hits the shuffle lands its cuts on. Beat is the
+ *  classic grid; Kick/Snare/Both cut on the drums themselves
+ *  (src/lib/drumOnsets.ts). */
+const CUT_ON_OPTIONS: { value: CutOnMode; label: string }[] = [
+  { value: 'beat', label: 'Beat' },
+  { value: 'kick', label: 'Kick' },
+  { value: 'snare', label: 'Snare' },
+  { value: 'both', label: 'Both' },
+];
 const WATERMARK_TRACK_COLOR = { true: colors.accent, false: colors.elevated } as const;
 
 /**
@@ -299,15 +324,25 @@ function withMaskEnabled(segment: EdlSegment, maskEnabled: boolean | undefined):
   const next = { ...segment };
   if (maskEnabled === undefined) delete next.maskEnabled;
   else next.maskEnabled = maskEnabled;
+  // Manual adoption: hand-setting the mask state makes the
+  // mask layer the user's — an Auto stamp left on it would let
+  // a later strip/Clear delete hand-tuned work. (The pair
+  // split re-stamps its parts explicitly: splitting is
+  // structural, not adoption of the outline itself.)
+  delete next.maskAutoPresetId;
   return next;
 }
 
 /**
- * Per-cut outline effect (Mask tab, 2026-12-26): writes the
- * segment's maskEffect / outlineOnly pair (contract in
- * docs/audits/auto-effects-mask-outline-2026-12-26.md):
- *   config    = this effect over the ORIGINAL room
- *               (outlineOnly true, background untouched);
+ * Per-cut outline effect (Mask tab, 2026-12-26; decoupled
+ * 2026-12-30): writes the segment's maskEffect only:
+ *   config    = this effect over whatever background the cut
+ *               already has — the take's plate when one is on,
+ *               the original room when it is not. Applying an
+ *               effect never stamps outlineOnly (that flag
+ *               forces the original room and would silently
+ *               discard a plate the user picked); any stale
+ *               outlineOnly from an older edit is deleted.
  *   null      = explicit none on this cut (no effect; a take
  *               background, if any, renders as before);
  *   undefined = clear the override, inherit the take.
@@ -328,10 +363,60 @@ function withOutline(
     delete next.outlineOnly;
   } else {
     next.maskEffect = config;
-    next.outlineOnly = true;
+    delete next.outlineOnly;
     if (next.maskEnabled === false) delete next.maskEnabled;
   }
+  // Manual adoption (see withMaskEnabled): a hand-picked
+  // outline is the user's, never Auto's to strip.
+  delete next.maskAutoPresetId;
   return next;
+}
+
+/** The whole-scope Auto preset recorded on an EDL, if any: the
+ *  most recent placement covering the whole timeline while an
+ *  autoBase is captured. Used to seed/restore the whole-preset
+ *  guard when history carries no side state (reopen, undo across
+ *  a shuffle). Scoped placements stacked on top do not hide it. */
+function wholeAutoPresetFromEdl(edl: Edl | null | undefined): string | null {
+  if (!edl?.autoBase || edl.segments.length === 0) return null;
+  for (let i = (edl.autoPlacements?.length ?? 0) - 1; i >= 0; i -= 1) {
+    const placement = edl.autoPlacements![i];
+    if (placement.startFrame <= 0 && placement.endFrame >= edl.totalFrames) {
+      return placement.presetId;
+    }
+  }
+  // Placements can be dropped at hydration while stamps remain:
+  // a whole preset stamps the mask layer on (nearly) every cut
+  // — manual-mask preservation can leave a few unstamped — so
+  // one id stamping the first and last cut and at least half
+  // the cuts reads as the whole preset. A scoped placement
+  // covering that much of the cut is indistinguishable, and
+  // treating it as whole only affects pace/look restore
+  // identification, never segment data.
+  const counts = new Map<string, number>();
+  for (const segment of edl.segments) {
+    const id = segment.maskAutoPresetId;
+    if (id) counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+  const first = edl.segments[0].maskAutoPresetId;
+  const last = edl.segments[edl.segments.length - 1].maskAutoPresetId;
+  if (
+    first &&
+    first === last &&
+    (counts.get(first) ?? 0) * 2 >= edl.segments.length
+  ) {
+    return first;
+  }
+  return null;
+}
+
+/** commitEdl's dropped-cuts explanation, shared so callers
+ *  combining it with their own note (drum fallback) never
+ *  erase it. */
+function droppedCutsNote(dropped: number): string {
+  return dropped === 1
+    ? 'One cut was removed — its take has no footage for that part of the song.'
+    : `${dropped} cuts were removed — their takes have no footage for those parts of the song.`;
 }
 
 /** The layoutSegments input shape for one existing segment. Speed
@@ -352,6 +437,7 @@ function partialOf(s: EdlSegment): {
   maskEnabled?: boolean;
   maskEffect?: EdlSegment['maskEffect'];
   outlineOnly?: boolean;
+  maskAutoPresetId?: string;
   backgroundOpacity?: number;
   cloneTakeId?: string;
   videoEffects?: VideoEffectInstance[];
@@ -371,6 +457,12 @@ function partialOf(s: EdlSegment): {
     // outline effects the moment any edit committed.
     ...(s.maskEffect !== undefined ? { maskEffect: s.maskEffect } : {}),
     ...(s.outlineOnly !== undefined ? { outlineOnly: s.outlineOnly } : {}),
+    // Auto provenance rides every re-layout/commit — dropping
+    // it here erased the stamp, so scoped Clear/replace left
+    // the Auto outline behind as if it were manual.
+    ...(s.maskAutoPresetId !== undefined
+      ? { maskAutoPresetId: s.maskAutoPresetId }
+      : {}),
     // Per-cut plate opacity + clone source ride re-layouts too.
     ...(s.backgroundOpacity !== undefined
       ? { backgroundOpacity: s.backgroundOpacity }
@@ -774,6 +866,9 @@ function EditorWorkspace() {
     shuffleFrequency: ShuffleFrequency;
     look: ProjectLook;
     appliedAutoPresetId: string | null;
+    /** Whole-scope Auto preset at that point (wholeAutoPresetRef),
+     *  so undo/redo restore the guard with the EDL it belongs to. */
+    wholeAutoPresetId: string | null;
   };
   type HistoryEntry = { edl: Edl | null; side?: HistorySide };
   const [undoStack, setUndoStack] = useState<HistoryEntry[]>([]);
@@ -796,10 +891,12 @@ function EditorWorkspace() {
   const [autoScope, setAutoScope] = useState<AutoEffectsScope>('whole');
   const [autoRangeAnchorId, setAutoRangeAnchorId] = useState<string | null>(null);
   const [autoRangeEndId, setAutoRangeEndId] = useState<string | null>(null);
-  /** Last preset applied at WHOLE scope — the rhythm re-cut guard.
-   *  Scoped placements set the card highlight but must not block a
-   *  later whole tap's rhythm, so the guard is its own ref. */
-  const wholeAutoPresetRef = useRef<string | null>(null);
+  /** Last preset applied at WHOLE scope. Scoped placements set the
+   *  card highlight but are not the whole preset, so this is its
+   *  own ref; seeded from the stored EDL's placements/autoBase so
+   *  a reopened project agrees with what is on the timeline, and
+   *  carried in HistorySide so undo/redo restore it too. */
+  const wholeAutoPresetRef = useRef<string | null>(wholeAutoPresetFromEdl(studio.edl));
   const toggleSection = useCallback(
     (section: 'modes' | 'shuffle' | 'look' | 'lyrics' | 'frame' | 'mask' | 'auto') => {
       hapticSelection();
@@ -1071,6 +1168,14 @@ function EditorWorkspace() {
         editTargetIds?: ReadonlySet<string>;
         /** Pre-change side state to restore on undo (Auto preset). */
         sideBefore?: HistorySide;
+        /** This commit IS an Auto preset apply/clear: skip the
+         *  manual-adoption diff below (it would unstamp the
+         *  fields the preset just stamped). */
+        fromAutoPreset?: boolean;
+        /** Keep the autoBase exactly as `next` carries it
+         *  (Auto apply / Clear own the base); otherwise a
+         *  non-Auto commit maintains it (below). */
+        keepAutoBase?: boolean;
       },
     ) => {
     setUndoStack((stack) => [
@@ -1085,14 +1190,47 @@ function EditorWorkspace() {
       : { ...relaid, segments: reanchorSegments(relaid.segments, relaid.fps, options?.editTargetIds) };
     const validated = validate(anchored);
     const dropped = anchored.segments.length - validated.edl.segments.length;
-    if (dropped > 0) {
-      setShuffleNote(
-        dropped === 1
-          ? 'One cut was removed — its take has no footage for that part of the song.'
-          : `${dropped} cuts were removed — their takes have no footage for those parts of the song.`,
+    if (dropped > 0) setShuffleNote(droppedCutsNote(dropped));
+    // Manual adoption + autoBase maintenance. A non-Auto commit
+    // that changes a stamped transition/mask layer hand-tunes
+    // it (inspector edit, drag width, Transition Auto off,
+    // apply-to-all, locking, outline pick — including paths in
+    // hooks this file does not own): exactly the changed
+    // segments' stamps are deleted so a later strip/Clear
+    // cannot delete the work (a bulk change adopts only the
+    // segments it actually changed). Then the base is
+    // maintained as the restore target: a manual STRUCTURAL
+    // edit (trim/speed/take swap/reorder/delete, transition
+    // edit on a rhythm-only boundary) adopts the current
+    // structure into the base; a non-structural field edit
+    // overlays onto the matching base cut, preserving the
+    // pre-rhythm structure a swap/None restores. The placement
+    // stack passes through on every maintain, so legacy
+    // unstamped fields still strip at swap/None even after a
+    // base was captured by an earlier manual edit. Pace/look
+    // captured in the base ride through; a base first captured
+    // here (legacy/stamped, no base yet) carries no pace/look
+    // — whole apply fills/refreshes them.
+    let finalEdl = validated.edl;
+    if (!options?.fromAutoPreset && !options?.keepAutoBase && edl) {
+      const maintained = maintainAutoBaseOnManualCommit(
+        finalEdl.autoBase,
+        edl.segments,
+        finalEdl.segments,
+        {
+          legacyPlacements: finalEdl.autoPlacements ?? [],
+          captureIfMissing:
+            (finalEdl.autoPlacements?.length ?? 0) > 0 ||
+            hasAutoStampedFields(finalEdl.segments),
+        },
       );
+      finalEdl = {
+        ...finalEdl,
+        segments: maintained.segments,
+        ...(maintained.autoBase ? { autoBase: maintained.autoBase } : {}),
+      };
     }
-      applyEdl(validated.edl, validated.edl.segments.map((s) => s.takeId));
+      applyEdl(finalEdl, finalEdl.segments.map((s) => s.takeId));
       // Callers that clear/set the notice themselves need to know
       // whether this commit already explained a drop — clearing
       // unconditionally erased that explanation (fast-modes audit).
@@ -1115,11 +1253,13 @@ function EditorWorkspace() {
     shuffleFrequency: studio.shuffleFrequency,
     look: studio.look,
     appliedAutoPresetId,
+    wholeAutoPresetId: wholeAutoPresetRef.current,
   });
   const restoreSide = (side: HistorySide) => {
     studio.setShuffleFrequency(side.shuffleFrequency);
     studio.setProjectLook(side.look);
     setAppliedAutoPresetId(side.appliedAutoPresetId);
+    wholeAutoPresetRef.current = side.wholeAutoPresetId;
   };
 
   const handleUndo = () => {
@@ -1132,6 +1272,8 @@ function EditorWorkspace() {
       { edl, ...(previous.side ? { side: currentSide() } : {}) },
     ]);
     if (previous.side) restoreSide(previous.side);
+    else wholeAutoPresetRef.current = wholeAutoPresetFromEdl(previous.edl);
+    setShuffleNote(null);
     applyHistoryEdl(previous.edl);
   };
 
@@ -1145,6 +1287,8 @@ function EditorWorkspace() {
       { edl, ...(next.side ? { side: currentSide() } : {}) },
     ]);
     if (next.side) restoreSide(next.side);
+    else wholeAutoPresetRef.current = wholeAutoPresetFromEdl(next.edl);
+    setShuffleNote(null);
     applyHistoryEdl(next.edl);
   };
 
@@ -1153,11 +1297,144 @@ function EditorWorkspace() {
 
   // ---- Shuffle ---------------------------------------------------------
   const canShuffle = takes.length >= 2;
-  const handleShuffle = () => {
-    if (!canShuffle) return;
+  // Drum-onset analysis (Cut on Kick/Snare/Both) warms up only
+  // when a drum cut-on is actually selected — Beat projects
+  // never pay for native analysis they will not use. Switching
+  // to Kick/Snare/Both re-runs this and starts the warm-up.
+  // The lib caches per URI — repeat warm-ups are its no-op.
+  const trackUri = track?.uri ?? null;
+  const cutOn = studio.cutOn;
+  useEffect(() => {
+    if (!trackUri || cutOn === 'beat') return;
+    try {
+      warmUpDrumOnsets(trackUri);
+    } catch {
+      // Analysis is best-effort; handleShuffle falls back honestly.
+    }
+  }, [trackUri, cutOn]);
+  /** Cut-on change: clear any stale fallback note (it described
+   *  the previous mode's shuffle); the warm-up effect above
+   *  starts drum analysis for the new mode. */
+  const handleCutOnChange = useCallback(
+    (value: CutOnMode) => {
+      studio.setCutOn(value);
+      setShuffleNote(null);
+    },
+    [studio],
+  );
+  const shuffleInFlightRef = useRef(false);
+  const handleShuffle = async () => {
+    if (!canShuffle || shuffleInFlightRef.current) return;
+    shuffleInFlightRef.current = true;
+    try {
+    // Cut-on: Beat uses the classic section grid. Kick/Snare/Both
+    // cut on drum onsets; a tap before analysis lands briefly
+    // awaits it (bounded — shuffle must stay snappy), and any
+    // fallback to the beat is labelled honestly instead of
+    // silently dealing a beat cut under a Kick label. Peek-null
+    // alone conflates pending/failed/unavailable, so the await
+    // outcome distinguishes them: timeout = still listening,
+    // resolved null = analysis failed/unavailable, resolved
+    // array with no usable sections = no clear hits here.
+    let onsetSections: ReturnType<typeof drumSectionsForRegion> | undefined;
+    let drumRegionEndSeconds: number | undefined;
+    let cutOnFallbackNote: string | null = null;
+    if (studio.cutOn !== 'beat') {
+      // Region end: the effective region when the track length
+      // is known; otherwise the user's region length, else the
+      // widest honest bound — last section end or longest take
+      // (mirroring the beat path's longest-take sizing in
+      // shuffleEdl) — never regionStart itself, which would
+      // guarantee a fallback.
+      const longestTakeSeconds = Math.max(
+        0,
+        ...takes.map((t) => t.durationSeconds ?? 0),
+      );
+      const regionEndSeconds =
+        (drumRegionEndSeconds =
+        songRegionLengthSeconds !== null
+          ? regionStartSeconds + songRegionLengthSeconds
+          : studio.trackRegion.durationSeconds !== null
+            ? regionStartSeconds + studio.trackRegion.durationSeconds
+            : Math.max(
+                track?.durationSeconds ?? 0,
+                trackSections[trackSections.length - 1]?.endSeconds ?? 0,
+                regionStartSeconds + longestTakeSeconds,
+              ));
+      const cutOnLabel =
+        CUT_ON_OPTIONS.find((o) => o.value === studio.cutOn)?.label ?? studio.cutOn;
+      let onsets = trackUri ? peekDrumOnsets(trackUri) : null;
+      // Status API distinguishes pending/failed/unavailable —
+      // peek-null alone conflated all three.
+      let drumStatus: 'ready' | 'pending' | 'failed' | 'unavailable' =
+        onsets !== null
+          ? 'ready'
+          : !trackUri
+            ? 'unavailable'
+            : drumOnsetsStatus(trackUri) === 'unavailable'
+              ? 'unavailable'
+              : drumOnsetsStatus(trackUri) === 'failed'
+                ? 'failed'
+                : 'pending';
+      if (onsets === null && trackUri) {
+        setShuffleNote(`Listening for ${cutOnLabel.toLowerCase()} hits…`);
+        const pending = Symbol('pending');
+        try {
+          const loaded = await Promise.race([
+            // Force only when analysis has not already failed:
+            // forcing past a failure re-decodes an undecodable
+            // file on EVERY shuffle tap (~1.5s each). A failed
+            // status rides the lib's passive cooldown retry and
+            // this tap falls back with the couldn't-hear note;
+            // pending is already deduped in-flight by the lib.
+            loadDrumOnsets(trackUri, { force: drumStatus !== 'failed' }),
+            new Promise<typeof pending>((resolve) =>
+              setTimeout(() => resolve(pending), 1500),
+            ),
+          ]);
+          if (loaded === pending) drumStatus = 'pending';
+          else if (loaded === null) {
+            drumStatus =
+              drumOnsetsStatus(trackUri) === 'unavailable'
+                ? 'unavailable'
+                : 'failed';
+          }
+          else {
+            onsets = loaded;
+            drumStatus = 'ready';
+          }
+        } catch {
+          drumStatus = 'failed';
+        }
+      }
+      if (onsets !== null) {
+        try {
+          const sections = drumSectionsForRegion(
+            onsets,
+            studio.cutOn,
+            regionStartSeconds,
+            regionEndSeconds,
+          );
+          if (sections && sections.length > 0) onsetSections = sections;
+        } catch {
+          onsetSections = undefined;
+        }
+      }
+      if (!onsetSections) {
+        cutOnFallbackNote =
+          drumStatus === 'ready'
+            ? `No clear ${cutOnLabel.toLowerCase()} hits in this part — cut on the beat this time.`
+            : drumStatus === 'pending'
+              ? `Still listening for the ${cutOnLabel.toLowerCase()} — cut on the beat this time. Shuffle again in a moment.`
+              : drumStatus === 'unavailable'
+                ? `Drum listening isn't available in this build — cut on the beat this time.`
+                : `Couldn't hear the ${cutOnLabel.toLowerCase()} in this track — cut on the beat this time.`;
+      }
+    }
     const energies = estimateTakeEnergies(takes);
     const { edl: built } = buildEdlFromShuffle({
       sections: trackSections,
+      ...(onsetSections ? { onsetSections, regionEndSeconds: drumRegionEndSeconds } : {}),
       takes: takes.map((t) => ({ ...t, energy: energies.get(t.id) ?? t.energy ?? 0.5 })),
       frequency: studio.shuffleFrequency,
       seed: randomSeed(),
@@ -1180,18 +1457,29 @@ function EditorWorkspace() {
     wholeAutoPresetRef.current = null;
     setAutoRangeAnchorId(null);
     setAutoRangeEndId(null);
-    commitEdl(built);
+    const dropped = commitEdl(built);
     // Dealing from Takes lands on the cut; reshuffling from the
     // Edit Shuffle tab stays in Edit so the timeline/panel the
     // user is looking at update in place instead of ejecting them.
     if (mode === 'takes') setMode('shuffle');
     setSelectedSegmentId(null);
     setJustShuffled(true);
-    announce(`New cut ready. ${built.segments.length} cuts.`);
-    setShuffleNote(null);
+    // Fallback + dropped-cuts notes combine — neither erases
+    // the other; both are announced for screen-reader users.
+    const notes = [
+      cutOnFallbackNote,
+      dropped > 0 ? droppedCutsNote(dropped) : null,
+    ].filter((note): note is string => note !== null);
+    announce(
+      `New cut ready. ${built.segments.length} cuts.${notes.length ? ` ${notes.join(' ')}` : ''}`,
+    );
+    setShuffleNote(notes.length ? notes.join(' ') : null);
     setPositionSeconds(0);
     setPaused(false); // the new cut auto-plays from the top
     setSweepKey((k) => k + 1);
+    } finally {
+      shuffleInFlightRef.current = false;
+    }
   };
 
   // ---- Single-take passthrough --------------------------------------
@@ -1218,10 +1506,10 @@ function EditorWorkspace() {
       setShuffleNote("That didn't cut — check the song is loaded, then try again.");
       return;
     }
-    commitEdl(built);
+    const dropped = commitEdl(built);
     if (mode === 'takes') setMode('shuffle'); // passthrough from Takes lands on the cut
     setSelectedSegmentId(null);
-    setShuffleNote(null);
+    setShuffleNote(dropped > 0 ? droppedCutsNote(dropped) : null);
     setPositionSeconds(0);
     setPaused(false); // the cut auto-plays from the top
     setSweepKey((k) => k + 1);
@@ -1401,9 +1689,22 @@ function EditorWorkspace() {
           ...(selected.cloneTakeId !== undefined
             ? { cloneTakeId: selected.cloneTakeId }
             : {}),
+          // Per-cut video effects ride both parts (layout copies
+          // + clamps offsets per part).
+          ...(selected.videoEffects && selected.videoEffects.length > 0
+            ? { videoEffects: selected.videoEffects }
+            : {}),
         };
         sourceCursor += part.durationFrames;
-        return withMaskEnabled(seg, part.maskEnabled);
+        const masked = withMaskEnabled(seg, part.maskEnabled);
+        // Splitting is structural, not adoption of the outline:
+        // the Auto stamp rides both parts (withMaskEnabled
+        // deleted it as a manual toggle would), so scoped
+        // Clear/replace still strips the Auto outline here.
+        if (selected.maskAutoPresetId !== undefined) {
+          masked.maskAutoPresetId = selected.maskAutoPresetId;
+        }
+        return masked;
       });
       commitEdl(
         {
@@ -1525,6 +1826,9 @@ function EditorWorkspace() {
             const next = { ...seg };
             delete next.outlineOnly;
             if (next.maskEnabled === false) delete next.maskEnabled;
+            // Latest-intent plate pick hand-tunes the mask layer:
+            // adopt it (stamp off) so Clear keeps the plate state.
+            delete next.maskAutoPresetId;
             return next;
           }),
         },
@@ -1603,7 +1907,10 @@ function EditorWorkspace() {
               const { transitionIn: _dropped, ...rest } = seg;
               return rest;
             }
-            return { ...seg, transitionIn: next };
+            // Inspector edit (locking included) is manual
+            // adoption: never carry an Auto preset stamp.
+            const { autoPresetId: _stamp, ...manualTransition } = next;
+            return { ...seg, transitionIn: manualTransition };
           }),
         },
         { skipReanchor: true },
@@ -1701,11 +2008,12 @@ function EditorWorkspace() {
         if (event.phase === 'move') setDraftEdl(null);
         return;
       }
+      const { autoPresetId: _stamp, ...draggedTransition } = seg.transitionIn!;
       const next: Edl = {
         ...edl,
         segments: edl.segments.map((s) =>
           s.id === seg.id
-            ? { ...s, transitionIn: { ...seg.transitionIn!, durationFrames } }
+            ? { ...s, transitionIn: { ...draggedTransition, durationFrames } }
             : s,
         ),
       };
@@ -1901,7 +2209,7 @@ function EditorWorkspace() {
       default:
         return {
           range: null,
-          readout: `Whole cut · ${cutWord(segments.length)} — pace included, raw look.`,
+          readout: `Whole cut · ${cutWord(segments.length)} — pace for next shuffle, raw look.`,
         };
     }
   }, [
@@ -2006,6 +2314,7 @@ function EditorWorkspace() {
         shuffleFrequency: studio.shuffleFrequency,
         look: studio.look,
         appliedAutoPresetId,
+        wholeAutoPresetId: wholeAutoPresetRef.current,
       };
       const countsNote = (applied: number, locked: number) =>
         `${applied} cut${applied === 1 ? '' : 's'}` +
@@ -2023,9 +2332,40 @@ function EditorWorkspace() {
           setShuffleNote(autoScopeInfo.readout);
           return;
         }
+        // Placing over frames any earlier placement overlaps
+        // REPLACES that overlap (not exact-top only): strip the
+        // old preset's stamped fields in the target range first
+        // — plus legacy unstamped fields inside placed ranges,
+        // base or not (adopted work inside one is protected by
+        // the base fallback at restore, not by leaving the
+        // legacy field showing) — so its transitions/outline
+        // cannot bleed through where the new preset is sparser,
+        // and drop/trim the overlapped placements below. Stamps
+        // in the target with no placement record (dropped at
+        // hydration) replace too. Non-overlapping placements
+        // stack untouched.
+        const placements = edl.autoPlacements ?? [];
+        const overlapsPlacement = placements.some(
+          (placement) =>
+            placement.startFrame < range.endFrame &&
+            placement.endFrame > range.startFrame,
+        );
+        const stampsInRange = edl.segments.some(
+          (seg) =>
+            seg.timelineStartFrame >= range.startFrame &&
+            seg.timelineStartFrame < range.endFrame &&
+            (seg.maskAutoPresetId !== undefined ||
+              seg.transitionIn?.autoPresetId !== undefined),
+        );
+        const replacing = overlapsPlacement || stampsInRange;
+        const scopedStart = replacing
+          ? stripAutoPresetFields(edl.segments, range, {
+              legacyPlacements: placements,
+            })
+          : edl.segments;
         let scoped: ReturnType<typeof applyAutoEffectPreset>;
         try {
-          scoped = applyAutoEffectPreset(edl.segments, presetId, {
+          scoped = applyAutoEffectPreset(scopedStart, presetId, {
             preserveOverrides: false,
             range,
           });
@@ -2045,17 +2385,49 @@ function EditorWorkspace() {
           return;
         }
         const autoPlacements = scoped.placement
-          ? appendAutoPlacement(edl.autoPlacements ?? [], scoped.placement)
+          ? appendAutoPlacement(
+              trimAutoPlacementsForRange(placements, range),
+              scoped.placement,
+            )
           : edl.autoPlacements;
+        // Capture the base from the PRE-apply cut when none
+        // exists (cleaned of stamped/legacy fields, manual
+        // fields in the scope included, pace/look snapshot):
+        // capturing post-apply would bake the overwritten
+        // manual mask/transition's absence into the base, and
+        // Clear could never restore them. Scoped taps leave
+        // pace/look untouched, so the snapshot is the user's
+        // own values for a later whole apply to restore from.
+        const autoBase =
+          edl.autoBase ??
+          captureAutoBaseSnapshot(edl.segments, {
+            legacyPlacements: placements,
+            shuffleFrequency: studio.shuffleFrequency,
+            lookId: studio.look.presetId,
+            lookIntensity: studio.look.intensity,
+          });
         hapticImpact('medium');
         const dropped = commitEdl(
           {
             ...edl,
             segments: scoped.segments,
+            autoBase,
             ...(autoPlacements ? { autoPlacements } : {}),
           },
-          { skipReanchor: true, sideBefore },
+          // fromAutoPreset skips adoption-unstamping and
+          // keepAutoBase keeps the pre-apply capture exactly.
+          {
+            skipReanchor: true,
+            sideBefore,
+            fromAutoPreset: true,
+            keepAutoBase: true,
+          },
         );
+        wholeAutoPresetRef.current = wholeAutoPresetFromEdl({
+          ...edl,
+          autoPlacements: autoPlacements ?? [],
+          autoBase,
+        });
         setAppliedAutoPresetId(presetId);
         setPreviewNonce((n) => n + 1);
         const note = `${presetLabel} placed on ${countsNote(scoped.appliedCount, scoped.skippedLockedCount)}.`;
@@ -2064,11 +2436,46 @@ function EditorWorkspace() {
         return;
       }
 
-      // Whole scope: the original one-tap restyle, plus a placement
-      // record covering the whole timeline.
+      // Whole scope REPLACES, never stacks. The start point is
+      // the restored base: when the base structure differs
+      // from the current cut, the current structure is
+      // Auto-rhythm-derived and unadopted, so the pre-rhythm
+      // base structure is restored (a manual structural edit
+      // since would have adopted it into the base, making
+      // them match); same structure merges manual fields over
+      // the base. Stamped fields fall back to pre-Auto values
+      // and legacy unstamped fields inside placed ranges strip
+      // as Auto-owned — placements pass through base or not,
+      // or a legacy field an earlier manual edit left showing
+      // would read as manual and survive the swap. Without a
+      // base the start is the cleaned current cut, so the
+      // first whole tap never captures a scoped/legacy preset
+      // verbatim as the base. The committed base is that same
+      // restored cut (deep-copied, never aliased) plus
+      // pace/look: refreshed from current when no whole preset
+      // was active yet (scoped taps never changed them, so
+      // current pace/look are the user's own), otherwise the
+      // captured restore target rides through with any missing
+      // field filled.
+      const existingBase = edl.autoBase;
+      const wholeStart = restoreAutoBaseSegments(
+        existingBase?.segments ?? [],
+        edl.segments,
+        { legacyPlacements: edl.autoPlacements ?? [] },
+      );
+      const autoBase = autoBaseForWholeApply(
+        existingBase,
+        wholeStart,
+        {
+          shuffleFrequency: studio.shuffleFrequency,
+          lookId: studio.look.presetId,
+          lookIntensity: studio.look.intensity,
+        },
+        { refreshPaceLook: wholeAutoPresetFromEdl(edl) === null },
+      );
       let result: ReturnType<typeof applyAutoEffectPreset>;
       try {
-        result = applyAutoEffectPreset(edl.segments, presetId, {
+        result = applyAutoEffectPreset(wholeStart, presetId, {
           preserveOverrides: false,
         });
       } catch {
@@ -2085,13 +2492,14 @@ function EditorWorkspace() {
       let appliedCount = result.appliedCount;
       let skippedLockedCount = result.skippedLockedCount;
       let rhythmNote: string | null = null;
-      // Re-tapping the SAME preset at whole scope restyles
-      // transitions/outline but must not re-run its rhythm re-cut:
-      // Fast Cuts would subdivide again and Repeat/Stutter would
-      // loop the loop, compounding every tap. A different preset
-      // still rhythms. (Guard is whole-scope only — a scoped
-      // placement of the same preset does not consume it.)
-      if (result.rhythmModeId && wholeAutoPresetRef.current !== presetId) {
+      // Rhythm runs on EVERY whole tap, same preset included:
+      // wholeStart restored the pre-rhythm base structure
+      // (restoreAutoBaseSegments), so skipping it on a re-tap
+      // would silently drop the rhythm the first tap dealt,
+      // and compounding cannot happen — the previous re-cut
+      // was undone by the restore, and the committed base
+      // keeps the pre-rhythm segments.
+      if (result.rhythmModeId) {
         const base: Edl = { ...edl, segments };
         const takeIds = takes.map((t) => t.id);
         let next: Edl | null = null;
@@ -2100,14 +2508,15 @@ function EditorWorkspace() {
         } else if (result.rhythmModeId === 'fast-slow-fast') {
           next = applyFastSlowFast(base, takeIds, regionFrames);
         } else {
-          const target =
-            segments.find((seg) => seg.id === selected?.id) ?? segments[0];
-          next = applyRepeat(
-            base,
-            target.id,
-            regionFrames,
-            result.rhythmModeId === 'repeat' ? REPEAT_MODE : STUTTER_MODE,
-          );
+          const targetId = repeatTargetSegmentId(segments, selected);
+          next = targetId
+            ? applyRepeat(
+                base,
+                targetId,
+                regionFrames,
+                result.rhythmModeId === 'repeat' ? REPEAT_MODE : STUTTER_MODE,
+              )
+            : null;
         }
         if (next && next.segments.length > 0) {
           // Rhythm re-cuts strip transitions: re-apply the preset
@@ -2119,21 +2528,45 @@ function EditorWorkspace() {
           segments = reapplied.segments;
           appliedCount = reapplied.appliedCount;
           skippedLockedCount = reapplied.skippedLockedCount;
+          if (
+            result.rhythmModeId === 'repeat' ||
+            result.rhythmModeId === 'stutter'
+          ) {
+            // Repeat/Stutter loop ONE cut; the rest of the cut
+            // keeps its timing — say so instead of implying a
+            // whole-cut re-cut at the preset's pace.
+            rhythmNote = `${presetLabel} loops one cut — the rest keeps its timing. Pace is set for the next shuffle.`;
+          }
         }
         else rhythmNote = 'Preset applied — its rhythm pattern needs more takes.';
+      } else if (
+        result.shuffleFrequency === 'fast' ||
+        result.shuffleFrequency === 'rapid'
+      ) {
+        // Pace-only fast/rapid preset (no rhythm): it restyles
+        // this cut but does not re-cut it — the pace lands on
+        // the NEXT shuffle. The panel copy says the same.
+        rhythmNote = `${presetLabel} restyled this cut — its ${result.shuffleFrequency} pace lands on the next shuffle.`;
       }
       const placement = placementForScope(presetId, segments);
-      const autoPlacements = placement
-        ? appendAutoPlacement(edl.autoPlacements ?? [], placement)
-        : edl.autoPlacements;
+      // Replace: the new whole placement is the ONLY placement —
+      // earlier scoped/whole records no longer describe a cut
+      // that was just restyled end to end from the base.
+      const autoPlacements = placement ? [placement] : [];
       hapticImpact('medium');
       const dropped = commitEdl(
         {
           ...edl,
           segments,
-          ...(autoPlacements ? { autoPlacements } : {}),
+          autoPlacements,
+          autoBase,
         },
-        { skipReanchor: true, sideBefore },
+        {
+          skipReanchor: true,
+          sideBefore,
+          fromAutoPreset: true,
+          keepAutoBase: true,
+        },
       );
       if (
         result.shuffleFrequency &&
@@ -2144,7 +2577,7 @@ function EditorWorkspace() {
       if (result.lookId && lookPresetById(result.lookId).id === result.lookId) {
         studio.setProjectLook({
           presetId: result.lookId,
-          intensity: studio.look.intensity ?? 1,
+          intensity: autoBase.lookIntensity ?? studio.look.intensity ?? 1,
         });
       }
       wholeAutoPresetRef.current = presetId;
@@ -2168,6 +2601,84 @@ function EditorWorkspace() {
       autoScopeInfo,
     ],
   );
+
+  /** None card: clear every Auto preset back to the user's own
+   *  cut. Triggers on a base, placements, OR stamps alone
+   *  (placements can drop at hydration). With a base, restore
+   *  it (pre-rhythm structure when the current structure is
+   *  Auto-rhythm-derived and unadopted, manual fields merged
+   *  otherwise; placements pass through so legacy unstamped
+   *  fields strip even after an earlier manual edit captured
+   *  the base); without one, strip stamped fields plus legacy
+   *  unstamped fields inside placed ranges — a legacy
+   *  scoped-only clear actually strips, it does not just claim
+   *  "back to your cut". Pace/look restore only after a whole
+   *  preset (scoped taps never changed them, so a scoped-only
+   *  Clear must not touch them either) and only when the
+   *  current values still equal the preset's — a pace/look the
+   *  user changed since is theirs and stays. Placements and
+   *  the base clear with it. One undo step, like an apply. */
+  const handleClearAutoPresets = useCallback(() => {
+    if (!edl || !hasCut) return;
+    const base = edl.autoBase;
+    const placements = edl.autoPlacements ?? [];
+    if (!base && placements.length === 0 && !hasAutoStampedFields(edl.segments)) {
+      setShuffleNote('No preset on this cut — it is already yours.');
+      return;
+    }
+    const sideBefore = currentSide();
+    const segments = base
+      ? restoreAutoBaseSegments(base.segments, edl.segments, {
+          legacyPlacements: placements,
+        })
+      : stripAutoPresetFields(edl.segments, undefined, {
+          legacyPlacements: placements,
+        });
+    const { autoBase: _clearedBase, ...edlWithoutBase } = edl;
+    hapticImpact('medium');
+    const dropped = commitEdl(
+      { ...edlWithoutBase, segments, autoPlacements: [] },
+      {
+        skipReanchor: true,
+        sideBefore,
+        fromAutoPreset: true,
+        keepAutoBase: true,
+      },
+    );
+    const wholePresetId =
+      wholeAutoPresetRef.current ?? wholeAutoPresetFromEdl(edl);
+    const wholePreset = wholePresetId
+      ? getAutoEffectPreset(wholePresetId as AutoEffectPresetId)
+      : undefined;
+    if (
+      base?.shuffleFrequency &&
+      wholePreset &&
+      studio.shuffleFrequency === wholePreset.shuffleFrequency &&
+      SHUFFLE_FREQUENCY_OPTIONS.some((o) => o.value === base.shuffleFrequency)
+    ) {
+      studio.setShuffleFrequency(base.shuffleFrequency as ShuffleFrequency);
+    }
+    if (
+      base?.lookId &&
+      wholePreset &&
+      studio.look.presetId === 'original' &&
+      lookPresetById(base.lookId).id === base.lookId
+    ) {
+      studio.setProjectLook({
+        presetId: base.lookId,
+        intensity: base.lookIntensity ?? studio.look.intensity ?? 1,
+      });
+    }
+    wholeAutoPresetRef.current = null;
+    setAppliedAutoPresetId(null);
+    setPreviewNonce((n) => n + 1);
+    const note = 'Preset cleared — back to your cut.';
+    if (dropped === 0) setShuffleNote(note);
+    announce(`${note} Undo takes it back.`);
+    // currentSide reads the latest pace/look/highlight at tap
+    // time; the deps below cover the values it snapshots.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [edl, hasCut, commitEdl, studio, appliedAutoPresetId]);
 
   // ---- Video effects (Effects tab, 2026-12-30) ----------------------
   // Per-cut effect stacks on EdlSegment.videoEffects, written only
@@ -3065,6 +3576,40 @@ function EditorWorkspace() {
         : studio.shuffleFrequency === 'fast'
           ? 'Changes about every second.'
           : 'A new clip almost every beat.';
+  // Honest pace expectation: at Normal/Chill spacing most hits
+  // pass between cuts by design — cuts land ON hits, spaced by
+  // the pace, they do not chase every hit.
+  const cutOnCaption =
+    studio.cutOn === 'kick'
+      ? 'Cuts land on kick hits at that pace — most kicks pass between cuts.'
+      : studio.cutOn === 'snare'
+        ? 'Cuts land on snare hits at that pace — most snares pass between cuts.'
+        : studio.cutOn === 'both'
+          ? 'Cuts land on kick/snare hits at that pace — most hits pass between cuts.'
+          : 'Cuts land on the beat at that pace.';
+  /** One caption defining both controls (pace + cut-on). */
+  const shuffleCaption = `${frequencyCaption} ${cutOnCaption} Applies to the next shuffle.`;
+  // Auto highlight derives from placements + stamps, not just
+  // session state: a reopened project (or placements dropped
+  // at hydration, stamps remaining) highlights what is
+  // actually on the cut. A chip-tap selection stays while that
+  // preset is still placed/stamped.
+  const effectiveAppliedAutoPresetId = (() => {
+    const placements = edl?.autoPlacements ?? [];
+    const stampIds = edl ? autoStampPresetIds(edl.segments) : [];
+    if (
+      appliedAutoPresetId &&
+      (placements.some((pl) => pl.presetId === appliedAutoPresetId) ||
+        stampIds.includes(appliedAutoPresetId))
+    ) {
+      return appliedAutoPresetId;
+    }
+    return (
+      placements[placements.length - 1]?.presetId ??
+      stampIds[stampIds.length - 1] ??
+      null
+    );
+  })();
   const headerSubtitle = hasCut
     ? `${edl!.segments.length} cut${edl!.segments.length === 1 ? '' : 's'} · ${formatTime(totalSeconds)}`
     : track
@@ -3686,14 +4231,19 @@ function EditorWorkspace() {
                 without leaving the landing. It scrolls with the
                 timeline; the primary actions below are pinned. */}
             <View style={styles.cutPace}>
-              <Text style={styles.cutPaceLabel}>Cut pace</Text>
               <SegmentedControl<ShuffleFrequency>
                 options={SHUFFLE_FREQUENCY_OPTIONS}
                 value={studio.shuffleFrequency}
                 onChange={studio.setShuffleFrequency}
                 accessibilityLabel="Cut pace — how often the cut changes"
               />
-              <Text style={styles.captionCenter}>{frequencyCaption} Applies to the next shuffle.</Text>
+              <SegmentedControl<CutOnMode>
+                options={CUT_ON_OPTIONS}
+                value={studio.cutOn}
+                onChange={handleCutOnChange}
+                accessibilityLabel="Cut on — beat, kick, snare, or both drums"
+              />
+              <Text style={styles.captionCenter}>{shuffleCaption}</Text>
             </View>
           </ScrollView>
 
@@ -3931,9 +4481,10 @@ function EditorWorkspace() {
                 <View style={styles.fixedPanelContent}>
                   <AutoEffectsPanel
                     hasCut={hasCut}
-                    appliedPresetId={appliedAutoPresetId}
+                    appliedPresetId={effectiveAppliedAutoPresetId}
                     canUndo={canUndo}
                     onApplyPreset={handleApplyAutoPreset}
+                    onClearPresets={handleClearAutoPresets}
                     onUndo={handleUndo}
                     scope={autoScope}
                     onScopeChange={handleAutoScopeChange}
@@ -4061,23 +4612,24 @@ function EditorWorkspace() {
                   {hasCut ? 'Try another shuffle' : 'Shuffle my cut'}
                 </Text>
               </Pressable>
-              {!canShuffle ? (
-                <Text style={styles.caption}>
-                  Your single take is the cut — record one more take to shuffle between takes.
-                </Text>
-              ) : shuffleNote ? (
-                <Text style={styles.caption}>{shuffleNote}</Text>
-              ) : justShuffled && hasCut ? (
-                <Text style={styles.caption}>Your cut, remixed.</Text>
-              ) : null}
-              <Text style={styles.panelLabel}>Cut pace</Text>
               <SegmentedControl<ShuffleFrequency>
                 options={SHUFFLE_FREQUENCY_OPTIONS}
                 value={studio.shuffleFrequency}
                 onChange={studio.setShuffleFrequency}
                 accessibilityLabel="Cut pace — how often the cut changes"
               />
-              <Text style={styles.caption}>{frequencyCaption} Applies to the next shuffle.</Text>
+              <SegmentedControl<CutOnMode>
+                options={CUT_ON_OPTIONS}
+                value={studio.cutOn}
+                onChange={handleCutOnChange}
+                accessibilityLabel="Cut on — beat, kick, snare, or both drums"
+              />
+              <Text style={styles.caption}>
+                {!canShuffle
+                  ? 'Your single take is the cut — record one more take to shuffle between takes.'
+                  : (shuffleNote ??
+                    `${justShuffled && hasCut ? 'Your cut, remixed. ' : ''}${shuffleCaption}`)}
+              </Text>
               </View>
             ) : null}
             {openSection === 'look' ? (

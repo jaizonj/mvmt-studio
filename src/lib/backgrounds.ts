@@ -1861,9 +1861,10 @@ export function useBundledBackgroundAssetsVersion(): number {
 /**
  * The stored-config shape of the default poster plate a
  * forced-mask cut falls back to (maskEnabled === true, take has
- * no plate): the Mask panel's starting plate, carrying the
- * take's dormant mask settings in the embedded fields like any
- * plate the panel writes. The dormant person effect/layers are
+ * no plate, and no cut effect — a cut effect stages over the
+ * original room instead): the Mask panel's starting plate,
+ * carrying the take's dormant mask settings in the embedded
+ * fields like any plate the panel writes. The dormant person effect/layers are
  * NOT copied in here — backgroundRequestForTake reads them from
  * the resolved stack owners, exactly as it does over a real
  * plate, so forcing a cut wakes the whole dormant stack.
@@ -1921,25 +1922,32 @@ function cloneSourcePayload(
  *  the one preview=export builder): absent inherits the take
  *  exactly as before; false suppresses the plate/effect for
  *  this cut (original room); true forces masked — the take's
- *  plate when it has one, else the default poster plate above
- *  with the take's dormant mask/effect stack riding it.
+ *  plate when it has one, else (only when no cut effect is
+ *  present) the default poster plate above with the take's
+ *  dormant mask/effect stack riding it. A cut effect with no
+ *  chosen plate never invents that poster: outline over the
+ *  untouched original room is the main thing, forced or not.
  *
  *  `options.maskEffect` / `options.outlineOnly` are the
  *  segment's per-cut outline fields (EdlSegment.maskEffect /
- *  outlineOnly, forwarded as CutMaskOverride), decoupled
- *  2026-12-30: ONLY outlineOnly true forces the EXACT original
+ *  outlineOnly, forwarded as CutMaskOverride). The take's
+ *  plate resolves FIRST: a resolved plate (poster/ambient/
+ *  yours/any kind, opacity included) wins over a legacy
+ *  outlineOnly true in EVERY effect state — cut effect,
+ *  inherit, and explicit none (maskEffect null) alike — so
+ *  an auto/mask effect (or removing it) never discards the
+ *  chosen background, whichever the user picked last:
+ *  render = the cut effect over the plate, the take's effect
+ *  when maskEffect is absent (inherit), or no render when
+ *  maskEffect is null, replacing/suppressing the take's
+ *  effect stack for this cut only. The EXACT original
  *  room plate — kind 'blurred', blurAmount 0, dimAmount 0,
- *  background untouched — with render = the cut effect, or the
- *  take's effect when maskEffect is absent (inherit). A
- *  maskEffect config WITHOUT outlineOnly renders over the
- *  resolved plate (poster/ambient/yours, opacity included),
- *  replacing the take's effect stack for this cut; with no
- *  plate to resolve it is a legacy orphan and keeps the
- *  original room (a forced-mask cut gets the default poster).
- *  maskEffect null is explicit none on this cut: the take's
- *  effect is suppressed (plate as resolved, or the clean
- *  original room when outlineOnly). maskEnabled false
- *  suppresses everything, cut effect included.
+ *  background untouched — is only for cuts where no plate
+ *  resolves (legacy orphan / outline staging; a forced-mask
+ *  cut with a cut effect keeps the room too, and only a
+ *  forced-mask cut with NO cut effect gets the default
+ *  poster). maskEnabled false suppresses everything, cut
+ *  effect and chosen plate included.
  *
  *  `options.backgroundOpacity` is the segment's per-cut plate
  *  opacity override (EdlSegment.backgroundOpacity): it wins
@@ -1972,9 +1980,11 @@ export function backgroundRequestForTake(
   // legacy payloads are byte-identical). No plate = no payload:
   // a person effect without a plate is dormant natively (the
   // stage renders effects over a plate), never a fake plate —
-  // unless this cut forces masked, in which case the default
-  // poster plate is real (the Mask panel's starting plate) and
-  // the dormant stack wakes over it.
+  // unless this cut forces masked with no cut effect, in which
+  // case the default poster plate is real (the Mask panel's
+  // starting plate) and the dormant stack wakes over it. A cut
+  // effect on a plate-less take stages over the original room
+  // instead (below), forced or not.
   const effects = resolveTakeEffects(take);
   const mask = effects.mask;
   // Per-cut outline fields, sanitised at this gate too (junk
@@ -1984,8 +1994,9 @@ export function backgroundRequestForTake(
       ? null
       : sanitizePersonRender(options.maskEffect);
   const outlineOnly = options.outlineOnly === true;
-  // Original-room plate builder: outlineOnly cuts, plus the
-  // legacy-orphan fallback below (cut effect, no plate).
+  // Original-room plate builder: outlineOnly cuts with no
+  // resolved plate (orphan staging, any effect state), plus
+  // any cut effect with no chosen plate below.
   const roomPlate = (): CompositeClipBackground => {
     // Exact original-room plate: blurred kind at blur 0 / dim 0
     // is the clip's own frame untouched (native radius 0), so
@@ -2030,25 +2041,38 @@ export function backgroundRequestForTake(
       ...effect,
     };
   };
-  if (outlineOnly) return roomPlate();
+  // Resolve the take's plate BEFORE the outlineOnly check: a
+  // resolved plate wins over a legacy outlineOnly true in
+  // every effect state — cut effect, inherit, and explicit
+  // none (maskEffect null) alike — so applying an auto/mask
+  // effect, or removing it, never discards the chosen
+  // background (latest user intent wins; opacity/clone
+  // honoured below). The room plate is only for no resolved
+  // plate (orphan outline staging).
   let bg = effects.background;
   // Timeline-clip plate: resolve the stored take reference to that
   // take's CURRENT uri (same user-video plate path natively). A
   // deleted source take drops the background (original footage)
   // rather than rendering a stale file; MaskPanel surfaces
   // the missing source so the drop is never silent in the UI. A
-  // forced-mask cut instead falls back to the default poster —
-  // `true` must never silently render the original room.
+  // forced-mask cut with no cut effect instead falls back to
+  // the default poster — `true` must never silently render
+  // the original room; with a cut effect it keeps the room
+  // (below) rather than inventing a poster.
   const clipUri =
     bg?.kind === 'clip' ? clipPlateUri(bg.sourceTakeId, options.takes) : undefined;
   if (bg?.kind === 'clip' && !clipUri) bg = undefined;
+  if (outlineOnly && !bg) return roomPlate();
   if (!bg) {
-    if (options.maskEnabled !== true) {
-      // Legacy orphan: a cut effect with no plate and no
-      // outlineOnly keeps the original room rather than
-      // vanishing (or inventing a poster the user never picked).
-      return cutEffect ? roomPlate() : undefined;
-    }
+    // No plate chosen: a cut effect renders over the untouched
+    // original room — the main outline thing — whether or not
+    // maskEnabled true forces the mask stage. Inventing the
+    // default poster here would replace a background the user
+    // never picked; only a forced-mask cut with NO cut effect
+    // (inherit / explicit none) wakes the dormant stack over
+    // that starting plate. Unforced and effect-less stays None.
+    if (cutEffect) return roomPlate();
+    if (options.maskEnabled !== true) return undefined;
     bg = defaultMaskPosterBackground(mask);
   }
   const entry =
@@ -2141,12 +2165,15 @@ export function backgroundRequestForTake(
     // between the translator output and CompositePersonRender a
     // compile error.
     ...(() => {
-      // Per-cut explicit none (maskEffect null, no outlineOnly):
-      // the plate stays, the take's effect is suppressed here.
+      // Per-cut explicit none (maskEffect null, with or without
+      // legacy outlineOnly): the resolved plate stays — plate
+      // wins over explicit no-effect — and only the take's
+      // effect is suppressed here.
       if (cutEffect === null) return {};
-      // Per-cut effect without outlineOnly: render it OVER this
-      // resolved plate (decoupled — the plate and its opacity
-      // survive), replacing the take's effect stack wholesale.
+      // Per-cut effect (with or without legacy outlineOnly):
+      // render it OVER this resolved plate — the plate and
+      // its opacity survive — replacing the take's effect
+      // stack wholesale for this cut.
       if (cutEffect) {
         return {
           render: personRenderPayload(cutEffect) as CompositeClipBackground['render'],

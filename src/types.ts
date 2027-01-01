@@ -512,6 +512,17 @@ export const SHUFFLE_FREQUENCY_LENGTHS: Record<ShuffleFrequency, number> = {
   rapid: 0.5,
 };
 
+/**
+ * What Shuffle cuts ON: the assumed beat grid ('beat', the
+ * historical behaviour and the default), or measured drum
+ * onsets from the song itself (src/lib/drumOnsets.ts) — kick
+ * hits only, snare hits only, or both. Absent on a project =
+ * 'beat', so every pre-drum project shuffles exactly as before;
+ * the store exposes the effective value (`cutOn` in
+ * StudioContext).
+ */
+export type CutOnMode = 'beat' | 'kick' | 'snare' | 'both';
+
 /** Settings-only configuration types (no creative tools — they live in the Editor). */
 export type FrameRatePref = 30 | 60;
 export type CountInBeats = 0 | 4 | 8;
@@ -724,6 +735,13 @@ export interface Project {
   /** Take-id sequence of the current EDL — guarantees the next shuffle differs. */
   lastShuffleSequence: string[] | null;
   shuffleFrequency: ShuffleFrequency;
+  /**
+   * What Shuffle cuts on (see CutOnMode). Undefined = 'beat'
+   * (the assumed grid — every project saved before drum-onset
+   * cutting existed); the store exposes the effective value
+   * (`cutOn` in StudioContext).
+   */
+  cutOn?: CutOnMode;
   /**
    * Whether the MVMT studio logo watermark (assets/logo-lockup.png) is
    * stamped onto this project's videos — preview and export alike,

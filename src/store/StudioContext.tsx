@@ -10,6 +10,7 @@ import {
 } from '../lib/previewQuality';
 import { MIN_REGION_SECONDS, quantizeRegionSeconds } from '../lib/audioRegion';
 import { warmUpEqSong } from '../lib/autoEq';
+import { warmUpDrumOnsets } from '../lib/drumOnsets';
 import type { Edl } from '../lib/edl';
 import { effectiveFraming, sanitizeFraming } from '../lib/framing';
 import { sanitizeKeyframeTracks, type KeyframeTracks } from '../lib/keyframes';
@@ -37,6 +38,7 @@ import type {
   AudioTrack,
   CountInBeats,
   CountdownSeconds,
+  CutOnMode,
   ExportQualityPref,
   FrameRatePref,
   LyricLine,
@@ -195,6 +197,7 @@ export function createEmptyProject(name: string): Project {
     edl: null,
     lastShuffleSequence: null,
     shuffleFrequency: 'normal',
+    cutOn: 'beat',
     watermarkEnabled: true,
   };
 }
@@ -320,6 +323,12 @@ interface StudioState {
 
   shuffleFrequency: ShuffleFrequency;
   setShuffleFrequency: (v: ShuffleFrequency) => void;
+
+  /** Effective cut-on mode for the active project — stored values
+   *  win; projects saved before drum-onset cutting existed read
+   *  as 'beat' (the assumed grid). */
+  cutOn: CutOnMode;
+  setCutOn: (v: CutOnMode) => void;
 
   /** Effective watermark flag for the active project — stored values
    *  win; projects saved before the flag existed read as ON. */
@@ -514,7 +523,7 @@ const StudioContext = createContext<StudioState | null>(null);
  *    consumers (the Settings tab) re-render only when a pref flips,
  *    not on every project patch / lyric slider tick.
  */
-export type StudioActions = Pick<StudioState, 'createProject' | 'openProject' | 'deleteProject' | 'renameProject' | 'markProjectExported' | 'setEdl' | 'applyEdl' | 'setTrack' | 'setTrackDuration' | 'setTrackRegion' | 'addTake' | 'removeTake' | 'updateTake' | 'applyTakeBackground' | 'applyTakeEffects' | 'setTrackSections' | 'setShuffleFrequency' | 'setWatermarkEnabled' | 'setAutoEqEnabled' | 'setMixMasterEnabled' | 'setMixMasterStages' | 'applyMixMasterTrack' | 'restoreMixMasterSource' | 'setLyricsEnabled' | 'setLyrics' | 'updateLyricLine' | 'addLyricLine' | 'deleteLyricLine' | 'setLyricStyle' | 'toggleFavoriteLyricFont' | 'toggleFavoriteLyricAnimation' | 'shiftAllLyrics' | 'setLyricsOffset' | 'applyLibrarySong' | 'deleteSongLibraryEntry' | 'setProjectLook' | 'setFacing' | 'setTorch' | 'setMirror' | 'setZoom' | 'setCountdown' | 'setResolution' | 'setFrameRate' | 'setCaptureQuality' | 'setStabilization' | 'setLockExposureWhileRecording' | 'setGridOverlay' | 'setLevelGuide' | 'setAudioOffsetMs' | 'setCountInBeats' | 'setMetronome' | 'setHapticsEnabled' | 'setPreviewQualityMode' | 'setAutosave' | 'setExportQuality' | 'setExportTargetSizeMB' | 'setAutoVolume'>;
+export type StudioActions = Pick<StudioState, 'createProject' | 'openProject' | 'deleteProject' | 'renameProject' | 'markProjectExported' | 'setEdl' | 'applyEdl' | 'setTrack' | 'setTrackDuration' | 'setTrackRegion' | 'addTake' | 'removeTake' | 'updateTake' | 'applyTakeBackground' | 'applyTakeEffects' | 'setTrackSections' | 'setShuffleFrequency' | 'setCutOn' | 'setWatermarkEnabled' | 'setAutoEqEnabled' | 'setMixMasterEnabled' | 'setMixMasterStages' | 'applyMixMasterTrack' | 'restoreMixMasterSource' | 'setLyricsEnabled' | 'setLyrics' | 'updateLyricLine' | 'addLyricLine' | 'deleteLyricLine' | 'setLyricStyle' | 'toggleFavoriteLyricFont' | 'toggleFavoriteLyricAnimation' | 'shiftAllLyrics' | 'setLyricsOffset' | 'applyLibrarySong' | 'deleteSongLibraryEntry' | 'setProjectLook' | 'setFacing' | 'setTorch' | 'setMirror' | 'setZoom' | 'setCountdown' | 'setResolution' | 'setFrameRate' | 'setCaptureQuality' | 'setStabilization' | 'setLockExposureWhileRecording' | 'setGridOverlay' | 'setLevelGuide' | 'setAudioOffsetMs' | 'setCountInBeats' | 'setMetronome' | 'setHapticsEnabled' | 'setPreviewQualityMode' | 'setAutosave' | 'setExportQuality' | 'setExportTargetSizeMB' | 'setAutoVolume'>;
 export type StudioSettings = Pick<StudioState, 'facing' | 'setFacing' | 'torch' | 'setTorch' | 'mirror' | 'setMirror' | 'zoom' | 'setZoom' | 'countdown' | 'setCountdown' | 'resolution' | 'setResolution' | 'frameRate' | 'setFrameRate' | 'captureQuality' | 'setCaptureQuality' | 'stabilization' | 'setStabilization' | 'lockExposureWhileRecording' | 'setLockExposureWhileRecording' | 'gridOverlay' | 'setGridOverlay' | 'levelGuide' | 'setLevelGuide' | 'audioOffsetMs' | 'setAudioOffsetMs' | 'countInBeats' | 'setCountInBeats' | 'metronome' | 'setMetronome' | 'hapticsEnabled' | 'setHapticsEnabled' | 'previewQualityMode' | 'setPreviewQualityMode' | 'autosave' | 'setAutosave' | 'exportQuality' | 'setExportQuality' | 'exportTargetSizeMB' | 'setExportTargetSizeMB' | 'autoVolume' | 'setAutoVolume'>;
 const StudioActionsContext = createContext<StudioActions | null>(null);
 const StudioSettingsContext = createContext<StudioSettings | null>(null);
@@ -800,6 +809,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   );
   const edl = activeProject?.edl ?? null;
   const shuffleFrequency = activeProject?.shuffleFrequency ?? 'normal';
+  const cutOn = activeProject?.cutOn ?? 'beat';
 
   const setEdl = useCallback(
     (next: Edl | null) => patchActiveProject({ edl: next }),
@@ -832,6 +842,13 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       // editor/export screens build their compositions. Fire and
       // forget — if it never lands, compositions use the original.
       warmUpEqSong(next?.uri);
+      // Drum-onset warm-up, only when this project actually cuts on
+      // drums: a beat-grid project must not pay a full-track decode
+      // for onsets it will never use. (Switching cut-on later warms
+      // up in setCutOn.) Fire and forget — no onsets, beat grid.
+      if (next?.uri && (activeProjectRef.current?.cutOn ?? 'beat') !== 'beat') {
+        warmUpDrumOnsets(next.uri);
+      }
       },
     [patchActiveProject],
   );
@@ -895,6 +912,18 @@ export function StudioProvider({ children }: { children: ReactNode }) {
 
   const setShuffleFrequency = useCallback(
     (v: ShuffleFrequency) => patchActiveProject({ shuffleFrequency: v }),
+    [patchActiveProject],
+  );
+
+  const setCutOn = useCallback(
+    (v: CutOnMode) => {
+      patchActiveProject({ cutOn: v });
+      // Choosing a drum cut-on is the moment the analysis becomes
+      // needed — warm it now so the first drum shuffle finds the
+      // onsets ready instead of falling back to the beat.
+      const uri = activeProjectRef.current?.track?.uri;
+      if (v !== 'beat' && uri) warmUpDrumOnsets(uri);
+    },
     [patchActiveProject],
   );
 
@@ -1382,6 +1411,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       setTrackSections,
       shuffleFrequency,
       setShuffleFrequency,
+      cutOn,
+      setCutOn,
       watermarkEnabled,
       setWatermarkEnabled,
       framing,
@@ -1486,6 +1517,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       trackSections,
       shuffleFrequency,
       setShuffleFrequency,
+      cutOn,
+      setCutOn,
       watermarkEnabled,
       setWatermarkEnabled,
       framing,
@@ -1570,6 +1603,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       applyTakeEffects,
       setTrackSections,
       setShuffleFrequency,
+      setCutOn,
       setWatermarkEnabled,
       setAutoEqEnabled,
       setMixMasterEnabled,
@@ -1629,6 +1663,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       applyTakeEffects,
       setTrackSections,
       setShuffleFrequency,
+      setCutOn,
       setWatermarkEnabled,
       setAutoEqEnabled,
       setMixMasterEnabled,

@@ -220,6 +220,10 @@ export const NativePreview = memo(
 ) {
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  /** Native createPreview failure reason, shown in the fallback
+   *  instead of being discarded — "could not be built" alone gave
+   *  nothing to act on when a build broke on device. */
+  const [failureReason, setFailureReason] = useState<string | null>(null);
   const previewIdRef = useRef<string | null>(null);
   const onProgressRef = useRef(onProgress);
   const onStatusRef = useRef(onStatus);
@@ -341,12 +345,23 @@ export const NativePreview = memo(
       }
       builtOnceRef.current = true;
       buildingRef.current = false;
+      setFailureReason(null);
       onStatusRef.current?.('ready');
-    } catch {
+    } catch (error) {
+      // Never discard the native reason: log it always (a stale
+      // build's failure still explains a pattern in device logs),
+      // surface it in the fallback when this build owns the verdict.
+      const reason =
+        error instanceof Error ? error.message : String(error ?? 'unknown error');
+      console.warn(
+        `[NativePreview] createPreview failed${isStale() ? ' (superseded build)' : ''}:`,
+        reason,
+      );
       // A stale build's failure is not the user's error: the newer
       // pending build still owns the loading state and the verdict.
       if (!isStale()) {
         buildingRef.current = false;
+        setFailureReason(reason);
         // Keep the working frame if we have one; only a build with
         // no surviving preview (first build) replaces preview
         // with the fallback.
@@ -382,6 +397,7 @@ export const NativePreview = memo(
     mountedRef.current = true;
     const seq = ++buildSeqRef.current;
     setFailed(false);
+    setFailureReason(null);
     if (!buildingRef.current) {
       buildingRef.current = true;
       onStatusRef.current?.('loading');
@@ -513,7 +529,7 @@ export const NativePreview = memo(
         <Text style={styles.fallbackTitle}>{failed ? 'Preview unavailable' : 'Native engine not in this build'}</Text>
         <Text style={styles.fallbackBody}>
           {failed
-            ? 'The composition could not be built from these takes. Try re-shuffling or removing a take.'
+            ? `The composition could not be built from these takes. Try re-shuffling or removing a take.${failureReason ? `\n\n${failureReason}` : ''}`
             : 'Composition preview needs the native engine (sideload/dev build) — it cannot run in Expo Go.'}
         </Text>
       </View>

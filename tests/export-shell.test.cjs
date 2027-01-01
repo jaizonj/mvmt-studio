@@ -81,7 +81,7 @@ test('persistence sanitiser drops dangling active id and duplicate ids', () => {
   assert.match(persistenceSrc, /seen\.has\(raw\.activeProjectId\)/);
   assert.match(persistenceSrc, /seenTakeIds/);
   assert.match(persistenceSrc, /seenSegmentIds/);
-  assert.match(persistenceSrc, /seg\.timelineStartFrame < 0/);
+  assert.match(persistenceSrc, /raw\.timelineStartFrame < 0/);
 });
 
 test('cold launch routes to record once, never hijacks a deep link', () => {
